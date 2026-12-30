@@ -1,0 +1,496 @@
+/// Leads: who holds an animal, how it follows and is pulled, and the knots that players tie to fences.
+namespace bloodcraft
+
+/// The lead on an animal.
+@derive(Copy)
+pub struct Leash {
+    /// The player, animal or knot at the other end. `.None` for an animal from a save until that is found.
+    pub holder: Option<u32>
+    /// What saves call the holder.
+    anchor: Anchor
+    /// How fast it turns because the lead pulls from the side.
+    spin: f64
+}
+
+@derive(Copy, Eq)
+priv enum Anchor {
+    Someone { id: std.Uuid }
+    Fence { pos: world.BlockPos }
+}
+
+/// The end of a lead that is not on the animal.
+@derive(Copy)
+priv struct Hold {
+    position: world.Vec3
+    box: gamedata.Box
+    movement: world.Vec3
+    yaw: f32
+    /// It can hold something large by four leads at once.
+    has_four_ends: bool
+}
+
+/// How far an animal may be from its holder before the lead breaks, and before it pulls.
+priv const BREAKS_AT: f64 = 12.0
+priv const PULLS_AT: f64 = 6.0
+/// The same for a happy ghast, which is large.
+priv const GHAST_BREAKS_AT: f64 = 16.0
+priv const GHAST_PULLS_AT: f64 = 10.0
+/// How near it comes by itself.
+priv const HEEL: f64 = 2.0
+/// Whoever ties animals reaches those in a cube with sides twice this long.
+priv const GATHERS: f64 = 16.0
+/// Ticks for which an animal from a save waits for its holder.
+priv const HOPES: u32 = 100
+/// Vanilla's spring: its strength along each axis, how much of it is left once the animal gives in, how
+/// much it takes over of its holder's movement, and how it turns.
+priv const SPRING: world.Vec3 = world.Vec3 { x: 0.8, y: 0.2, z: 0.8 }
+priv const GIVES_IN: f64 = 0.30000001192092896
+priv const TAKES_OVER: f64 = 0.11
+priv const TWISTS: f64 = 10.0
+/// Where a knot sits in the block of its fence.
+priv const KNOT_HEIGHT: f64 = 0.375
+/// Ticks between two looks at whether the fence is still there.
+priv const KNOT_CHECK: u32 = 101
+
+/// Whether players can put this mob or boat on a lead.
+priv fn Game.can_be_led(game: Game, at: u64) -> bool {
+    if game.entities.list[at].what is .Boat(_) { return !game.entities.list[at].gone }
+    let .Some(me) = game.mob_at(at) else { return false }
+    if game.entities.mobs[me.slot].life.is_dead() { return false }
+    let kind = game.entities.list[at].kind
+    if is_sulfur_cube(kind) { return game.is_toy(me) }
+    if kind == gamedata.entity.WOLF { return game.entities.mobs[me.slot].pet.anger.until <= game.time() }
+    if kind == gamedata.entity.CAMEL_HUSK || kind == gamedata.entity.ZOMBIE_HORSE {
+        return game.entities.mobs[me.slot].pet.steed.tame && kind != gamedata.entity.CAMEL_HUSK || !(game.entities.list[at].riders.len() > 0 && game.is_mob(game.entities.list[at].riders[0]))
+    }
+    if is_nautilus(kind) {
+        let is_steered = kind == gamedata.entity.ZOMBIE_NAUTILUS && game.entities.list[at].riders.len() > 0
+            && game.is_mob(game.entities.list[at].riders[0])
+        return !game.is_aggravated(me) && !is_steered
+    }
+    is_leadable(kind)
+}
+
+priv const LEADABLE_MONSTERS: [gamedata.EntityType; 2] = [gamedata.entity.HOGLIN, gamedata.entity.ZOGLIN]
+priv const LEADABLE_SWIMMERS: [gamedata.EntityType; 3] = [gamedata.entity.DOLPHIN, gamedata.entity.SQUID, gamedata.entity.GLOW_SQUID]
+priv const STUBBORN: [gamedata.EntityType; 5] = [
+    gamedata.entity.VILLAGER, gamedata.entity.WANDERING_TRADER, gamedata.entity.PANDA, gamedata.entity.TURTLE,
+    gamedata.entity.MANNEQUIN,
+]
+
+priv fn is_leadable(kind: gamedata.EntityType) -> bool {
+    match kind.category() {
+        .Monster => LEADABLE_MONSTERS.any({ each => each == kind }),
+        .Ambient | .WaterAmbient => false,
+        .WaterCreature | .UndergroundWaterCreature => LEADABLE_SWIMMERS.any({ each => each == kind }),
+        _ => !STUBBORN.any({ each => each == kind }),
+    }
+}
+
+/// Everything around a point whose lead this player, animal or knot holds.
+priv fn Game.led_by(game: Game, holder: u32, around: world.Vec3) -> Vec<u64> {
+    let side = world.Vec3 { x: GATHERS, y: GATHERS, z: GATHERS }
+    let box = gamedata.Box { min: physics.subtract(around, side), max: physics.add(around, side) }
+    [at for at in game.entities.touching(box) if game.holder_of(at) == .Some(holder)]
+}
+
+pub fn Game.holder_of(game: Game, at: u64) -> Option<u32> {
+    let .Some(leash) = game.entities.list[at].leash else { return .None }
+    leash.holder
+}
+
+/// Whether its lead is on a fence.
+pub fn Game.is_tied(game: Game, at: u64) -> bool {
+    game.holder_of(at) is .Some(id) && game.entities.find(id) is .Some(knot) && game.entities.knot_at(knot) is .Some(_)
+}
+
+/// Whatever holds a lead, if it still can.
+priv fn Game.hold_of(game: Game, holder: u32) -> Option<Hold> {
+    if game.find_player(holder) is .Some(who) {
+        if !game.players[who].is_present() { return .None }
+        let player: view Player = game.players[who]
+        return .Some(Hold {
+            position: player.position, box: player.bounds(), movement: game.stride_of(who), yaw: player.rotation.yaw, has_four_ends: false
+        })
+    }
+    let at = game.entities.find(holder)?
+    if game.mob_at(at) is .Some(me) { if game.entities.mobs[me.slot].life.is_dead() { return .None } }
+    let body = game.entities.list[at].body
+    let movement = if game.driver_of(at) is .Some(who) { game.stride_of(who) } else { body.velocity }
+    let Entity { kind, rotation, .. } = game.entities.list[at]
+    .Some(Hold { position: body.position, box: body.bounds(), movement, yaw: rotation.yaw, has_four_ends: is_happy(kind) })
+}
+
+/// How far a player, or what they steer, came in the last tick.
+/// How far a player, or what they steer, moved in this tick.
+pub fn Game.stride_of(game: Game, who: u64) -> world.Vec3 {
+    if game.age - game.players[who].moved_at <= 1 { game.players[who].moved } else { physics.ZERO }
+}
+
+priv fn heart_of(box: gamedata.Box) -> world.Vec3 { physics.scale(physics.add(box.min, box.max), 0.5) }
+
+/// How far from its holder the lead of an animal breaks.
+priv fn Game.lead_length(game: Game, at: u64) -> f64 { if is_happy(game.entities.list[at].kind) { GHAST_BREAKS_AT } else { BREAKS_AT } }
+
+/// Whether four leads at once can hold it, if whoever holds them can too.
+priv fn takes_four_leads(kind: gamedata.EntityType) -> bool {
+    is_steed(kind) && !is_llama(kind) || is_boat(kind) || kind == gamedata.entity.SNIFFER
+}
+
+/// Whether a lead from this animal reaches a holder.
+priv fn Game.reaches(game: Game, at: u64, holder: u32) -> bool {
+    if game.entities.list[at].id == holder || !game.can_be_led(at) { return false }
+    let .Some(hold) = game.hold_of(holder) else { return false }
+    physics.distance_squared(heart_of(hold.box), heart_of(game.entities.list[at].bounds())) <= game.lead_length(at) * game.lead_length(at)
+}
+
+/// Gives the end of an animal's lead to someone else, or puts it on a new one.
+pub fn Game.tie(mut game: Game, at: u64, holder: u32) {
+    let before = game.holder_of(at)
+    if before == .Some(holder) { return }
+    let knot: Option<world.BlockPos> = if game.entities.find(holder) is .Some(end) { game.entities.knot_at(end) } else { .None }
+    let anchor: Anchor = if knot is .Some(pos) {
+        .Fence(pos)
+    } else {
+        let .Some(id) = game.uuid_of(.Some(holder)) else { return }
+        .Someone(id)
+    }
+    let spin = if game.entities.list[at].leash is .Some(leash) { leash.spin } else { 0.0 }
+    game.entities.list[at].leash = .Some(Leash { holder: .Some(holder), anchor, spin })
+    game.entities.list[at].leash_changed = true
+    if before is .Some(old) { game.loosen(old) }
+    if game.entities.list[at].vehicle is .Some(_) { game.dismount(game.entities.list[at].id) }
+}
+
+/// Takes an animal off its lead, which falls to the ground if it `drops`.
+pub fn Game.untie(mut game: Game, at: u64, drops: bool) {
+    let .Some(leash) = game.entities.list[at].leash else { return }
+    let .Some(holder) = leash.holder else { return }
+    game.entities.list[at].leash = .None
+    game.entities.list[at].leash_changed = true
+    if drops { game.drop_lead(at) }
+    game.loosen(holder)
+}
+
+priv fn Game.drop_lead(mut game: Game, at: u64) {
+    let velocity = game.scatter()
+    let _ = game.drop_item(game.entities.list[at].body.position, velocity, items.ItemStack.new(gamedata.item.LEAD), USUAL_PICKUP_DELAY)
+}
+
+/// A knot that holds nothing any more is gone.
+priv fn Game.loosen(mut game: Game, holder: u32) {
+    let .Some(at) = game.entities.find(holder) else { return }
+    if game.entities.knot_at(at) is .None { return }
+    if game.led_by(holder, heart_of(game.entities.list[at].bounds())).is_empty() { game.entities.list[at].gone = true }
+}
+
+/// A tick of an animal on a lead: it follows its holder, or is pulled along.
+pub fn Game.tick_leash(mut game: Game, at: u64) {
+    let .Some(leash) = game.entities.list[at].leash else { return }
+    let .Some(holder) = leash.holder else {
+        game.find_holder(at, leash.anchor)
+        return
+    }
+    let is_dead = game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.is_dead()
+    let end: Option<Hold> = if is_dead { .None } else { game.hold_of(holder) }
+    let .Some(hold) = end else {
+        game.untie(at, game.rules.on(.EntityDrops))
+        return
+    }
+    let body = game.entities.list[at].body
+    let far = physics.distance_squared(heart_of(hold.box), heart_of(body.bounds())).sqrt()
+    if far > game.lead_length(at) {
+        game.play_sound(protocol.Sound { sound: gamedata.sound.ITEM_LEAD_BREAK, source: .Neutral, at: hold.position })
+        game.untie(at, true)
+        return
+    }
+    let kind = game.entities.list[at].kind
+    if hold.has_four_ends && takes_four_leads(kind) { game.note_four_leads(holder) }
+    let slack = if is_happy(kind) { GHAST_PULLS_AT } else { PULLS_AT }
+    if !(far > slack - (hold.box.max.x - hold.box.min.x) - body.width && game.haul(at, hold)) { game.heel(at, hold) }
+    let .Some(now) = game.entities.list[at].leash else { return }
+    let turned = game.entities.list[at].rotation.yaw - now.spin.to_f32()
+    game.entities.list[at].rotation.yaw = wrapped(turned)
+    let depth = body.depth(game.chunks, 0.0)
+    let slows = if body.on_ground {
+        body.friction(game.chunks, 0.5) * 0.91
+    } else if depth.water > 0.0 || depth.lava > 0.0 {
+        0.8
+    } else {
+        0.91
+    }
+    game.entities.list[at].leash = .Some(Leash { spin: now.spin * slows, ..now })
+}
+
+/// Looks for whoever held an animal when it was saved.
+priv fn Game.find_holder(mut game: Game, at: u64, anchor: Anchor) {
+    let found: Option<u32> = match anchor {
+        .Fence(pos) => {
+            if !game.chunks.is_loaded(pos.chunk()) { return }
+            .Some(game.knot_on(pos))
+        }
+        .Someone(id) => match game.players.find_index({ player => player.is_present() && player.profile.id == id }) {
+            .Some(who) => .Some(game.players[who].entity),
+            .None => match game.entities.list.find_index({ entity => !entity.gone && entity.uuid == id }) {
+                .Some(other) => .Some(game.entities.list[other].id),
+                .None => .None,
+            },
+        },
+    }
+    if found is .Some(holder) {
+        game.tie(at, holder)
+    } else if game.entities.list[at].ticks > HOPES {
+        game.entities.list[at].leash = .None
+        game.drop_lead(at)
+    }
+}
+
+/// Pulls an animal toward its holder as a spring would. Answers whether the lead is tight at all.
+priv fn Game.haul(mut game: Game, at: u64, hold: Hold) -> bool {
+    let body = game.entities.list[at].body
+    let Entity { kind, rotation, .. } = game.entities.list[at]
+    let slack = if is_happy(kind) { GHAST_PULLS_AT } else { PULLS_AT }
+    let has_four = hold.has_four_ends && takes_four_leads(kind)
+    let corners: Vec<(f64, f64)> = if has_four { [(-0.5, 0.5), (-0.5, -0.5), (0.5, -0.5), (0.5, 0.5)] } else { [(0.0, 0.5)] }
+    let force = physics.ZERO
+    let torque: f64 = 0.0
+    let is_tight = false
+    for (left, ahead) in corners {
+        // One lead is on the front of the animal, and in the middle of its holder.
+        let arm = arm_to(body.width, body.height, rotation.yaw, left, ahead)
+        let (its_left, its_ahead): (f64, f64) = if has_four { (left, ahead) } else { (0.0, 0.0) }
+        let end = arm_to(hold.box.max.x - hold.box.min.x, hold.box.max.y - hold.box.min.y, hold.yaw, its_left, its_ahead)
+        let way = physics.subtract(physics.add(hold.position, end), physics.add(body.position, arm))
+        let far = physics.length_squared(way).sqrt()
+        if far < slack { continue }
+        is_tight = true
+        let pull = physics.scale(way, (far - slack) / far)
+        torque += arm.z * pull.x - arm.x * pull.z
+        let own = body.velocity
+        if own.x * pull.x + own.y * pull.y + own.z * pull.z >= 0.0 { pull = physics.scale(pull, GIVES_IN) }
+        force = physics.add(force, pull)
+    }
+    if !is_tight { return false }
+    if has_four {
+        force = physics.scale(force, 0.25)
+        torque *= 0.25
+    }
+    let own = body.velocity
+    let along = physics.scale(physics.subtract(hold.movement, own), TAKES_OVER)
+    let push = world.Vec3 { x: force.x * SPRING.x, y: force.y * SPRING.y, z: force.z * SPRING.z }
+    game.entities.list[at].body.velocity = physics.add(own, physics.add(push, along))
+    if game.entities.list[at].leash is .Some(leash) {
+        game.entities.list[at].leash = .Some(Leash { spin: leash.spin + TWISTS * torque, ..leash })
+    }
+    if game.mob_at(at) is .Some(me) {
+        // Whoever hangs on a lead does not fall.
+        let fallen = game.entities.mobs[me.slot].life.fallen
+        if game.entities.list[at].body.velocity.y > -0.5 { game.entities.mobs[me.slot].life.fallen = std.f64.min(fallen, 1.0) }
+        game.entities.mobs[me.slot].pet.steed.eats = false
+        game.tug_camel(me)
+        if is_happy(kind) { game.entities.mobs[me.slot].gait.rest() }
+    }
+    true
+}
+
+/// Where a lead is on a body this large, as seen from its feet.
+priv fn arm_to(width: f64, height: f64, yaw: f32, left: f64, ahead: f64) -> world.Vec3 {
+    let turn = radians(yaw)
+    let (x, z) = (left * width, ahead * width)
+    world.Vec3 { x: x * turn.cos() - z * turn.sin(), y: height / 2.0, z: z * turn.cos() + x * turn.sin() }
+}
+
+/// Has an animal walk after its holder, whatever else it had in mind.
+priv fn Game.heel(mut game: Game, at: u64, hold: Hold) {
+    let .Some(me) = game.mob_at(at) else { return }
+    if game.is_panicking(me) || is_happy(game.entities.list[at].kind) { return }
+    let position = game.entities.list[at].body.position
+    let way = physics.subtract(hold.position, position)
+    let far = physics.length_squared(way).sqrt()
+    if far <= HEEL {
+        game.entities.mobs[me.slot].legs.path = .None
+        return
+    }
+    let place = physics.add(position, physics.scale(way, (far - HEEL) / far))
+    let _ = game.go_to(me, place.block(), 1, if is_llama(game.entities.list[at].kind) { 2.0 } else { 1.0 })
+}
+
+/// A click on a mob or a boat, as far as it is about leads. Answers whether it was.
+pub fn Game.use_lead(mut game: Game, who: u64, at: u64, hand: protocol.Hand) -> bool {
+    let id = game.entities.list[at].id
+    let player = game.players[who].entity
+    let around = heart_of(game.entities.list[at].bounds())
+    let is_young = game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].youth > 0
+    if game.players[who].posture.sneaking && !is_young && game.can_be_led(at) {
+        if game.pass_leads(player, id, around) {
+            game.lead_sound(at, gamedata.sound.ITEM_LEAD_TIED)
+            game.swing_hand(who, hand)
+            return true
+        }
+    }
+    if game.cut_leads(who, at, hand) { return true }
+    if game.holder_of(at) == .Some(player) {
+        game.untie(at, !(game.players[who].mode is .Creative))
+        game.lead_sound(at, gamedata.sound.ITEM_LEAD_UNTIED)
+        return true
+    }
+    if !(game.players[who].item_in(hand) is .Some(held) && held.item == gamedata.item.LEAD) { return false }
+    if game.holder_of(at) is .Some(other) && game.find_player(other) is .Some(_) { return false }
+    if !game.reaches(at, player) { return false }
+    game.untie(at, true)
+    game.tie(at, player)
+    game.lead_sound(at, gamedata.sound.ITEM_LEAD_TIED)
+    game.take_held(who, hand)
+    game.swing_hand(who, hand)
+    true
+}
+
+/// Passes the leads around a point that one holds to another. Answers whether any lead reached.
+priv fn Game.pass_leads(mut game: Game, from_: u32, to: u32, around: world.Vec3) -> bool {
+    let any = false
+    for at in game.led_by(from_, around) {
+        if !game.reaches(at, to) { continue }
+        game.tie(at, to)
+        any = true
+    }
+    any
+}
+
+/// Shears cut every lead on a mob or a knot. Answers whether there was one.
+priv fn Game.cut_leads(mut game: Game, who: u64, at: u64, hand: protocol.Hand) -> bool {
+    if !(game.players[who].item_in(hand) is .Some(held) && held.item == gamedata.item.SHEARS) { return false }
+    if !game.cut_leads_of(at, .Players, .Some(game.players[who].entity)) { return false }
+    game.wear_item(who, worn_slot(hand), 1)
+    true
+}
+
+/// Cuts the lead that a mob is on, and all that it or a knot holds. Answers whether there was one.
+pub fn Game.cut_leads_of(mut game: Game, at: u64, source: protocol.SoundSource, by: Option<u32>) -> bool {
+    let is_led = game.holder_of(at) is .Some(_)
+    game.untie(at, true)
+    game.cut_leads_held(game.entities.list[at].id, game.entities.list[at].bounds(), source, by, is_led)
+}
+
+/// Cuts all leads that someone with this id and these bounds holds, with a snip if there was one or if
+/// their own lead was cut already.
+pub fn Game.cut_leads_held(mut game: Game, holder: u32, bounds: gamedata.Box, source: protocol.SoundSource, by: Option<u32>, is_cut: bool = false) -> bool {
+    let led = game.led_by(holder, heart_of(bounds))
+    if led.is_empty() && !is_cut { return false }
+    for each in led { game.untie(each, true) }
+    let feet = world.Vec3 { y: bounds.min.y, ..heart_of(bounds) }
+    game.play_sound(protocol.Sound {
+        sound: gamedata.sound.ITEM_SHEARS_SNIP, source, at: physics.add(physics.corner(feet.block()), HALF)
+    })
+    game.emit(gamedata.game_event.SHEAR, feet, by)
+    true
+}
+
+priv const HALF: world.Vec3 = world.Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+
+priv fn Game.lead_sound(mut game: Game, at: u64, sound: u16) {
+    game.play_sound(protocol.Sound { sound, source: .Neutral, at: game.entities.list[at].body.position })
+}
+
+/// The fence that a knot is tied to, if the entity is one.
+priv fn Entities.knot_at(entities: Entities, at: u64) -> Option<world.BlockPos> {
+    if entities.list[at].what is .Knot(pos) { .Some(pos) } else { .None }
+}
+
+/// The knot on a fence, which appears if there is none.
+priv fn Game.knot_on(mut game: Game, pos: world.BlockPos) -> u32 {
+    if game.entities.find_knot(pos) is .Some(at) { game.entities.list[at].id } else { game.add_knot(pos) }
+}
+
+/// Puts a new knot in a block, whether there is a fence or not.
+pub fn Game.add_knot(mut game: Game, pos: world.BlockPos) -> u32 {
+    let id = game.add_entity(gamedata.entity.LEASH_KNOT, knot_place(pos), physics.ZERO, .Knot(pos))
+    if game.entities.find(id) is .Some(at) { game.entities.list[at].rotation = world.Rotation { yaw: 0.0, pitch: 0.0 } }
+    id
+}
+
+/// Moves a knot to another block.
+pub fn Entities.tie_knot(mut entities: Entities, at: u64, pos: world.BlockPos) {
+    entities.list[at].what = .Knot(pos)
+    entities.list[at].body.position = knot_place(pos)
+}
+
+priv fn knot_place(pos: world.BlockPos) -> world.Vec3 {
+    physics.add(physics.corner(pos), world.Vec3 { x: 0.5, y: KNOT_HEIGHT, z: 0.5 })
+}
+
+priv fn Entities.find_knot(entities: Entities, pos: world.BlockPos) -> Option<u64> {
+    let corner = physics.corner(pos)
+    let box = gamedata.Box { min: corner, max: physics.add(corner, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+    for at in entities.touching(box) { if entities.knot_at(at) == .Some(pos) { return .Some(at) } }
+    .None
+}
+
+/// Ties everything that a player leads to a fence. Answers whether there was anything.
+pub fn Game.tie_to_fence(mut game: Game, who: u64, pos: world.BlockPos) -> bool {
+    let block = gamedata.block_of(game.chunks.block(pos) ?? world.AIR)
+    if !gamedata.block_tag.FENCES.contains(block.id) { return false }
+    let player = game.players[who].entity
+    let around = physics.add(physics.corner(pos), HALF)
+    if game.led_by(player, around).is_empty() { return false }
+    let knot = game.knot_on(pos)
+    let is_tied = game.pass_leads(player, knot, around)
+    game.loosen(knot)
+    if is_tied {
+        if game.entities.find(knot) is .Some(at) { game.lead_sound(at, gamedata.sound.ITEM_LEAD_TIED) }
+        game.emit(gamedata.game_event.BLOCK_ATTACH, vibrations.middle(pos), .Some(player))
+    }
+    is_tied
+}
+
+/// A click on a knot ties what the player leads to it, or else takes everything off it.
+pub fn Game.use_knot(mut game: Game, who: u64, at: u64, hand: protocol.Hand) {
+    if game.cut_leads(who, at, hand) { return }
+    let id = game.entities.list[at].id
+    let player = game.players[who].entity
+    let around = heart_of(game.entities.list[at].bounds())
+    let ties = game.pass_leads(player, id, heart_of(game.players[who].bounds()))
+    let takes = !ties && !game.players[who].posture.sneaking && game.pass_leads(id, player, around)
+    if ties || takes {
+        game.lead_sound(at, gamedata.sound.ITEM_LEAD_TIED)
+        game.emit_at(gamedata.game_event.BLOCK_ATTACH, at, .Some(player))
+    }
+}
+
+pub fn Game.tick_knot(mut game: Game, at: u64, pos: world.BlockPos) {
+    if game.entities.list[at].ticks % KNOT_CHECK != 0 || !game.chunks.is_loaded(pos.chunk()) { return }
+    let block = gamedata.block_of(game.chunks.block(pos) ?? world.AIR)
+    if gamedata.block_tag.FENCES.contains(block.id) { return }
+    game.entities.list[at].gone = true
+    game.lead_sound(at, gamedata.sound.ITEM_LEAD_UNTIED)
+}
+
+/// Unties a knot. The animals notice in their own tick.
+pub fn Game.break_knot(mut game: Game, at: u64) {
+    game.end_attached(at)
+    game.lead_sound(at, gamedata.sound.ITEM_LEAD_UNTIED)
+}
+
+/// Writes the lead of an animal into its save, or takes what an older save had out of it.
+pub fn Entity.add_leash(entity: Entity, mut out: nbt.Compound) {
+    let .Some(leash) = entity.leash else {
+        let _ = out.remove("leash")
+        return
+    }
+    match leash.anchor {
+        .Fence(pos) => out.insert("leash", .IntArray([pos.x, pos.y, pos.z])),
+        .Someone(id) => {
+            let holder = nbt.Compound.new()
+            holder.insert("UUID", anvil.uuid_tag(id))
+            out.insert("leash", .Compound(holder))
+        }
+    }
+}
+
+pub fn Leash.from_nbt(saved: nbt.Compound) -> Option<Leash> {
+    let anchor: Anchor = match saved.get_view("leash")? {
+        .Compound(holder) => .Someone(saved_uuid(holder, "UUID")?),
+        .IntArray(at) if at.len() == 3 => .Fence(world.BlockPos { x: at[0], y: at[1], z: at[2] }),
+        _ => return .None,
+    }
+    .Some(Leash { holder: .None, anchor, spin: 0.0 })
+}

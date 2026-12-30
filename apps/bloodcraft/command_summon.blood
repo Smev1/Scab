@@ -1,0 +1,81 @@
+/// `/summon`.
+namespace bloodcraft
+
+pub fn Game.command_summon(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let id = game.summon_thing(stage, if stage.has("pos") { source.point(stage, "pos") } else { source.position })?
+    game.report(source, protocol.Text.translated("commands.summon.success", [game.name_text(.Thing(id))]))
+}
+
+/// Brings in the kind of entity that a stage names, with the data it names, and answers its id.
+pub fn Game.summon_thing(mut game: Game, stage: command.Stage, place: world.Vec3) -> u32 fails { Refusal } {
+    let .Some(value) = stage.find("entity") else { fail Refusal.new("commands.summon.failed") }
+    let .Entry(kind_id) = value else { fail Refusal.new("commands.summon.failed") }
+    let kind = gamedata.EntityType { id: kind_id }
+    if !kind.has(.Summonable) {
+        fail Refusal.new("entity.not_summonable", [protocol.Text.literal(kind.name())])
+    }
+    if !is_spawnable(place) { fail Refusal.new("commands.summon.invalidPosition") }
+    if game.difficulty is .Peaceful && !kind.has(.Peaceful) { fail Refusal.new("commands.summon.failed.peaceful") }
+    if kind == gamedata.entity.ITEM && !has_item(stage) { return game.conjure_nothing(place) }
+    if stage.find("nbt") is .Some(typed) && typed is .Markup(tag) && tag is .Compound(fields) {
+        return game.conjure_with(kind, place, fields)?
+    }
+    let .Some(id) = game.conjure(kind, place) else { fail Refusal.new("commands.summon.failed") }
+    game.stand_straight(id)
+    id
+}
+
+/// Whether the data that a stage names has an item to lie on the ground.
+priv fn has_item(stage: command.Stage) -> bool {
+    let .Some(typed) = stage.find("nbt") else { return false }
+    typed is .Markup(tag) && tag is .Compound(fields) && thing_from(gamedata.entity.ITEM, fields) is .Some(_)
+}
+
+/// An item entity without an item. As in vanilla, the command succeeds, and there is nothing.
+priv fn Game.conjure_nothing(mut game: Game, at: world.Vec3) -> u32 {
+    let stack = items.ItemStack.new(gamedata.item.AIR)
+    let id = game.add_entity(gamedata.entity.ITEM, at, physics.ZERO, .Item(DroppedItem {
+        stack, pickup_delay: 0, age: 0, owner: .None, thrower: .None
+    }))
+    if game.entities.find(id) is .Some(place) { game.entities.list[place].gone = true }
+    id
+}
+
+/// Makes an entity with the data that a command gives. Unlike others, it does not get anything at random.
+priv fn Game.conjure_with(
+    mut game: Game, kind: gamedata.EntityType, at: world.Vec3, given: nbt.Compound,
+) -> u32 fails { Refusal } {
+    let data = given.clone()
+    data.insert("id", .String(kind.name()))
+    data.insert("Pos", .List([.Double(at.x), .Double(at.y), .Double(at.z)]))
+    if data.get_view("Rotation") is .None { data.insert("Rotation", .List([.Float(0.0), .Float(0.0)])) }
+    if saved_uuid(data, "UUID") is .Some(uuid) {
+        let is_taken = game.entities.list.any({ entity => entity.uuid == uuid && !entity.gone })
+        if is_taken || game.players.any({ player => player.profile.id == uuid }) {
+            fail Refusal.new("commands.summon.failed.uuid")
+        }
+    }
+    let id = game.wake_entity(data) ?? { fail Refusal.new("commands.summon.failed") }
+    // Vanilla moves it to its place only after it has read its text, for which it was where the data says.
+    game.resolve_display(id, given, vector(given, "Pos") ?? physics.ZERO)
+    id
+}
+
+/// Makes an entity of any kind that this server can run.
+priv fn Game.conjure(mut game: Game, kind: gamedata.EntityType, at: world.Vec3) -> Option<u32> {
+    if is_hanging(kind) {
+        let .Some(hanging) = Hanging.from_nbt(kind, at, nbt.Compound.new()) else { return .None }
+        return .Some(game.hang(kind, hanging))
+    }
+    if kind == gamedata.entity.ARMOR_STAND { return .Some(game.add_stand(at, 0.0, Stand.new())) }
+    if kind == gamedata.entity.LEASH_KNOT { return .Some(game.add_knot(at.block())) }
+    if kind == gamedata.entity.LIGHTNING_BOLT { return .Some(game.spawn_bolt(at)) }
+    if thing_from(kind, nbt.Compound.new()) is .Some(thing) {
+        let id = game.add_entity(kind, at, physics.ZERO, thing)
+        if game.entities.find(id) is .Some(place) { game.entities.list[place].fit_interaction() }
+        return .Some(id)
+    }
+    let id = game.add_mob(kind, at)?
+    if game.mob_of(id) is .Some(me) { game.may_promote(me) }
+    .Some(id)
+}

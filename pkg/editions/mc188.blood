@@ -1,0 +1,117 @@
+/// Packets and frames of Minecraft Java 1.8.8 (protocol 47), the version EaglercraftX speaks once the Eaglercraft
+/// handshake is done. Only the packets that the bridge needs to put a client into the world.
+namespace editions
+
+/// A complete 1.8.8 packet with its length prefix.
+pub fn mc_frame(id: u32, body: [u8]) -> Vec<u8> {
+    let w = writer()
+    w.var_int(id)
+    w.raw(body)
+    let data = w.bytes
+    let out = writer()
+    out.var_int(data.len().to_u32())
+    out.raw(data)
+    out.bytes
+}
+
+/// What the bridge reads from a 1.8.8 packet: its id and the rest of its fields.
+pub fn mc_unpack(payload: [u8]) -> Option<(u32, Vec<u8>)> {
+    let r = reader(payload)
+    let _length = r.var_int() ?? return .None
+    let id = r.var_int() ?? return .None
+    let body = r.raw(r.left()) ?? return .None
+    .Some((id, body))
+}
+
+/// 0x02 Login Success, which moves the client from login into play.
+pub fn mc_login_success(name: str, uuid: std.Uuid) -> Vec<u8> {
+    let w = writer()
+    let payload = "{\"id\":\"${uuid.text()}\",\"name\":\"${json_escape(name)}\"}"
+    w.var_string(payload)
+    mc_frame(0x02, w.bytes)
+}
+
+/// 0x01 Join Game.
+pub fn mc_join_game(entity: u32, mode: u8, dimension: i8) -> Vec<u8> {
+    let w = writer()
+    w.u32_be(entity)
+    w.u8(mode)
+    w.u8(dimension.to_u8())
+    w.u8(2) // Normal difficulty.
+    w.u8(20) // Max players shown on the list.
+    w.var_string("default")
+    w.u8(0) // No reduced debug info.
+    mc_frame(0x01, w.bytes)
+}
+
+/// 0x08 Player Position And Look.
+pub fn mc_position_look(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Vec<u8> {
+    let w = writer()
+    w.f64_be(x)
+    w.f64_be(y)
+    w.f64_be(z)
+    w.f32_be(yaw)
+    w.f32_be(pitch)
+    w.u8(0) // All values are absolute.
+    mc_frame(0x08, w.bytes)
+}
+
+/// 0x21 Chunk Data, sent from the ground up with a full section mask.
+pub fn mc_chunk_data(cx: i32, cz: i32, data: [u8]) -> Vec<u8> {
+    let w = writer()
+    w.u32_be(cx.to_u32())
+    w.u32_be(cz.to_u32())
+    w.u8(1) // Ground-up continuous, so biomes follow.
+    w.u16_be(0xFFFF) // All 16 sections.
+    w.var_int(data.len().to_u32())
+    w.raw(data)
+    mc_frame(0x21, w.bytes)
+}
+
+/// 0x00 Keep Alive.
+pub fn mc_keep_alive(token: u32) -> Vec<u8> {
+    let w = writer()
+    w.var_int(token)
+    mc_frame(0x00, w.bytes)
+}
+
+/// 0x06 Update Health.
+pub fn mc_health(health: f32, food: u32, saturation: f32) -> Vec<u8> {
+    let w = writer()
+    w.f32_be(health)
+    w.var_int(food)
+    w.f32_be(saturation)
+    mc_frame(0x06, w.bytes)
+}
+
+/// 0x03 Time Update.
+pub fn mc_time(age: u64, time_of_day: u64) -> Vec<u8> {
+    let w = writer()
+    w.u64_be(age)
+    w.u64_be(time_of_day)
+    mc_frame(0x03, w.bytes)
+}
+
+/// 0x40 Disconnect with one literal line of text.
+pub fn mc_disconnect(message: str) -> Vec<u8> {
+    let w = writer()
+    w.var_string("{\"text\":\"${json_escape(message)}\"}")
+    mc_frame(0x40, w.bytes)
+}
+
+/// 0x02 Chat with one literal line of text.
+pub fn mc_chat(message: str) -> Vec<u8> {
+    let w = writer()
+    w.var_string("{\"text\":\"${json_escape(message)}\"}")
+    mc_frame(0x02, w.bytes)
+}
+
+/// 0x05 Spawn Position, as a packed block position.
+pub fn mc_spawn_position(x: i32, y: i32, z: i32) -> Vec<u8> {
+    let w = writer()
+    let packed = (x.to_u32().to_u64() & 0x3FF_FFFF) << 38
+        | (z.to_u32().to_u64() & 0x3FF_FFFF) << 12
+        | (y.to_u32().to_u64() & 0xFFF)
+    w.u64_be(packed)
+    mc_frame(0x05, w.bytes)
+}

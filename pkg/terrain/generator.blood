@@ -1,0 +1,379 @@
+/// Making the chunks of a dimension.
+namespace terrain
+
+/// Everything about a dimension's terrain that does not change. Workers can share one.
+pub struct WorldGenerator {
+    priv graph: DensityGraph
+    priv height: world.Height
+    /// The blocks that noise can fill, which can be fewer than the dimension has.
+    priv heights: HeightRange
+    priv seas: Seas
+    priv final_density: Density
+    priv surface_level: Density
+    priv aquifers: Option<AquiferSettings>
+    priv aquifer_random: PositionalRandom
+    priv vein_random: PositionalRandom
+    /// Gives each chunk what its pale moss draws from.
+    priv extra_random: PositionalRandom
+    priv materials: Materials
+    priv surface: Surface
+    priv temperature_noise: TemperatureNoise
+    /// By biome id.
+    priv temperatures: Vec<BiomeTemperature>
+    priv climate: ClimateFunctions
+    priv biomes: BiomeSource
+    priv carvers: Carvers
+    /// Where new players like to start. None means the middle of the world.
+    priv origin_targets: Vec<OriginTarget>
+    priv decorations: Decorations
+    priv structures: Structures
+    priv grown: Grown
+    priv has_first_animals: bool
+    priv seed: i64
+    priv zoom_seed: i64
+    /// The first free height of a flat world, which only commands ask for.
+    priv flat_top: Option<i32> = .None
+}
+
+/// The functions whose values choose biomes.
+@derive(Copy)
+priv struct ClimateFunctions {
+    temperature: Density
+    humidity: Density
+    continentalness: Density
+    erosion: Density
+    depth: Density
+    weirdness: Density
+}
+
+pub enum BiomeSource {
+    /// `all` names them in the order that decides how features are ordered.
+    Nearest { tree: BiomeTree, all: Vec<world.Biome> }
+    /// The End: one biome in the middle, and others by how much land there is.
+    End
+    Fixed { biome: world.Biome }
+    /// Squares of `1 << shift` cells of 4x4 blocks.
+    Checkerboard { biomes: Vec<world.Biome>, shift: i32 }
+}
+
+/// Whether a place can have each biome, by id. `count` is how many there are.
+pub fn BiomeSource.possible(b: BiomeSource, count: u64) -> Vec<bool> {
+    let possible = Vec.filled(count, false)
+    for biome in b.all() { possible[biome.id.to_u64()] = true }
+    possible
+}
+
+/// All biomes that a place can have.
+priv fn BiomeSource.all(b: BiomeSource) -> Vec<world.Biome> {
+    match b {
+        .End => std.slice.to_vec(END_BIOMES)
+        .Nearest { all, .. } => all.clone()
+        .Fixed(only) => [only]
+        .Checkerboard { biomes, .. } => biomes.clone()
+    }
+}
+
+/// Loads the dimension called `dimension`, such as `minecraft:overworld`, as `preset` describes it.
+/// The usual preset is `minecraft:normal`. A pack's own description of the dimension goes first.
+pub fn WorldGenerator.load(
+    data: WorldgenData, preset: str, dimension: str, seed: i64, height: world.Height,
+) -> WorldGenerator fails { DataError } {
+    load_dimension(data, preset, local_name(dimension), seed, height, false)?
+}
+
+/// The dimension as a pack describes it. Nothing if none does.
+pub fn WorldGenerator.from_pack(data: WorldgenData, dimension: str, seed: i64, height: world.Height) -> Option<WorldGenerator> fails { DataError } {
+    let name = local_name(dimension)
+    let file = "$DIMENSION_DIRECTORY/$name"
+    if !data.has(file) { return .None }
+    .Some(load_own_dimension(data, file, name, seed, height, false)?)
+}
+
+/// Like `load`, for commands that put structures and features anywhere, whatever the biome: with all structures there
+/// are, and without what only new chunks need. It cannot make chunks. `flat_top` is the first free height if the world
+/// is flat, whose sea is below everything, as in vanilla.
+pub fn WorldGenerator.load_for_commands(
+    data: WorldgenData, preset: str, dimension: str, seed: i64, height: world.Height, flat_top: Option<i32> = .None,
+) -> WorldGenerator fails { DataError } {
+    let made = load_dimension(data, preset, local_name(dimension), seed, height, true)?
+    if flat_top is .Some(_) { made.seas.sea_level = FLAT_SEA }
+    made.flat_top = flat_top
+    made
+}
+
+priv fn load_settings(
+    data: WorldgenData, file: str, move biomes: BiomeSource, seed: i64, height: world.Height, for_commands: bool,
+) -> WorldGenerator fails { DataError } {
+    let root = data.open(file)?
+    let Basics { heights, fluid, is_legacy, has_first_animals } = try { read_basics(root, height)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+    let l = DensityLoader.new(seed, is_legacy, heights)
+    let parts = try { read_functions(mut l, data, root)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+    let origin_targets = try { read_origin_targets(mut l, data, root)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+    let rule = try { root.field("material_rule")? } catch { std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected) }
+    let materials = load_materials(mut l, data, file, rule)?
+    let surface = load_surface(mut l, data)?
+    let possible = biomes.possible(biome_count(data).to_u64())
+    let decorations = if for_commands { Decorations {} } else { load_decorations(data, heights, biomes.all())? }
+    let grown = if for_commands { Grown { features: Map.new(), flowers: [] } } else {
+        let own: Option<WorldgenData> = if decorations.has_own_order { with_own_shapes(data) } else { .None }
+        load_grown(own ?? data, heights, biomes.all(), mut decorations.problems)?
+    }
+    let aquifer = l.random.named("minecraft:aquifer")
+    let ore = l.random.named("minecraft:ore")
+    let extra = l.random.named("minecraft:worldgen_region_random")
+    let (structures, graph) = load_structures(data, heights, possible, seed, move l, for_commands)?
+    WorldGenerator {
+        height
+        heights
+        seas: Seas { sea_level: heights.sea_level, fluid, water: gamedata.state.WATER.id, lava: gamedata.state.LAVA.id }
+        final_density: parts.final_density
+        surface_level: parts.surface_level
+        aquifers: parts.aquifers
+        climate: parts.climate
+        aquifer_random: aquifer.fork_positional()
+        vein_random: ore.fork_positional()
+        extra_random: extra.fork_positional()
+        materials
+        surface
+        origin_targets
+        temperature_noise: new_temperature_noise()
+        temperatures: read_temperatures(data)?
+        biomes
+        carvers: load_carvers(data, heights, possible)?
+        decorations
+        structures
+        grown
+        has_first_animals
+        seed
+        zoom_seed: biome_zoom_seed(seed)
+        graph
+    }
+}
+
+@derive(Copy)
+priv struct Basics {
+    /// What noise fills.
+    heights: HeightRange
+    /// What the seas are of.
+    fluid: u16
+    is_legacy: bool
+    has_first_animals: bool
+}
+
+priv fn read_basics(root: std.json.Cursor, height: world.Height) -> Basics fails { std.json.Bad, DataError } {
+    let noise = root.field("noise")?
+    let min_y = small_i32(noise.field("min_y")?)?
+    let size = small_i32(noise.field("height")?)?
+    if min_y % 16 != 0 || size % 16 != 0 { fail unsupported("min_y and height have to be multiples of 16") }
+    let bottom = std.num.max(min_y, height.min_y())
+    let top = std.num.min(min_y + size, height.end_y())
+    if size <= 0 || top <= bottom { fail unsupported("no room between the lowest and highest block") }
+    Basics {
+        heights: HeightRange { min_y: bottom, height: top - bottom, sea_level: small_i32(root.field("sea_level")?)? }
+        fluid: read_state(root.field("default_fluid")?)?
+        is_legacy: root.field("legacy_random_source")?.as_bool()?
+        has_first_animals: !root.bool_or("disable_mob_generation", false)?
+    }
+}
+
+@derive(Copy)
+priv struct RouterFunctions {
+    final_density: Density
+    surface_level: Density
+    climate: ClimateFunctions
+    aquifers: Option<AquiferSettings>
+}
+
+priv fn read_functions(
+    mut l: DensityLoader, data: WorldgenData, root: std.json.Cursor,
+) -> RouterFunctions fails { std.json.Bad, DataError } {
+    let router = root.field("noise_router")?
+    let aquifers: Option<AquiferSettings> = .None
+    if root.opt_field("aquifers")? is .Some(json) {
+        aquifers = .Some(AquiferSettings {
+            barrier: read_density(mut l, data, json.field("barrier")?)?
+            floodedness: read_density(mut l, data, json.field("fluid_level_floodedness")?)?
+            spread: read_density(mut l, data, json.field("fluid_level_spread")?)?
+            lava: read_density(mut l, data, json.field("lava")?)?
+            exclusion: read_density(mut l, data, json.field("exclusion")?)?
+            surface_level: read_density(mut l, data, json.field("surface_level")?)?
+        })
+    }
+    RouterFunctions {
+        final_density: read_density(mut l, data, router.field("final_density")?)?
+        surface_level: read_density(mut l, data, router.field("chunk_surface_level")?)?
+        climate: ClimateFunctions {
+            temperature: read_density(mut l, data, router.field("temperature")?)?
+            humidity: read_density(mut l, data, router.field("vegetation")?)?
+            continentalness: read_density(mut l, data, router.field("continents")?)?
+            erosion: read_density(mut l, data, router.field("erosion")?)?
+            depth: read_density(mut l, data, router.field("depth")?)?
+            weirdness: read_density(mut l, data, router.field("ridges")?)?
+        }
+        aquifers
+    }
+}
+
+priv fn read_temperatures(data: WorldgenData) -> Vec<BiomeTemperature> fails { DataError } {
+    let all: Vec<BiomeTemperature> = []
+    for id in 0..biome_count(data) {
+        let file = file_of_biome(data, id)
+        let root = data.open(file)?
+        all.push(try {
+            BiomeTemperature {
+                base: json_f32(root.field("temperature")?)?
+                patchy: root.str_or("temperature_modifier", "none")? == "frozen"
+                rains: root.bool_or("has_precipitation", true)?
+            }
+        } catch { std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected) })
+    }
+    all
+}
+
+/// The caches that one worker needs for itself to generate chunks. It works best on chunks near each other.
+pub struct ChunkScratch {
+    priv densities: Scratch
+    /// The biome cells of chunks made lately, in buckets like those of a chunk pool.
+    priv biomes: Vec<Vec<PoolEntry<Vec<u16>>>>
+    /// The biomes that decide which caves start in a chunk, if that depends on them.
+    priv carver_biomes: Map<world.ChunkPos, u16>
+}
+
+const BIOME_BUCKETS: u64 = 256
+
+pub fn WorldGenerator.new_scratch(t: WorldGenerator) -> ChunkScratch {
+    let biomes: Vec<Vec<PoolEntry<Vec<u16>>>> = []
+    for _ in 0..BIOME_BUCKETS { biomes.push([]) }
+    ChunkScratch { densities: t.graph.new_scratch(), biomes, carver_biomes: Map.new() }
+}
+
+/// The chunk at `pos` without what decorates it: no ores, no plants and no structures. Enough to look
+/// for land, and much faster for a single chunk.
+pub fn WorldGenerator.generate_terrain(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> world.Chunk {
+    let restless: Vec<world.BlockPos> = []
+    t.lay_terrain(mut s, pos, mut restless)
+}
+
+/// Like `generate_terrain`. Adds the fluids that have to start flowing to `restless`.
+pub fn WorldGenerator.lay_terrain(
+    t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos, mut restless: Vec<world.BlockPos>,
+) -> world.Chunk {
+    let biomes = generate_biomes(t, mut s, pos)
+    let cuts = find_cuts(t, mut s, pos)
+    let ids = fill_chunk(t, mut s.densities, pos, biomes, cuts, mut restless)
+    let chunk = world.Chunk.empty(pos, t.height, world.Biome { id: 0 })
+    let index: u64 = 0
+    for cells in move biomes {
+        let blocks = std.mem.take(mut ids[index])
+        chunk.set_section(index, world.Section.from_cells(world.Cells.from_ids(move blocks), move cells))
+        index += 1
+    }
+    chunk
+}
+
+pub fn WorldGenerator.sea_level(t: WorldGenerator) -> i32 { t.seas.sea_level }
+
+/// Whether new land starts with animals on it.
+pub fn WorldGenerator.has_first_animals(t: WorldGenerator) -> bool { t.has_first_animals }
+
+/// The biomes of a chunk's blocks, by section.
+pub fn generate_biomes(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> Vec<world.Cells> {
+    let rows = t.height.sections.to_u64() * 4
+    let ids = Vec.filled(BLEND_WIDTH * BLEND_WIDTH * (rows + 2), 0u16)
+    for x in 0..BLEND_WIDTH {
+        for z in 0..BLEND_WIDTH {
+            let (cell_x, cell_z) = (pos.x * 4 + x.to_i32() - 1, pos.z * 4 + z.to_i32() - 1)
+            let (bucket, place) = find_biomes(t, mut s, world.ChunkPos { x: cell_x >> 2, z: cell_z >> 2 })
+            let near = s.biomes[bucket][place].item
+            let from = ((cell_x & 3) * 4 + (cell_z & 3)).to_u64() * rows
+            let to = (x * BLEND_WIDTH + z) * (rows + 2)
+            let _ = std.slice.copy_from(mut ids[to + 1..to + 1 + rows], near[from..from + rows])
+            // Beyond the top and bottom, the outermost cells repeat.
+            ids[to] = near[from]
+            ids[to + rows + 1] = near[from + rows - 1]
+        }
+    }
+    BiomeCells { chunk: pos, height: t.height, ids }.blend(t.zoom_seed)
+}
+
+/// Makes sure that the biome cells of the chunk at `pos` are at hand. Answers their bucket and place in it.
+priv fn find_biomes(t: WorldGenerator, mut s: ChunkScratch, pos: world.ChunkPos) -> (u64, u64) {
+    let index = chunk_bucket(pos, BIOME_BUCKETS)
+    for place in 0..s.biomes[index].len() { if s.biomes[index][place].pos == pos { return (index, place) } }
+    let entry = PoolEntry { pos, item: biome_cells(t, mut s.densities, pos), uses: 0 }
+    keep_entry(mut s.biomes[index], move entry, std.u32.MAX)
+    (index, s.biomes[index].len() - 1)
+}
+
+/// The biomes of a chunk's 4x4x4 cells, by x, then z, then y.
+priv fn biome_cells(t: WorldGenerator, mut s: Scratch, pos: world.ChunkPos) -> Vec<u16> {
+    let volume = Volume {
+        size_x: 4, size_y: t.height.sections.to_u64() * 4, size_z: 4
+        min_x: pos.x * 16, min_y: t.height.min_y(), min_z: pos.z * 16, step_x: 4, step_y: 4, step_z: 4
+    }
+    let ids = Vec.filled(volume.len(), 0u16)
+    match t.biomes {
+        .End => each_block(volume) { (i: u64, x: i32, y: i32, z: i32) -> () => ids[i] = end_biome(t, mut s, x, y, z).id }
+        .Fixed(only) => std.slice.fill(mut ids, only.id)
+        .Checkerboard { biomes, shift } => {
+            each_block(volume) { (i: u64, x: i32, _: i32, z: i32) -> () => ids[i] = on_board(biomes, shift, x, z).id }
+        }
+        .Nearest { tree, .. } => {
+            let c = t.climate
+            let values: Vec<Vec<f32>> = []
+            for d in [c.temperature, c.humidity, c.continentalness, c.erosion, c.depth, c.weirdness] {
+                let buffer = s.take(volume.len())
+                t.graph.sample_volume(mut s, d, mut buffer, volume)
+                values.push(move buffer)
+            }
+            // Where two biomes are as near, the one found last wins, so the order is vanilla's.
+            let last: Option<u32> = .None
+            for section in 0..t.height.sections.to_u64() {
+                for x in 0..4u64 {
+                    for y in section * 4..section * 4 + 4 {
+                        for z in 0..4u64 {
+                            let i = volume.index(x, y, z)
+                            let at = Climate {
+                                temperature: quantize_climate(values[0][i]), humidity: quantize_climate(values[1][i])
+                                continentalness: quantize_climate(values[2][i]), erosion: quantize_climate(values[3][i])
+                                depth: quantize_climate(values[4][i]), weirdness: quantize_climate(values[5][i])
+                            }
+                            ids[i] = tree.find(at, mut last).id
+                        }
+                    }
+                }
+            }
+            for buffer in move values { s.give(move buffer) }
+        }
+    }
+    ids
+}
+
+/// The biome of a square of a checkerboard.
+priv fn on_board(biomes: Vec<world.Biome>, shift: i32, x: i32, z: i32) -> world.Biome {
+    // Vanilla shifts the cells, which the CPU does by the last five bits of `scale + 2` only.
+    biomes[floor_mod(((x >> 2) >> (shift & 31)) + ((z >> 2) >> (shift & 31)), biomes.len().to_i32()).to_u64()]
+}
+
+priv fn end_biome(t: WorldGenerator, mut s: Scratch, x: i32, y: i32, z: i32) -> world.Biome {
+    let (chunk_x, chunk_z) = ((x >> 4).to_i64(), (z >> 4).to_i64())
+    if chunk_x * chunk_x + chunk_z * chunk_z <= 4096 { return gamedata.biome.THE_END }
+    let land = t.graph.sample(mut s, t.climate.erosion, (x >> 4) * 16 + 8, y, (z >> 4) * 16 + 8)
+    if land > 0.25 { return gamedata.biome.END_HIGHLANDS }
+    if land >= -0.0625 { return gamedata.biome.END_MIDLANDS }
+    if land < -0.21875 { gamedata.biome.SMALL_END_ISLANDS } else { gamedata.biome.END_BARRENS }
+}
+
+const END_BIOMES: [world.Biome; 5] = [
+    gamedata.biome.THE_END, gamedata.biome.END_HIGHLANDS, gamedata.biome.END_MIDLANDS, gamedata.biome.SMALL_END_ISLANDS
+    gamedata.biome.END_BARRENS
+]

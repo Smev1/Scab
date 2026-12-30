@@ -1,0 +1,249 @@
+/// Windows of slots, and what each click in them does.
+namespace menus
+
+@derive(Copy, Eq, Show)
+pub enum MenuKind {
+    /// The player's own window, which is always there.
+    Inventory
+    /// A crafting table: its result, then nine cells.
+    Crafting
+    /// A chest, barrel, hopper or dispenser with this many slots.
+    Storage { size: u8 }
+    /// A chest on a jukebox, which plays the discs in it.
+    Playlist
+    /// A book to read. The player's slots are not in this window.
+    Lectern
+    /// Like a chest, but it refuses other shulker boxes.
+    ShulkerBox
+    /// A furnace, blast furnace or smoker: what cooks, by recipes of this kind, the fuel, the result.
+    Furnace { recipes: gamedata.RecipeKind }
+    /// Three bottles, what goes into them, and blaze powder.
+    BrewingStand
+    /// What gets enchanted, and lapis lazuli.
+    Enchanting
+    /// Two items and what they make.
+    Anvil
+    /// Two items and what they make.
+    Grindstone
+    /// A template, a base, an addition, and what they make.
+    Smithing
+    /// What gets cut, and the result.
+    Stonecutter
+    /// A banner, a dye, a pattern, and the new banner.
+    Loom
+    /// A map, what changes it, and the new map.
+    Cartography
+    /// What a beacon asks for a power.
+    Beacon
+    /// The nine cells of a crafter. What they make is shown after the player's slots.
+    Crafter
+    /// Two items to pay with, and what they buy. `Work.trades` are the offers.
+    Merchant
+    /// The saddle and armor of an animal of this kind, then its chest, in three rows of `columns`.
+    Mount { animal: gamedata.EntityType, columns: u8 }
+}
+
+/// How a player clicked, in the order of the protocol.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum ClickKind {
+    /// Takes, puts down or swaps with what the cursor holds. The slot is `OUTSIDE` to throw it away.
+    Pickup
+    /// Shift and click.
+    QuickMove
+    /// With a number key, or the key for the other hand.
+    Swap
+    /// Middle click in creative mode.
+    Clone
+    /// The drop key over a slot.
+    Throw
+    /// Dragging over slots: a start, one click for each slot, and an end.
+    QuickCraft
+    /// Double click.
+    PickupAll
+}
+
+@derive(Copy, Eq, Show)
+pub struct Click {
+    pub slot: i16
+    pub button: i8
+    pub kind: ClickKind
+}
+
+/// The slot number of a click next to the window.
+pub const OUTSIDE: i16 = -999
+/// The button number of the key that swaps with the other hand.
+priv const OFFHAND_BUTTON: i8 = 40
+pub const SHULKER_BOX_SLOTS: u64 = 27
+/// The slots of the player that every window shows after its own.
+priv const SHARED_SLOTS: u64 = 36
+
+/// A window that a player has open. The player's slots stay with the player.
+pub struct Menu {
+    pub kind: MenuKind
+    /// The slots of its own, before the player's. Those of a chest belong to the block: whoever owns
+    /// the block puts them here for the length of a click.
+    pub slots: Vec<Option<items.ItemStack>>
+    /// What the cursor holds.
+    pub carried: Option<items.ItemStack>
+    pub work: Work
+    /// What a crafter shows that it would make. Nobody can take it.
+    pub preview: Option<items.ItemStack>
+    /// The cells for which `preview` holds.
+    previewed: Vec<Option<items.ItemStack>>
+    drag: Drag
+}
+
+@derive(Copy, Eq)
+priv enum DragStage { None, Dragging }
+
+priv struct Drag {
+    stage: DragStage
+    /// 0 shares the stack out, 1 puts one in each slot, 2 fills them in creative mode.
+    style: u8
+    slots: Vec<u64>
+}
+
+pub fn Menu.new(kind: MenuKind) -> Menu {
+    let own: u64 = match kind {
+        .Inventory => 0,
+        .Crafting => 10,
+        .Crafter => 9,
+        .Storage(size) => size.to_u64(),
+        .ShulkerBox | .Playlist => SHULKER_BOX_SLOTS,
+        .Lectern | .Beacon => 1,
+        .Furnace(_) => 3,
+        .BrewingStand => 5,
+        .Enchanting => 2,
+        .Stonecutter => 2,
+        .Anvil | .Grindstone | .Cartography | .Merchant => 3,
+        .Smithing | .Loom => 4,
+        .Mount { columns, .. } => BAGS_START + BAG_ROWS * columns.to_u64(),
+    }
+    Menu {
+        kind
+        slots: Vec.filled(own, .None)
+        carried: .None
+        work: Work.new()
+        preview: .None
+        previewed: []
+        drag: Drag { stage: .None, style: 0, slots: [] }
+    }
+}
+
+/// How many slots the client counts, but for the preview of a crafter.
+pub fn Menu.slot_count(menu: Menu) -> u64 {
+    match menu.kind {
+        .Inventory => INVENTORY_SLOTS,
+        .Lectern => menu.slots.len(),
+        _ => menu.slots.len() + SHARED_SLOTS,
+    }
+}
+
+/// Where the window's slot number `slot` is among the player's, or `.None` if it is the window's own.
+pub fn Menu.player_slot(menu: Menu, slot: u64) -> Option<u64> {
+    if menu.kind is .Inventory { return .Some(slot) }
+    if slot < menu.slots.len() { return .None }
+    .Some(slot - menu.slots.len() + MAIN_START)
+}
+
+/// Carries out a click. `inventory` is the player's. Gives back what falls on the ground. A click
+/// that no client can make does nothing.
+pub fn Menu.click(
+    mut menu: Menu,
+    mut inventory: Vec<Option<items.ItemStack>>,
+    click: Click,
+    owner: Owner,
+) -> Vec<items.ItemStack>
+    requires inventory.len() == INVENTORY_SLOTS && owner.selected < 9
+{
+    if click.slot != OUTSIDE && (click.slot < -1 || click.slot.to_i64() >= menu.slot_count().to_i64()) {
+        return []
+    }
+    // Honest clients have nothing to click there.
+    if menu.kind is .Lectern { return [] }
+    let table = lay_table(mut menu, mut inventory, owner)
+    if click.kind is .QuickCraft {
+        drag_over(mut table, click, mut menu.drag)
+    } else if menu.drag.stage is .Dragging {
+        // Any other click ends a drag, and does nothing else.
+        stop_drag(mut menu.drag)
+    } else {
+        single_click(mut table, click)
+    }
+    clear_table(move table, mut menu, mut inventory)
+}
+
+/// Closes the window: the cursor's stack and the crafting grid go back to the player. Gives back
+/// what falls on the ground.
+pub fn Menu.close(
+    mut menu: Menu,
+    mut inventory: Vec<Option<items.ItemStack>>,
+    selected: u8,
+) -> Vec<items.ItemStack>
+    requires inventory.len() == INVENTORY_SLOTS && selected < 9
+{
+    stop_drag(mut menu.drag)
+    let returned: Vec<items.ItemStack> = []
+    if menu.carried.take() is .Some(stack) { returned.push(stack) }
+    match menu.kind {
+        .Inventory => {
+            inventory[RESULT_SLOT] = .None
+            for i in GRID_START..GRID_END {
+                if inventory[i].take() is .Some(stack) { returned.push(stack) }
+            }
+        }
+        .Crafting => {
+            menu.slots[RESULT_SLOT] = .None
+            for i in 1..10u64 {
+                if menu.slots[i].take() is .Some(stack) { returned.push(stack) }
+            }
+        }
+        .Enchanting | .Anvil | .Grindstone | .Smithing | .Stonecutter | .Loom | .Cartography | .Merchant => {
+            // The last slot shows the result, except in an enchanting table.
+            let given = if menu.kind is .Enchanting { menu.slots.len() } else { menu.slots.len() - 1 }
+            for i in 0..given {
+                if menu.slots[i].take() is .Some(stack) { returned.push(stack) }
+            }
+        }
+        .Storage(_) | .Playlist | .Lectern | .ShulkerBox | .Furnace(_) | .BrewingStand | .Crafter | .Beacon | .Mount { .. } => (),
+    }
+    let dropped: Vec<items.ItemStack> = []
+    // Beacons throw the payment out, unlike the stations.
+    if menu.kind is .Beacon && menu.slots[0].take() is .Some(payment) { dropped.push(payment) }
+    for stack in move returned {
+        if add(mut inventory, stack, selected) is .Some(rest) { dropped.push(rest) }
+    }
+    dropped
+}
+
+/// Works out again what the crafting grid makes, after something other than a click changed it.
+pub fn Menu.update_result(mut menu: Menu, mut inventory: Vec<Option<items.ItemStack>>) {
+    match menu.kind {
+        .Inventory => { inventory[RESULT_SLOT] = menu.make(inventory.view_of()[GRID_START..GRID_END], 2) }
+        .Crafting => { menu.slots[RESULT_SLOT] = menu.make(menu.slots.view_of()[1..10], 3) }
+        _ => (),
+    }
+}
+
+/// Works out again what a crafter would make, if its cells changed.
+pub fn Menu.update_preview(mut menu: Menu) {
+    if !(menu.kind is .Crafter) || menu.previewed == menu.slots { return }
+    menu.previewed = menu.slots.clone()
+    menu.preview = made_by(menu.slots.view_of(), 3, menu.work.maps)
+}
+
+/// Whether a cell of a crafter is among those that are shut.
+pub fn is_shut(shut: u16, slot: u64) -> bool { slot < 9 && shut >> slot.to_u16() & 1 == 1 }
+
+/// What a grid makes, for a crafter, which knows no player.
+priv fn made_by(grid: [Option<items.ItemStack>], width: u64, maps: [KnownMap]) -> Option<items.ItemStack> {
+    match craft(grid, width, maps) {
+        .Some(crafted) => .Some(crafted.result.clone()),
+        .None => .None,
+    }
+}
+
+priv fn stop_drag(mut drag: Drag) {
+    drag.stage = .None
+    drag.slots.clear()
+}

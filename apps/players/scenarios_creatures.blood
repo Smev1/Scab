@@ -1,0 +1,161 @@
+/// Golems and monsters.
+namespace players
+
+/// Puts a pumpkin on a body and waits for it to come to life.
+priv fn Stage.crown(mut stage: Stage, who: u64, top: world.BlockPos, kind: gamedata.EntityType, what: str)
+    needs { Outside } fails { Trouble }
+{
+    let known = stage.players[who].entity_ids()
+    stage.players[who].hold(gamedata.item.CARVED_PUMPKIN)
+    let _ = stage.players[who].place_on(top)
+    let _ = stage.find(who, what) { player => player.newcomer(kind, known) }?
+}
+
+/// A pumpkin brings snow, iron and copper to life.
+priv fn golems(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join("sculptor")?
+    let iron = gamedata.item.IRON_BLOCK
+    let ground = stage.workshop(who)?
+    let foot = stage.put(who, iron, ground)?
+    let chest = stage.put(who, iron, foot)?
+    for side in [-1i32, 1] {
+        let prop = stage.put(who, gamedata.item.STONE, world.BlockPos { x: ground.x + side, ..ground })?
+        let _ = stage.put(who, iron, prop)?
+        let _ = stage.players[who].dig(prop)
+        stage.wait(who, "the prop to break") { player => player.sees_air(prop) }?
+    }
+    stage.crown(who, chest, gamedata.entity.IRON_GOLEM, "the iron golem")?
+    stage.wait(who, "the iron to vanish") { player => player.sees_air(chest) }?
+
+    // Away from the golem, which may stand in the way.
+    let ground = stage.workshop(who)?
+    let body = stage.put(who, gamedata.item.COPPER_BLOCK, ground)?
+    stage.crown(who, body, gamedata.entity.COPPER_GOLEM, "the copper golem")?
+    stage.wait(who, "the chest of the copper golem") { player =>
+        if player.block(body) is .Some(state) { gamedata.block_of(state) == gamedata.block.COPPER_CHEST } else { false }
+    }?
+
+    let ground = stage.workshop(who)?
+    let foot = stage.put(who, gamedata.item.SNOW_BLOCK, ground)?
+    let body = stage.put(who, gamedata.item.SNOW_BLOCK, foot)?
+    stage.crown(who, body, gamedata.entity.SNOW_GOLEM, "the snow golem")?
+}
+
+/// The number of the event that shows how something teleports.
+priv const TELEPORTS: i8 = 46
+
+/// An enderman teleports away before an arrow hits it.
+priv fn skittish_enderman(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let before = stage.find(who, "the difficulty") { player => player.difficulty }?
+    stage.players[who].command("difficulty easy")
+    let outcome = try stage.scare_an_enderman(who)
+    // Later scenarios count on it.
+    stage.players[who].command("difficulty ${["peaceful", "easy", "normal", "hard"][before.to_u64()]}")
+    stage.wait(who, "the old difficulty") { player => player.difficulty == .Some(before) }?
+    outcome?
+}
+
+priv fn Stage.scare_an_enderman(mut stage: Stage, who: u64) needs { Outside } fails { Trouble } {
+    stage.wait(who, "monsters to be allowed") { player => player.difficulty == .Some(1) }?
+    let me = stage.players[who].entity
+    let ground = stage.workshop(who)?
+    // Else it may walk under a tree, where nobody can hover over it.
+    stage.pen(who, ground)?
+    stage.players[who].set_creative(37, gamedata.item.ARROW, 5)
+    let enderman = stage.hatch(who, gamedata.item.ENDERMAN_SPAWN_EGG, gamedata.entity.ENDERMAN, ground)?.id
+    stage.players[who].hold(gamedata.item.BOW)
+    for _ in 0..8 {
+        // It can also leave by itself, too far to be seen.
+        let .Some(it) = stage.players[who].entity(enderman) else { break }
+        if stage.players[who].happened.contains((enderman, TELEPORTS)) { break }
+        stage.fly_to(who, world.Vec3 { y: it.at.y + 6.0, ..it.at })?
+        stage.settle(200)?
+        let .Some(it) = stage.players[who].entity(enderman) else { break }
+        let (yaw, pitch) = stage.players[who].aim(world.Vec3 { y: it.at.y + 1.5, ..it.at })
+        stage.shoot(who, yaw, pitch)?
+        stage.settle(500)?
+    }
+    let archer = stage.players[who]
+    expect(archer.happened.contains((enderman, TELEPORTS)), "the enderman stayed where it was")?
+    expect(archer.hits_on(enderman, "arrow", me) == 0, "the arrow hit the enderman")?
+}
+
+/// Cows, pigs and chickens look like the biome that they come into the world in.
+priv fn livestock(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let world.BlockPos { x, y, z } = stage.workshop(who)?
+    for (biome, looks) in [("snowy_plains", "minecraft:cold"), ("desert", "minecraft:warm"), ("plains", "minecraft:temperate")] {
+        stage.players[who].command("fillbiome ${x - 4} $y ${z - 4} ${x + 4} ${y + 4} ${z + 4} $biome")
+        for (kind, registry, field) in [
+            (gamedata.entity.COW, gamedata.registry.COW_VARIANT, 18u8)
+            (gamedata.entity.PIG, gamedata.registry.PIG_VARIANT, 19)
+            (gamedata.entity.CHICKEN, gamedata.registry.CHICKEN_VARIANT, 18)
+        ] {
+            let known = stage.players[who].entity_ids()
+            stage.players[who].command("summon ${kind.name()} $x ${y + 1} $z")
+            let animal = stage.find(who, "a new ${kind.name()}") { player => player.newcomer(kind, known) }?.id
+            stage.settle(200)?
+            // Without a word about it, clients draw the one for temperate places.
+            let usual = registry.id_of("minecraft:temperate") ?? 0
+            let told: Option<i32> = if stage.players[who].entity(animal) is .Some(it) { it.look(field) } else { .None }
+            let seen = told ?? usual.to_i32()
+            expect(seen == (registry.id_of(looks) ?? 0).to_i32(), "a ${kind.name()} in $biome looks like number $seen")?
+            stage.players[who].command("kill @e[type=${kind.name()},distance=..16]")
+        }
+    }
+}
+
+/// A spawner brings cows onto the grass around it, a few at a time.
+priv fn cow_spawner(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    let known = stage.players[who].entity_ids()
+    let cage = stage.put(who, gamedata.item.SPAWNER, ground)?
+    // An egg on a spawner makes no mob, but tells it which ones to bring.
+    stage.players[who].hold(gamedata.item.COW_SPAWN_EGG)
+    let _ = stage.players[who].place_on(cage)
+    stage.wait(who, "the first cows") { player => player.new_cows(cage, known) > 0 }?
+    stage.settle(1000)?
+    let cows = stage.players[who].new_cows(cage, known)
+    expect(cows <= 4, "$cows cows came at once")?
+    let _ = stage.players[who].dig(cage)
+    stage.wait(who, "the spawner to break") { player => player.sees_air(cage) }?
+}
+
+/// How many cows there are around a place that were not there before.
+priv fn Player.new_cows(player: Player, place: world.BlockPos, known: Vec<i32>) -> u64 {
+    let middle = over(place, 0.0)
+    player.entities.count { it =>
+        it.kind == gamedata.entity.COW && !known.contains(it.id) && is_near(it.at, middle, 9.0)
+    }
+}
+
+/// The field of a strider's looks that says whether it shivers.
+priv const SHIVERS: u8 = 19
+
+/// A strider shivers on stone, finds lava nearby, and stands on it.
+priv fn strider_on_lava(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    let (x, y, z) = (ground.x, ground.y + 20, ground.z)
+    stage.fly_to(who, over(ground, 28.0))?
+    stage.players[who].command("fill ${x - 5} $y ${z - 3} ${x + 5} ${y + 1} ${z + 3} stone")
+    stage.players[who].command("fill $x ${y + 1} ${z - 2} ${x + 4} ${y + 1} ${z + 2} lava")
+    let corner = world.BlockPos { x: x + 4, y: y + 1, z: z + 2 }
+    stage.wait(who, "the lava") { player => player.sees(gamedata.state.LAVA, corner) }?
+    let known = stage.players[who].entity_ids()
+    stage.players[who].command("summon strider ${x - 3} ${y + 2} $z")
+    let strider = stage.find(who, "the strider") { player => player.newcomer(gamedata.entity.STRIDER, known) }?.id
+    stage.wait(who, "the strider to shiver") { player => player.shivers(strider) == .Some(1) }?
+    stage.wait(who, "the strider to warm up", { player => player.shivers(strider) == .Some(0) }, 30)?
+    stage.settle(1000)?
+    let at = stage.players[who].place_of(strider)?
+    expect((at.y - y.to_f64() - 1.5).abs() < 0.01, "the strider is at $at, on lava at ${y + 1}")?
+    stage.players[who].command("fill ${x - 5} $y ${z - 3} ${x + 5} ${y + 1} ${z + 3} air")
+    stage.settle(300)?
+}
+
+priv fn Player.shivers(player: Player, strider: i32) -> Option<i32> {
+    if player.entity(strider) is .Some(it) { it.look(SHIVERS) } else { .None }
+}

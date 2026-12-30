@@ -1,0 +1,82 @@
+{
+    "_comment": "Scab Pterodactyl egg (PTDL_v2). Import in Admin -> Eggs -> Import Egg.",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-30T00:00:00+00:00",
+    "name": "Scab",
+    "author": "Smev1",
+    "description": "Scab runs the Bloodcraft core (Minecraft 26.4.1) with scab-edge for EaglercraftX 1.8.8 and Bedrock server-list ping in one container. The primary port is the Java core; set EAGLER_PORT and BEDROCK_PORT to extra allocations for the edge. Installs bloodcraft and scab-edge from a Smev1/Scab release. Not an official Minecraft product; not approved by or associated with Mojang or Microsoft.",
+    "features": [],
+    "docker_images": {
+        "ghcr.io/pterodactyl/yolks:debian_bookworm": "ghcr.io/pterodactyl/yolks:debian_bookworm"
+    },
+    "file_denylist": [],
+    "startup": "bash start.sh",
+    "config": {
+        "files": "{\n    \"server.properties\": {\n        \"parser\": \"properties\",\n        \"find\": {\n            \"server-ip\": \"0.0.0.0\",\n            \"server-port\": \"{{server.build.default.port}}\"\n        }\n    }\n}",
+        "startup": "{\n    \"done\": \"bloodcraft: Minecraft\"\n}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\nset -euo pipefail\n\ncd /mnt/server\n\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -y\napt-get install -y --no-install-recommends ca-certificates curl jq tar\nrm -rf /var/lib/apt/lists/*\n\ncase \"$(uname -m)\" in\n    x86_64|amd64) ARCH=\"x86_64\" ;;\n    aarch64|arm64) ARCH=\"aarch64\" ;;\n    *)\n        echo \"Unsupported architecture: $(uname -m). Scab releases support x86_64 and aarch64.\"\n        exit 1\n        ;;\nesac\n\nREPO=\"Smev1/Scab\"\nASSET=\"scab-linux-${ARCH}.tar.gz\"\nVERSION=\"${VERSION:-latest}\"\n\nif [ \"$VERSION\" = \"latest\" ]; then\n    RELEASE_URL=\"https://api.github.com/repos/${REPO}/releases/latest\"\nelse\n    RELEASE_URL=\"https://api.github.com/repos/${REPO}/releases/tags/${VERSION}\"\nfi\n\necho \"Finding ${ASSET} in ${REPO} release ${VERSION}...\"\nif ! RELEASE_JSON=\"$(curl -fsSL -H \"Accept: application/vnd.github+json\" \"$RELEASE_URL\")\"; then\n    echo \"Could not find release ${VERSION} in ${REPO}.\"\n    echo \"Publish a release first: run the Release workflow in ${REPO} with a tag such as v0.1.0, or push a v* tag.\"\n    exit 1\nfi\n\nDOWNLOAD_URL=\"$(printf '%s' \"$RELEASE_JSON\" | jq -r --arg name \"$ASSET\" 'first(.assets[]? | select(.name == $name) | .browser_download_url) // empty')\"\nif [ -z \"$DOWNLOAD_URL\" ]; then\n    echo \"Release ${VERSION} has no ${ASSET} asset.\"\n    echo \"Check that the Release workflow finished for both x86_64 and aarch64.\"\n    exit 1\nfi\n\necho \"Downloading ${DOWNLOAD_URL}\"\ncurl -fsSL \"$DOWNLOAD_URL\" -o /tmp/scab.tar.gz\ntar -xzf /tmp/scab.tar.gz -C /mnt/server\nrm -f /tmp/scab.tar.gz\nchmod +x /mnt/server/bloodcraft /mnt/server/scab-edge /mnt/server/start.sh\n\necho \"Installed Scab release ${VERSION} for ${ARCH}.\"\n",
+            "container": "debian:bookworm-slim",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Version",
+            "description": "Release tag of Smev1/Scab to install, for example v0.1.0, or latest for the newest release. Releases are built by the Release workflow of the repository.",
+            "env_variable": "VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:40|regex:/^[A-Za-z0-9._-]+$/",
+            "field_type": "text"
+        },
+        {
+            "name": "EaglercraftX Port",
+            "description": "TCP port of scab-edge for EaglercraftX status, handshake and the game bridge. Create another allocation with this port in the panel and enter the allocation's port here.",
+            "env_variable": "EAGLER_PORT",
+            "default_value": "8080",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1024,65535",
+            "field_type": "text"
+        },
+        {
+            "name": "Bedrock Ping Port",
+            "description": "UDP port of scab-edge for the Bedrock server-list ping. Create another allocation with this port in the panel and enter the allocation's port here. Bedrock clients can only ping; they cannot join yet.",
+            "env_variable": "BEDROCK_PORT",
+            "default_value": "19132",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1024,65535",
+            "field_type": "text"
+        },
+        {
+            "name": "World Name",
+            "description": "Folder for the world save inside the server directory. The world uses flat terrain unless Core Flags adds --server-jar PATH with an uploaded Minecraft server jar.",
+            "env_variable": "WORLD_NAME",
+            "default_value": "world",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:64|regex:/^[A-Za-z0-9_][A-Za-z0-9._-]*$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Core Flags",
+            "description": "Extra arguments for bloodcraft, for example --survival, --max-players 20 or --server-jar server.jar. --offline (the default) is needed for EaglercraftX joins because the bridge logs in without Mojang authentication. Clear this value to use online mode for Java only; EaglercraftX joins then fail.",
+            "env_variable": "CORE_FLAGS",
+            "default_value": "--offline",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:200",
+            "field_type": "text"
+        }
+    ]
+}

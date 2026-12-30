@@ -1,0 +1,71 @@
+/// RakNet's unconnected ping and pong. Bedrock clients and server-list scanners send a ping to `UDP 19132` and
+/// read the pong to show the server as online. Full Bedrock play also needs the RakNet connection handshake,
+/// Bedrock login (ECDH, JWT, AES-GCM) and the game protocol on top; those are not in this file.
+namespace editions
+
+/// The 16 bytes that every unconnected RakNet packet carries.
+pub const RAKNET_MAGIC: [u8; 16] = [
+    0x00, 0xFF, 0xFF, 0x00, 0xFE, 0xFE, 0xFE, 0xFE, 0xFD, 0xFD, 0xFD, 0xFD, 0x12, 0x34, 0x56, 0x78,
+]
+
+pub const RAKNET_UNCONNECTED_PING: u8 = 0x01
+pub const RAKNET_UNCONNECTED_PONG: u8 = 0x1C
+
+/// A ping for a server-list entry.
+pub fn raknet_ping(time: u64, client_guid: u64) -> Vec<u8> {
+    let w = writer()
+    w.u8(RAKNET_UNCONNECTED_PING)
+    w.u64_be(time)
+    w.raw(RAKNET_MAGIC)
+    w.u64_be(client_guid)
+    w.bytes
+}
+
+pub fn raknet_is_ping(data: [u8]) -> bool {
+    if data.len() < 33 || data[0] != RAKNET_UNCONNECTED_PING { return false }
+    for i in 0u64..16 { if data[9 + i] != RAKNET_MAGIC[i] { return false } }
+    true
+}
+
+/// The time value of a ping, to echo in the pong. `.None` if this is not a ping.
+pub fn raknet_ping_time(data: [u8]) -> Option<u64> {
+    if !raknet_is_ping(data) { return .None }
+    .Some(std.bytes.load_u64_be(data, 1))
+}
+
+/// The pong that answers a ping. The client shows the MOTD and the online counts from it.
+pub fn raknet_pong(time: u64, server_guid: u64, motd: str) -> Vec<u8> {
+    let w = writer()
+    w.u8(RAKNET_UNCONNECTED_PONG)
+    w.u64_be(time)
+    w.u64_be(server_guid)
+    w.raw(RAKNET_MAGIC)
+    w.short_string(motd)
+    w.bytes
+}
+
+/// The Bedrock server-list text: `MCPE;name;protocol;version;online;max;server id;line 2;game mode;mode number;port;port6;`.
+/// `protocol` is the Bedrock protocol number that the server claims to speak, such as `2259` for 1.26.70.
+/// Use `0` while no Bedrock session bridge exists, so that clients show the entry as not joinable.
+pub fn raknet_motd(
+    name: str, protocol: u16, version: str, online: u32, max: u32, server_id: i64, line2: str, port: u16,
+) -> str {
+    let mode: str = "Survival"
+    let mode_number: u32 = 1
+    let other: u16 = if port == 65535 { port } else { (port.to_u32() + 1).to_u16() }
+    "MCPE;$name;$protocol;$version;$online;$max;$server_id;$line2;$mode;$mode_number;$port;$other;"
+}
+
+/// Reads the text of a pong, or `.None` if the bytes are not a pong.
+pub fn raknet_pong_motd(data: [u8]) -> Option<str> {
+    if data.len() < 35 || data[0] != RAKNET_UNCONNECTED_PONG { return .None }
+    let r = reader(data)
+    let _ = r.u8() ?? return .None
+    let _ = r.u64_be() ?? return .None
+    let _ = r.u64_be() ?? return .None
+    let magic = r.raw(16) ?? return .None
+    for i in 0u64..16 { if magic[i] != RAKNET_MAGIC[i] { return .None } }
+    let .Some(length) = r.u16_be() else { return .None }
+    let .Some(bytes) = r.raw(length.to_u64()) else { return .None }
+    .Some(std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None })
+}

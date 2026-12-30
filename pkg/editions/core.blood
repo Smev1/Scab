@@ -1,0 +1,431 @@
+/// Java 26.4.1 (protocol 779) frames and the bridge packet translation to Java 1.8.8 (protocol 47).
+/// The bytes of the core's login, configuration and play packets are translated here; the edge supplies the sockets.
+namespace editions
+
+/// The core protocol version that Bloodcraft speaks.
+pub const CORE_VERSION: u32 = 779
+/// The compression threshold that Bloodcraft uses for configuration and play.
+pub const CORE_THRESHOLD: u64 = 256
+/// Worlds of the core are 384 blocks high: 24 sections, of which 4..19 are the 1.8.8 range 0..255.
+priv const CORE_SECTIONS: u64 = 24
+/// Only this many chunks around the player are kept for the 1.8.8 client, to bound the WebSocket outbox.
+priv const CHUNK_RADIUS: i32 = 1
+priv const MAX_CORE_FRAME: u64 = 4_000_000
+
+// Serverbound ids.
+pub const CORE_HANDSHAKE: u32 = 0
+pub const CORE_LOGIN_START: u32 = 0
+pub const CORE_LOGIN_ACK: u32 = 3
+pub const CORE_CONFIG_SETTINGS: u32 = 0
+pub const CORE_CONFIG_FINISH: u32 = 3
+pub const CORE_CONFIG_KEEPALIVE: u32 = 4
+pub const CORE_CONFIG_PONG: u32 = 5
+pub const CORE_CONFIG_PACK: u32 = 6
+pub const CORE_CONFIG_KNOWN_PACKS: u32 = 7
+pub const CORE_PLAY_ACCEPT: u32 = 0
+pub const CORE_PLAY_CHAT_SEND: u32 = 9
+pub const CORE_PLAY_BATCH: u32 = 11
+pub const CORE_PLAY_TICK_END: u32 = 13
+pub const CORE_PLAY_KEEPALIVE: u32 = 28
+pub const CORE_PLAY_LOADED: u32 = 44
+pub const CORE_PLAY_PONG: u32 = 45
+
+// Clientbound ids.
+pub const CORE_LOGIN_DISCONNECT: u32 = 0
+pub const CORE_LOGIN_FINISHED: u32 = 2
+pub const CORE_LOGIN_COMPRESSION: u32 = 3
+pub const CORE_CONFIG_CUSTOM: u32 = 1
+pub const CORE_CONFIG_DISCONNECT: u32 = 2
+pub const CORE_CONFIG_FINISHED: u32 = 3
+pub const CORE_CONFIG_CFG_KEEPALIVE: u32 = 4
+pub const CORE_CONFIG_PING: u32 = 5
+pub const CORE_CONFIG_PACK_PUSH: u32 = 9
+pub const CORE_CONFIG_SELECT_PACKS: u32 = 15
+pub const CORE_PLAY_DISCONNECT: u32 = 33
+pub const CORE_PLAY_GAME_EVENT: u32 = 40
+pub const CORE_PLAY_KEEP_ALIVE: u32 = 46
+pub const CORE_PLAY_CHUNK: u32 = 47
+pub const CORE_PLAY_LOGIN: u32 = 51
+pub const CORE_PLAY_PING: u32 = 63
+pub const CORE_PLAY_POSITION: u32 = 74
+pub const CORE_PLAY_SPAWN: u32 = 100
+pub const CORE_PLAY_HEALTH: u32 = 107
+pub const CORE_PLAY_TIME: u32 = 116
+pub const CORE_PLAY_CHAT_SYSTEM: u32 = 125
+pub const CORE_PLAY_BATCH_FINISHED: u32 = 12
+
+/// Reads frames of a core connection. The stream starts without compression and switches when `enable_compression` is
+/// called, after the bridge answers `LoginFinished`.
+pub struct CoreFrames {
+    priv buffer: Vec<u8>
+    priv at: u64
+    priv compressed: bool
+    priv max_frame: u64
+}
+
+pub enum CoreRead {
+    More
+    Bad
+    Packet { packet: Vec<u8> }
+}
+
+pub fn core_frames() -> CoreFrames {
+    CoreFrames { buffer: [], at: 0, compressed: false, max_frame: MAX_CORE_FRAME }
+}
+
+pub fn CoreFrames.enable_compression(mut d: CoreFrames) { d.compressed = true }
+
+pub fn CoreFrames.feed(mut d: CoreFrames, bytes: [u8]) {
+    if d.at > 0 {
+        d.buffer.consume(d.at)
+        d.at = 0
+    }
+    d.buffer.push_bytes(bytes)
+}
+
+/// The next core packet, its id first, or `.More` when bytes are missing and `.Bad` when the frame is broken.
+pub fn CoreFrames.next(mut d: CoreFrames) -> CoreRead {
+    let packet: Vec<u8> = []
+    let start = d.at
+    let at = start
+    let len: u64 = 0
+    let shift = 0u64
+    loop {
+        if at >= d.buffer.len() { return .More }
+        let b = d.buffer[at].to_u64()
+        len |= (b & 0x7F) << shift
+        at += 1
+        shift += 7
+        if b < 0x80 { break }
+        if shift >= 35 { return .Bad }
+    }
+    if len == 0 || len > d.max_frame { return .Bad }
+    if d.buffer.len() - at < len { return .More }
+    let frame = d.buffer[at..at + len]
+    if d.compressed {
+        let r = reader(frame)
+        let raw_len = r.var_int() ?? return .Bad
+        let rest = r.raw(r.left()) ?? return .Bad
+        if raw_len == 0 {
+            packet.push_bytes(rest)
+        } else {
+            let size = raw_len.to_u64()
+            if size > d.max_frame { return .Bad }
+            let options = std.compress.deflate.Options { max_out: size, size_hint: size }
+            let written = std.compress.deflate.inflate_zlib_into(rest, options, mut packet) catch {
+                std.compress.deflate.Error.Malformed => return .Bad
+                std.compress.deflate.Error.Truncated => return .Bad
+                std.compress.deflate.Error.OutputTooLarge => return .Bad
+                std.compress.deflate.Error.ChecksumMismatch => return .Bad
+                std.compress.deflate.Error.BlockLimit => return .Bad
+                std.compress.deflate.Error.UnsupportedDictionary => return .Bad
+            }
+            if written != size { return .Bad }
+        }
+    } else {
+        packet.push_bytes(frame)
+    }
+    d.at = at + len
+    .Packet { packet }
+}
+
+/// Wraps a core packet (its id and fields) in a frame. `compressed` must match the core connection's state.
+pub fn core_frame(id: u32, body: [u8], compressed: bool) -> Vec<u8> {
+    let w = writer()
+    w.var_int(id)
+    w.raw(body)
+    let data = w.bytes
+    let inner = writer()
+    if compressed {
+        if data.len() >= CORE_THRESHOLD {
+            inner.var_int(data.len().to_u32())
+            let _ = std.compress.deflate.deflate_zlib_into(data, mut inner.bytes)
+        } else {
+            inner.var_int(0)
+            inner.raw(data)
+        }
+    } else {
+        inner.raw(data)
+    }
+    let out = writer()
+    out.var_int(inner.bytes.len().to_u32())
+    out.raw(inner.bytes)
+    out.bytes
+}
+
+/// The handshake and Login Start that open a core connection for `name`. Offline mode gives the player the id of
+/// their name, so the UUID sent with Hello is the same offline UUID.
+pub fn core_login(host: str, port: u16, name: str, uuid: std.Uuid) -> Vec<u8> {
+    let h = writer()
+    h.var_int(CORE_VERSION)
+    h.var_string(host)
+    h.u16_be(port)
+    h.var_int(2) // Next state: login.
+    let hello = writer()
+    hello.var_string(name)
+    hello.u64_be(uuid.hi)
+    hello.u64_be(uuid.lo)
+    let out: Vec<u8> = []
+    out.push_bytes(core_frame(CORE_HANDSHAKE, h.bytes, false))
+    out.push_bytes(core_frame(CORE_LOGIN_START, hello.bytes, false))
+    out
+}
+
+pub fn core_login_ack() -> Vec<u8> {
+    core_frame(CORE_LOGIN_ACK, [], false)
+}
+
+/// The client settings body, shared by configuration and play.
+pub fn core_settings_body() -> Vec<u8> {
+    let w = writer()
+    w.var_string("en_us")
+    w.u8(8) // View distance.
+    w.var_int(0) // All chat.
+    w.u8(1) // Chat colors.
+    w.u8(0x7F) // All skin parts.
+    w.var_int(1) // Right hand.
+    w.u8(0) // No text filtering.
+    w.u8(1) // Listed.
+    w.var_int(0) // All particles.
+    w.bytes
+}
+
+pub fn core_config_settings() -> Vec<u8> {
+    core_frame(CORE_CONFIG_SETTINGS, core_settings_body(), true)
+}
+
+pub fn core_config_known_packs() -> Vec<u8> {
+    let w = writer()
+    w.var_int(0) // No known packs: the core sends the full registry data.
+    core_frame(CORE_CONFIG_KNOWN_PACKS, w.bytes, true)
+}
+
+pub fn core_config_finish() -> Vec<u8> {
+    core_frame(CORE_CONFIG_FINISH, [], true)
+}
+
+pub fn core_config_keepalive(token: u64) -> Vec<u8> {
+    let w = writer()
+    w.u64_be(token)
+    core_frame(CORE_CONFIG_KEEPALIVE, w.bytes, true)
+}
+
+pub fn core_config_pong(token: u64) -> Vec<u8> {
+    let w = writer()
+    w.u64_be(token)
+    core_frame(CORE_CONFIG_PONG, w.bytes, true)
+}
+
+/// Answers a resource pack push with "declined", which the core accepts when its pack is optional.
+pub fn core_config_pack_declined(uuid_bytes: [u8]) -> Vec<u8> {
+    let w = writer()
+    w.raw(uuid_bytes)
+    w.var_int(1) // Declined.
+    core_frame(CORE_CONFIG_PACK, w.bytes, true)
+}
+
+pub fn core_play_accept(teleport: u32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Vec<u8> {
+    let w = writer()
+    w.var_int(teleport)
+    w.f64_be(x)
+    w.f64_be(y)
+    w.f64_be(z)
+    w.f32_be(yaw)
+    w.f32_be(pitch)
+    core_frame(CORE_PLAY_ACCEPT, w.bytes, true)
+}
+
+pub fn core_play_loaded() -> Vec<u8> {
+    core_frame(CORE_PLAY_LOADED, [], true)
+}
+
+pub fn core_play_tick_end() -> Vec<u8> {
+    core_frame(CORE_PLAY_TICK_END, [], true)
+}
+
+pub fn core_play_batch_received(rate: f32) -> Vec<u8> {
+    let w = writer()
+    w.f32_be(rate)
+    core_frame(CORE_PLAY_BATCH, w.bytes, true)
+}
+
+pub fn core_play_keepalive(token: u64) -> Vec<u8> {
+    let w = writer()
+    w.u64_be(token)
+    core_frame(CORE_PLAY_KEEPALIVE, w.bytes, true)
+}
+
+pub fn core_play_chat(line: str) -> Vec<u8> {
+    let w = writer()
+    w.var_string(line)
+    w.u64_be(0) // Time.
+    w.u64_be(0) // Salt.
+    w.u8(0) // No signature.
+    w.var_int(0) // Seen messages.
+    w.raw([0, 0, 0, 0])
+    core_frame(CORE_PLAY_CHAT_SEND, w.bytes, true)
+}
+
+pub fn core_play_pong(token: u64) -> Vec<u8> {
+    let w = writer()
+    w.u64_be(token)
+    core_frame(CORE_PLAY_PONG, w.bytes, true)
+}
+
+/// The entity id in the core's first play packet (Join Game / Login).
+pub fn core_join_entity(body: [u8]) -> Option<u32> {
+    let r = reader(body)
+    r.u32_be()
+}
+
+@derive(Copy, Show)
+pub struct CorePosition {
+    pub teleport: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+}
+
+/// Reads the core's Player Position packet. It carries velocity, which the 1.8.8 answer does not.
+pub fn core_position(body: [u8]) -> Option<CorePosition> {
+    let r = reader(body)
+    let teleport = r.var_int() ?? return .None
+    let x = r.f64_be() ?? return .None
+    let y = r.f64_be() ?? return .None
+    let z = r.f64_be() ?? return .None
+    let _vx = r.f64_be() ?? return .None
+    let _vy = r.f64_be() ?? return .None
+    let _vz = r.f64_be() ?? return .None
+    let yaw = r.f32_be() ?? return .None
+    let pitch = r.f32_be() ?? return .None
+    .Some(CorePosition { teleport, x, y, z, yaw, pitch })
+}
+
+pub fn core_health(body: [u8]) -> Option<(f32, u32, f32)> {
+    let r = reader(body)
+    let health = r.f32_be() ?? return .None
+    let food = r.var_int() ?? return .None
+    let saturation = r.f32_be() ?? return .None
+    .Some((health, food, saturation))
+}
+
+pub fn core_time(body: [u8]) -> Option<u64> {
+    let r = reader(body)
+    r.u64_be()
+}
+
+pub fn core_keepalive(body: [u8]) -> Option<u64> {
+    let r = reader(body)
+    r.u64_be()
+}
+
+pub fn core_ping(body: [u8]) -> Option<u64> {
+    let r = reader(body)
+    r.u64_be()
+}
+
+/// Reads the shared spawn position: dimension name, packed block position, yaw and pitch.
+pub fn core_spawn(body: [u8]) -> Option<(i32, i32, i32)> {
+    let r = reader(body)
+    let _dimension = r.var_string() ?? return .None
+    let packed = r.u64_be() ?? return .None
+    let x = ((packed >> 38) & 0x3FF_FFFF).to_i32()
+    let y = ((packed >> 0) & 0xFFF).to_i32()
+    let z = ((packed >> 12) & 0x3FF_FFFF).to_i32()
+    .Some((if x >= 0x200_0000 { x - 0x400_0000 } else { x }, if y >= 0x800 { y - 0x1000 } else { y }, if z >= 0x200_0000 { z - 0x400_0000 } else { z }))
+}
+
+/// Reads the chunk coordinates from the start of a core chunk packet.
+pub fn core_chunk_coords(body: [u8]) -> Option<(i32, i32)> {
+    let r = reader(body)
+    let cx = r.u32_be() ?? return .None
+    let cz = r.u32_be() ?? return .None
+    .Some((cx.to_i32(), cz.to_i32()))
+}
+
+/// Turns a core LevelChunkWithLight packet into a 1.8.8 Chunk Data packet. The core's y range -64..319 is cut to
+/// 0..255 by keeping sections 4..19. Every block becomes the closest 1.8.8 block id; the sky is fully lit.
+pub fn core_chunk_188(body: [u8]) -> Option<Vec<u8>> {
+    let r = reader(body)
+    let cx = r.u32_be() ?? return .None
+    let cz = r.u32_be() ?? return .None
+    let maps = r.var_int() ?? return .None
+    for _ in 0..maps {
+        let _kind = r.var_int() ?? return .None
+        let words = r.var_int() ?? return .None
+        for _ in 0..words { let _word = r.u64_be() ?? return .None }
+    }
+    let data_len = r.var_int() ?? return .None
+    let data = r.raw(data_len.to_u64()) ?? return .None
+    let cr = reader(data)
+    let out: Vec<u8> = []
+    for section in 0..CORE_SECTIONS {
+        let _solid = cr.u16_be() ?? return .None
+        let _fluids = cr.u16_be() ?? return .None
+        let states = read_container(mut cr, 4096, 8) ?? return .None
+        let _biomes = read_container(mut cr, 64, 8) ?? return .None
+        if section >= 4 && section < 20 {
+            for state in states {
+                let legacy = legacy_block(state) << 4
+                out.push((legacy & 0xFF).to_u8())
+                out.push((legacy >> 8).to_u8())
+            }
+            for _ in 0..2048 { out.push(0) } // Block light.
+            for _ in 0..2048 { out.push(0xFF) } // Sky light.
+        }
+    }
+    for _ in 0..256 { out.push(1) } // Plains biome.
+    .Some(mc_chunk_data(cx.to_i32(), cz.to_i32(), out))
+}
+
+/// Reads a paletted container of `count` values (4096 block states, or 64 biomes). The bits per entry are palette
+/// indices up to `palette_max`, and direct values above that.
+priv fn read_container(mut r: Reader, count: u64, palette_max: u8) -> Option<Vec<u32>> {
+    let bits = r.u8() ?? return .None
+    let values: Vec<u32> = Vec.with_capacity(count)
+    if bits == 0 {
+        let one = r.var_int() ?? return .None
+        for _ in 0..count { values.push(one) }
+        return .Some(values)
+    }
+    let width = bits.to_u64()
+    if width > 16 { return .None }
+    let per_word = 64 / width
+    let mask = (1u64 << width) - 1
+    let words = (count + per_word - 1) / per_word
+    if bits > palette_max {
+        for _ in 0..words {
+            let word = r.u64_be() ?? return .None
+            for i in 0..per_word {
+                if values.len() < count { values.push(((word >> (i * width)) & mask).to_u32()) }
+            }
+        }
+        return .Some(values)
+    }
+    let colors = r.var_int() ?? return .None
+    if colors == 0 || colors > count { return .None }
+    let palette: Vec<u32> = Vec.with_capacity(colors.to_u64())
+    for _ in 0..colors { palette.push(r.var_int() ?? return .None) }
+    for _ in 0..words {
+        let word = r.u64_be() ?? return .None
+        for i in 0..per_word {
+            if values.len() < count {
+                let index = (word >> (i * width)) & mask
+                if index >= palette.len() { return .None }
+                values.push(palette[index])
+            }
+        }
+    }
+    .Some(values)
+}
+
+/// The JSON text that a 1.8.8 client shows for a message from the bridge.
+pub fn chat_json(message: str) -> str { "{\"text\":\"${json_escape(message)}\"}" }
+
+/// The chunk radius that the bridge keeps around the player.
+pub fn chunk_near(player_chunk: i32, chunk: i32) -> bool {
+    let delta = player_chunk - chunk
+    delta >= -CHUNK_RADIUS && delta <= CHUNK_RADIUS
+}

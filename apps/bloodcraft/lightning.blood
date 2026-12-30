@@ -1,0 +1,279 @@
+/// Lightning: where it strikes in thunderstorms, and what it does to those who are there.
+namespace bloodcraft
+
+pub struct Bolt {
+    /// Ticks until the current flash is over. Below 0, the bolt waits for the next one.
+    life: i32
+    /// How many more flashes there are.
+    flashes: u32
+    /// The player whose trident called it down.
+    cause: Option<u32> = .None
+    /// It hurts nobody and sets no fire.
+    is_harmless: bool = false
+    /// How many fires it lit so far.
+    pub fires: u32 = 0
+    /// Everyone it hit so far.
+    pub struck: Vec<u32> = []
+}
+
+/// One in so many chunks is struck in each tick of a thunderstorm.
+priv const STRIKES_ONE_IN: u64 = 100000
+/// How far away a lightning rod draws lightning.
+priv const ROD_RANGE: i32 = 128
+/// How far around a bolt it hits, and how far above that.
+priv const BOLT_REACH: f64 = 3.0
+priv const BOLT_HEIGHT: f64 = 6.0
+/// How far from a bolt someone counts as a bystander, and how far away players have still seen it.
+priv const BYSTANDER_REACH: f64 = 15.0
+priv const SEEN_FROM: f64 = 256.0
+priv const BOLT_DAMAGE: f32 = 5.0
+priv const BOLT_BURNS: i32 = 160
+/// Places around the strike that may catch fire as well, unless the game is easy.
+priv const SPARKS: u32 = 4
+
+pub fn Game.spawn_bolt(mut game: Game, at: world.Vec3, cause: Option<u32> = .None, is_harmless: bool = false) -> u32 {
+    let flashes = game.entities.random.below(3).to_u32() + 1
+    game.add_entity(gamedata.entity.LIGHTNING_BOLT, at, physics.ZERO, .Bolt(Bolt { life: 2, flashes, cause, is_harmless }))
+}
+
+pub fn Game.tick_bolt(mut game: Game, at: u64) {
+    let .Bolt(before) = game.entities.list[at].what else { return }
+    let bolt = before.clone()
+    let place = game.entities.list[at].body.position
+    if bolt.life == 2 {
+        bolt.fires += game.strike_blocks(place, bolt.is_harmless)
+        game.emit(gamedata.game_event.LIGHTNING_STRIKE, place, .Some(game.entities.list[at].id))
+    }
+    bolt.life -= 1
+    let is_over = bolt.life < 0 && bolt.flashes == 0
+    if !is_over && bolt.life < 0 && bolt.life < -game.entities.random.below(10).to_i32() {
+        bolt.flashes -= 1
+        bolt.life = 1
+        if !bolt.is_harmless {
+            let rules = game.chunks.lend_rules()
+            bolt.fires += rules.scorch(mut game, place.block(), 0)
+            game.finish_rules(rules)
+        }
+    }
+    if bolt.life >= 0 && !bolt.is_harmless { game.electrocute(place, mut bolt) }
+    let struck = bolt.struck.clone()
+    game.entities.list[at].what = .Bolt(bolt)
+    if is_over {
+        game.show_strike(at, place, struck)
+        game.entities.list[at].gone = true
+    }
+}
+
+/// Tells the players who saw a bolt whom it missed.
+priv fn Game.show_strike(mut game: Game, at: u64, place: world.Vec3, struck: [u32]) {
+    let bolt = game.entities.list[at].id
+    let bystanders: Vec<u32> = []
+    for id in game.living_near(space_around(place, BYSTANDER_REACH)) { if !struck.any({ hit => hit == id }) { bystanders.push(id) } }
+    for who in 0..game.players.len() {
+        if game.players[who].leaving || game.players[who].dimension != game.here { continue }
+        if physics.distance_squared(game.players[who].position, place) < SEEN_FROM * SEEN_FROM { game.note_strike(who, bolt, bystanders) }
+    }
+}
+
+/// What is up to `reach` around a bolt.
+priv fn space_around(place: world.Vec3, reach: f64) -> gamedata.Box {
+    gamedata.Box {
+        min: world.Vec3 { x: place.x - reach, y: place.y - reach, z: place.z - reach }
+        max: world.Vec3 { x: place.x + reach, y: place.y + BOLT_HEIGHT + reach, z: place.z + reach }
+    }
+}
+
+/// Everything in a box that is not dead, except for other lightning.
+priv fn Game.living_near(game: Game, space: gamedata.Box) -> Vec<u32> {
+    game.entities_touching(space).filter({ id =>
+        if game.find_player(id) is .Some(who) { return !game.players[who].vitals.life.is_dead() }
+        let .Some(at) = game.entities.find(id) else { return false }
+        if game.mob_at(at) is .Some(me) { return !game.entities.mobs[me.slot].life.is_dead() }
+        !(game.entities.list[at].what is .Bolt(_))
+    })
+}
+
+/// Answers how many fires it lit.
+priv fn Game.strike_blocks(mut game: Game, place: world.Vec3, is_harmless: bool) -> u32 {
+    // A little lower, so that a bolt inside of a rod powers it.
+    let struck = world.Vec3 { y: place.y - 0.000001, ..place }.block()
+    let is_mild = is_harmless || game.difficulty is .Peaceful | .Easy
+    let rules = game.chunks.lend_rules()
+    let fires: u32 = if is_mild { 0 } else { rules.scorch(mut game, place.block(), SPARKS) }
+    rules.strike(mut game, struck)
+    game.finish_rules(rules)
+    fires
+}
+
+/// Hits everyone and everything around.
+priv fn Game.electrocute(mut game: Game, place: world.Vec3, mut bolt: Bolt) {
+    let near = game.living_near(space_around(place, BOLT_REACH))
+    // Looked at before the blow, which can turn them into something else.
+    let caller: Option<u64> = match bolt.cause { .Some(id) => game.find_player(id), .None => .None }
+    let victims = match caller { .Some(who) => game.victims_of_bolt(who, near), .None => [] }
+    let hit = Damage { kind: gamedata.damage.LIGHTNING_BOLT, amount: BOLT_DAMAGE }
+    for id in near {
+        let is_first = !bolt.struck.contains(id)
+        if is_first { bolt.struck.push(id) }
+        if game.find_player(id) is .Some(who) {
+            let burns = game.players[who].burning_time(BOLT_BURNS)
+            if game.players[who].mode is .Survival | .Adventure { game.players[who].vitals.life.touch_fire(burns) }
+            let _ = game.hurt_player(who, hit)
+            continue
+        }
+        let .Some(at) = game.entities.find(id) else { continue }
+        if game.mob_at(at) is .Some(me) {
+            // Mooshrooms only change their color, once for each bolt.
+            if game.entities.list[at].kind != gamedata.entity.MOOSHROOM {
+                game.shock(me, hit)
+                if is_first && game.mob_at(at) is .Some(golem) { game.polish_porter(golem) }
+            } else if is_first {
+                game.recolor(me)
+            }
+        } else if game.entities.list[at].what is .Item(_) | .Experience(_) {
+            let _ = game.harm_thing(at, hit.kind, hit.amount)
+        } else if game.entities.list[at].what is .Crystal(_) {
+            let _ = game.break_crystal(at, hit)
+        } else if game.entities.list[at].what is .Cushion(_) {
+            game.strike_cushion(at)
+        }
+    }
+    if caller is .Some(who) { game.trigger(who, .ChanneledLightning, victims) }
+}
+
+/// Lightning changes some mobs instead of hurting them.
+priv fn Game.shock(mut game: Game, me: Me, bolt: Damage) {
+    let hit = bolt
+    let kind = game.entities.list[me.at].kind
+    if kind == gamedata.entity.PIG && !(game.difficulty is .Peaceful) {
+        if game.become(me, gamedata.entity.ZOMBIFIED_PIGLIN) is .Some(_) { return }
+    }
+    if kind == gamedata.entity.VILLAGER && game.bewitch(me) { return }
+    if kind == gamedata.entity.TURTLE { hit.amount = std.f32.MAX }
+    if !kind.has(.FireImmune) { game.entities.mobs[me.slot].life.touch_fire(BOLT_BURNS) }
+    // Turtles never survive it.
+    let _ = game.hurt_mob(me, Damage { amount: if is_turtle(kind) { std.f32.MAX } else { hit.amount }, ..hit })
+    if kind == gamedata.entity.CREEPER { game.entities.mobs[me.slot].fuse.charged = true }
+    game.note_changes(me)
+}
+
+/// Turns a mob into another kind for good, and answers its places. `.None` if this server does not know that kind.
+pub fn Game.become(mut game: Game, me: Me, kind: gamedata.EntityType) -> Option<Me> {
+    let Entity { body, rotation, head_yaw, .. } = game.entities.list[me.at]
+    let name = game.entities.list[me.at].name.clone()
+    let is_baby = game.entities.mobs[me.slot].youth > 0
+    let .Some(id) = game.spawn_mob(kind, body.position, is_baby) else { return .None }
+    let .Some(at) = game.entities.find(id) else { return .None }
+    let .Some(other) = game.mob_at(at) else { return .None }
+    game.entities.list[at].rotation = rotation
+    game.entities.list[at].head_yaw = head_yaw
+    game.entities.list[at].name = name
+    if game.entities.list[me.at].is_silent {
+        game.entities.list[at].is_silent = true
+        game.entities.list[at].rest.insert("Silent", nbt.Tag.from_bool(true))
+    }
+    game.entities.mobs[other.slot].persistent = true
+    game.hand_down(me, other)
+    game.entities.list[me.at].gone = true
+    .Some(other)
+}
+
+/// Gives a mob what it had as another kind, apart from its things: vanilla heals it, but keeps the rest.
+priv fn Game.hand_down(mut game: Game, me: Me, other: Me) {
+    let Entity { id, body, is_weightless, vehicle, .. } = game.entities.list[me.at]
+    let new = game.entities.list[other.at].id
+    game.entities.list[other.at].body.velocity = body.velocity
+    game.entities.list[other.at].body.on_ground = body.on_ground
+    game.entities.list[other.at].is_weightless = is_weightless
+    game.entities.list[other.at].tags = game.entities.list[me.at].tags.clone()
+    let life = game.entities.mobs[me.slot].life
+    game.entities.mobs[other.slot].life.absorption = life.absorption
+    game.entities.mobs[other.slot].life.protection = life.protection
+    game.entities.mobs[other.slot].life.fallen = life.fallen
+    game.entities.mobs[other.slot].is_still = game.entities.mobs[me.slot].is_still
+    let kind = game.entities.list[other.at].kind
+    let effects = game.entities.mobs[me.slot].effects.clone()
+    for each in game.entities.mobs[me.slot].effects.active {
+        if combat.is_immune(kind, each.now.id) { let _ = effects.remove(each.now.id) }
+    }
+    game.entities.mobs[other.slot].effects = effects
+    game.refresh_body(.Mob(other))
+    if game.entities.mobs[me.slot].breach.breaks_doors && is_zombie(kind) && kind != gamedata.entity.DROWNED {
+        game.entities.mobs[other.slot].breach.breaks_doors = true
+    }
+    for rider in game.entities.list[me.at].riders.clone() { game.mount(rider, new) }
+    if vehicle is .Some(seat) {
+        game.dismount(id)
+        game.mount(new, seat)
+    }
+    // The other end learns of the new one first, or a knot without animals would fall off its fence.
+    if game.holder_of(me.at) is .Some(holder) {
+        game.tie(other.at, holder)
+        game.untie(me.at, false)
+    } else {
+        // An animal from a save may still look for its holder.
+        game.entities.list[other.at].leash = game.entities.list[me.at].leash
+    }
+}
+
+/// Whether nothing but air and glass is above a block.
+pub fn Game.sees_sky(game: Game, pos: world.BlockPos) -> bool { game.chunks.light(.Sky, pos) >= 15 }
+
+/// Lets lightning strike somewhere in a thunderstorm.
+pub fn Game.tick_thunder(mut game: Game) {
+    if !(game.here is .Overworld) || !game.weather.is_thundering() { return }
+    for chunk in game.chunks.ready_chunks() {
+        if game.entities.random.below(STRIKES_ONE_IN) != 0 { continue }
+        let x = (chunk.x << 4) + game.entities.random.below(16).to_i32()
+        let z = (chunk.z << 4) + game.entities.random.below(16).to_i32()
+        let .Some(target) = game.lightning_target(x, z) else { continue }
+        if !blocks.Level.rains_at(game, target) { continue }
+        let is_trap = game.leaves_trap(target)
+        if is_trap { game.set_trap(physics.corner(target)) }
+        let place = physics.add(physics.corner(target), world.Vec3 { x: 0.5, y: 0.0, z: 0.5 })
+        let _ = game.spawn_bolt(place, .None, is_trap)
+    }
+}
+
+/// What lightning over a column strikes: a rod, or else someone near, or else the ground.
+pub fn Game.lightning_target(mut game: Game, x: i32, z: i32) -> Option<world.BlockPos> {
+    let ground = world.BlockPos { x, y: game.chunks.rain_height(x, z)?, z }
+    if game.chunks.nearest_rod(ground) is .Some(rod) { return .Some(rod.neighbor(.Up)) }
+    let space = gamedata.Box {
+        min: world.Vec3 { x: x.to_f64() - 3.0, y: ground.y.to_f64() - 3.0, z: z.to_f64() - 3.0 }
+        max: world.Vec3 { x: x.to_f64() + 4.0, y: game.here.height().end_y().to_f64() + 4.0, z: z.to_f64() + 4.0 }
+    }
+    let outside: Vec<world.BlockPos> = []
+    for id in game.entities_touching(space) {
+        if game.being(id) is .Some(being) && game.sees_sky(being.position.block()) { outside.push(being.position.block()) }
+    }
+    if outside.is_empty() { return .Some(ground) }
+    .Some(outside[game.entities.random.below(outside.len())])
+}
+
+/// The nearest lightning rod that is the highest block of its column. Lightning is so rare that looking
+/// at all the columns costs less than remembering where the rods are.
+priv fn ChunkStore.nearest_rod(store: ChunkStore, around: world.BlockPos) -> Option<world.BlockPos> {
+    let nearest: Option<world.BlockPos> = .None
+    let best = ROD_RANGE * ROD_RANGE + 1
+    let home = around.chunk()
+    let reach = ROD_RANGE / 16
+    for cx in home.x - reach..home.x + reach + 1 {
+        for cz in home.z - reach..home.z + reach + 1 {
+            let .Some(chunk) = store.map.get_view(world.ChunkPos { x: cx, z: cz }) else { continue }
+            for cell in 0i32..256 {
+                let x = (cx << 4) + (cell & 15)
+                let z = (cz << 4) + (cell >> 4)
+                let pos = world.BlockPos { x, y: chunk.heightmaps.at(.WorldSurface, x, z) - 1, z }
+                let (dx, dy, dz) = (x - around.x, pos.y - around.y, z - around.z)
+                let distance = dx * dx + dy * dy + dz * dz
+                if distance >= best { continue }
+                let block = gamedata.block_of(store.block(pos) ?? continue)
+                if !gamedata.block_tag.LIGHTNING_RODS.contains(block.id) { continue }
+                nearest = .Some(pos)
+                best = distance
+            }
+        }
+    }
+    nearest
+}

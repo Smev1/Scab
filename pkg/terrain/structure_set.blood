@@ -1,0 +1,275 @@
+/// Which chunks structures start in, and which structure each gets.
+namespace terrain
+
+/// Structures of which a chunk starts one at most, with their weights.
+priv struct StructureSet {
+    name: str
+    members: Vec<(i32, u32)>
+    total: i32
+    places: SetPlaces
+    /// Where in its first chunk a structure is said to be, for those who search for it.
+    shown_at: (i32, i32, i32)
+}
+
+priv enum SetPlaces {
+    Spread { spread: Spread }
+    /// Around the middle of the world, as strongholds are. Each moves to a biome among `near` if there is
+    /// one close enough. Finding it takes a while, so that waits until a player comes near.
+    Rings { chunks: Vec<RingPlace>, near: Vec<bool> }
+}
+
+@derive(Copy)
+priv struct RingPlace {
+    /// The chunk that it is to be close to. It stands for the place until that is known.
+    chunk: world.ChunkPos
+    seed: i64
+}
+
+/// How far a place in a ring can move, in blocks and in chunks.
+const RING_SEARCH: i32 = 112
+const RING_SEARCH_CHUNKS: i32 = 7
+
+/// Divides the world into square cells of `spacing` chunks with one chunk to start in for each.
+pub struct Spread {
+    spacing: i32
+    /// The chosen chunk is among the first of its cell along each side.
+    room: i32
+    /// Draws twice, so that the middle is more likely.
+    triangular: bool
+    salt: i32
+    /// The share of chosen chunks that are used, and how vanilla draws that.
+    share: f32
+    draw: ShareDraw
+    /// Not within some chunks of where another set starts. That is its number.
+    apart_from: Option<(u32, i32)>
+}
+
+@derive(Copy)
+priv enum ShareDraw { Salted, Outpost, Treasure, Mineshaft }
+
+/// The chunk of a cell to start in.
+pub fn Spread.chosen(s: Spread, seed: i64, cell_x: i32, cell_z: i32) -> world.ChunkPos {
+    let r = Random.legacy(0)
+    r.set_structure_seed(seed, cell_x, cell_z, s.salt)
+    let x = if s.triangular { (r.next_below(s.room) + r.next_below(s.room)) / 2 } else { r.next_below(s.room) }
+    let z = if s.triangular { (r.next_below(s.room) + r.next_below(s.room)) / 2 } else { r.next_below(s.room) }
+    world.ChunkPos { x: cell_x * s.spacing + x, z: cell_z * s.spacing + z }
+}
+
+/// Whether a chosen chunk is among those that are used.
+@overflow(wrap)
+priv fn Spread.is_used(s: Spread, seed: i64, at: world.ChunkPos) -> bool {
+    if s.share >= 1.0 { return true }
+    let r = Random.legacy(0)
+    match s.draw {
+        .Salted => {
+            // Vanilla passes the salt and the place in the wrong order here.
+            r.set_structure_seed(seed, s.salt, at.x, at.z)
+            r.next_f32() < s.share
+        }
+        .Outpost => {
+            let (x, z) = (at.x >> 4, at.z >> 4)
+            r.set_seed((x ^ (z << 4)).to_i64() ^ seed)
+            let _ = r.next_i32()
+            r.next_below((1.0f32 / s.share).to_i32()) == 0
+        }
+        .Treasure => {
+            r.set_structure_seed(seed, at.x, at.z, 10_387_320)
+            r.next_f32() < s.share
+        }
+        .Mineshaft => {
+            r.set_large_feature_seed(seed, at.x, at.z)
+            r.next_f64() < s.share.to_f64()
+        }
+    }
+}
+
+/// The chunks within `reach` of `middle` in which a set starts a structure, if one fits there. Those of
+/// rings are the ones that they are to be close to, which can be farther away.
+priv fn chosen_chunks(sets: Vec<StructureSet>, index: u32, seed: i64, middle: world.ChunkPos, reach: i32) -> Vec<world.ChunkPos> {
+    let found: Vec<world.ChunkPos> = []
+    let s = match sets[index.to_u64()].places {
+        .Spread { spread } => spread
+        .Rings { chunks, .. } => {
+            let far = if reach == 0 { 0 } else { reach + RING_SEARCH_CHUNKS }
+            for place in chunks {
+                if distance_1d(place.chunk.x, middle.x) <= far && distance_1d(place.chunk.z, middle.z) <= far { found.push(place.chunk) }
+            }
+            return found
+        }
+    }
+    for cell_x in floor_div(middle.x - reach, s.spacing)..floor_div(middle.x + reach, s.spacing) + 1 {
+        for cell_z in floor_div(middle.z - reach, s.spacing)..floor_div(middle.z + reach, s.spacing) + 1 {
+            let at = s.chosen(seed, cell_x, cell_z)
+            if at.x < middle.x - reach || at.x > middle.x + reach || at.z < middle.z - reach || at.z > middle.z + reach { continue }
+            if !s.is_used(seed, at) { continue }
+            // Where rings are takes a while to find out, so `is_far_from_rings` looks at those later.
+            if s.apart_from is .Some((other, distance)) && !leads_to_rings(sets, other) && !chosen_chunks(sets, other, seed, at, distance).is_empty() { continue }
+            found.push(at)
+        }
+    }
+    found
+}
+
+/// Whether a set is in rings, or wants to be far from one that is, and so on.
+priv fn leads_to_rings(sets: Vec<StructureSet>, index: u32) -> bool {
+    match sets[index.to_u64()].places {
+        .Rings { .. } => true
+        .Spread { spread } => if spread.apart_from is .Some((other, _)) { leads_to_rings(sets, other) } else { false }
+    }
+}
+
+/// Whether a chosen chunk is as far from another set as its own set wants, if that depends on places in rings.
+priv fn is_far_from_rings(t: WorldGenerator, mut s: Scratch, set: StructureSet, at: world.ChunkPos) -> bool {
+    let .Spread { spread } = set.places else { return true }
+    let .Some((other, distance)) = spread.apart_from else { return true }
+    let sets = t.structures.sets
+    if !leads_to_rings(sets, other) { return true }
+    let .Rings { near, .. } = sets[other.to_u64()].places else {
+        for from in chosen_chunks(sets, other, t.seed, at, distance) {
+            if is_far_from_rings(t, mut s, sets[other.to_u64()], from) { return false }
+        }
+        return true
+    }
+    for place in t.structures.sets[other.to_u64()].ring_places(at, distance) {
+        let settled = settle_ring(t, mut s, place, near)
+        if distance_1d(settled.x, at.x) <= distance && distance_1d(settled.z, at.z) <= distance { return false }
+    }
+    true
+}
+
+/// The places in rings that may turn out to be within `reach` of `middle`.
+priv fn StructureSet.ring_places(set: StructureSet, middle: world.ChunkPos, reach: i32) -> Vec<RingPlace> {
+    let .Rings { chunks, .. } = set.places else { return [] }
+    let far = reach + RING_SEARCH_CHUNKS
+    [place for place in chunks if distance_1d(place.chunk.x, middle.x) <= far && distance_1d(place.chunk.z, middle.z) <= far]
+}
+
+/// Lets go of what sets want to be far from where that goes around in circles, and answers which ones did.
+priv fn untie_sets(mut sets: Vec<StructureSet>) -> Vec<u64> {
+    let untied: Vec<u64> = []
+    for i in 0..sets.len() {
+        let at = i
+        for _ in 0..sets.len() {
+            let .Spread { spread } = sets[at].places else { break }
+            let .Some((other, _)) = spread.apart_from else { break }
+            at = other.to_u64()
+            if at != i { continue }
+            let .Spread { spread: own } = sets[i].places else { break }
+            sets[i].places = .Spread { spread: Spread { apart_from: .None, ..own } }
+            untied.push(i)
+            break
+        }
+    }
+    untied
+}
+
+priv fn read_structure_set(data: WorldgenData, json: std.json.Cursor, name: str, seed: i64, mut ids: Names, mut sets: Names) -> Option<StructureSet> fails { std.json.Bad, DataError } {
+    let placement = json.field("placement")?
+    let places: SetPlaces = match local_name(placement.field("type")?.as_str()?) {
+        "random_spread" => .Spread { spread: read_spread(placement, mut sets)? }
+        "concentric_rings" => read_rings(data, placement, seed)?
+        _ => return .None
+    }
+    let shown_at: (i32, i32, i32) = (0, 0, 0)
+    if placement.opt_field("locate_offset")? is .Some(offset) {
+        let numbers: Vec<i32> = []
+        while offset.next_elem()? is .Some(number) { numbers.push(read_ranged(number, -16, 16)?) }
+        if numbers.len() != 3 { fail unsupported("the locate_offset is not a place") }
+        shown_at = (numbers[0], numbers[1], numbers[2])
+    }
+    let members: Vec<(i32, u32)> = []
+    let total: i32 = 0
+    let items = json.field("structures")?
+    while items.next_elem()? is .Some(item) { members.push((read_weight(item, mut total)?, ids.id(item.field("structure")?.as_str()?))) }
+    if !members.is_empty() { some_weight(total)? }
+    .Some(StructureSet { name: name.clone(), members, total, places, shown_at })
+}
+
+/// Draws the rings, each with more places than the one before.
+priv fn read_rings(data: WorldgenData, placement: std.json.Cursor, seed: i64) -> SetPlaces fails { std.json.Bad, DataError } {
+    let distance = read_ranged(placement.field("distance")?, 0, 1023)?
+    let in_ring = read_ranged(placement.field("spread")?, 1, 1023)?
+    let count = read_ranged(placement.field("count")?, 1, 4095)?
+    let near = read_biome_set(data, placement.field("preferred_biomes")?)?
+    let chunks: Vec<RingPlace> = []
+    let r = Random.legacy(seed)
+    let whole_turn = std.f64.PI * 2.0
+    let angle = r.next_f64() * std.f64.PI * 2.0
+    let (ring, done): (i32, i32) = (0, 0)
+    for i in 0..count {
+        let far = (4 * distance + distance * ring * 6).to_f64() + (r.next_f64() - 0.5) * (distance.to_f64() * 2.5)
+        let (sin, cos) = exact_sin_cos(angle)
+        let chunk = world.ChunkPos { x: floor_i32(cos * far + 0.5), z: floor_i32(sin * far + 0.5) }
+        chunks.push(RingPlace { chunk, seed: r.next_i64() })
+        angle += whole_turn / in_ring.to_f64()
+        done += 1
+        if done < in_ring { continue }
+        ring += 1
+        done = 0
+        in_ring = std.num.min(in_ring + 2 * in_ring / (ring + 1), count - i)
+        angle += r.next_f64() * std.f64.PI * 2.0
+    }
+    .Rings { chunks, near }
+}
+
+/// The chunk of a ring's place: a drawn one of those near it with the right biome.
+priv fn settle_ring(t: WorldGenerator, mut s: Scratch, place: RingPlace, near: Vec<bool>) -> world.ChunkPos {
+    let r = Random.legacy(place.seed)
+    let (x, z) = (place.chunk.x * 16 + 8, place.chunk.z * 16 + 8)
+    let chosen = place.chunk
+    let found: i32 = 0
+    let reach = RING_SEARCH / 4
+    if t.biomes is .Fixed(only) {
+        if !near[only.id.to_u64()] { return chosen }
+        // Vanilla takes any place then.
+        let to_x = x - RING_SEARCH + r.next_below(RING_SEARCH * 2 + 1)
+        return world.ChunkPos { x: to_x >> 4, z: (z - RING_SEARCH + r.next_below(RING_SEARCH * 2 + 1)) >> 4 }
+    }
+    for dz in -reach..reach + 1 {
+        for dx in -reach..reach + 1 {
+            let at = (x + dx * 4, z + dz * 4)
+            if !near[biome_at(t, mut s, at.0, 0, at.1).id.to_u64()] { continue }
+            if found == 0 || r.next_below(found + 1) == 0 { chosen = world.ChunkPos { x: at.0 >> 4, z: at.1 >> 4 } }
+            found += 1
+        }
+    }
+    chosen
+}
+
+priv fn read_spread(placement: std.json.Cursor, mut sets: Names) -> Spread fails { std.json.Bad, DataError } {
+    let spacing = read_ranged(placement.field("spacing")?, 1, 4096)?
+    let room = spacing - read_ranged(placement.field("separation")?, 0, 4096)?
+    if room <= 0 { fail unsupported("the spacing is not larger than the separation") }
+    let share = if placement.opt_field("frequency")? is .Some(x) { json_f32(x)? } else { 1.0 }
+    if !(share > 0.0 && share <= 1.0) { fail unsupported("the frequency is out of range") }
+    let draw: ShareDraw = match placement.str_or("frequency_reduction_method", "default")? {
+        "default" => .Salted
+        "legacy_type_1" => .Outpost
+        "legacy_type_2" => .Treasure
+        "legacy_type_3" => .Mineshaft
+        _ => fail unsupported("unknown frequency_reduction_method")
+    }
+    let apart_from: Option<(u32, i32)> = .None
+    if placement.opt_field("exclusion_zone")? is .Some(zone) {
+        apart_from = .Some((sets.id(zone.field("other_set")?.as_str()?), read_ranged(zone.field("chunk_count")?, 1, 16)?))
+    }
+    Spread {
+        spacing, room, triangular: placement.str_or("spread_type", "linear")? == "triangular", salt: json_i32(placement.field("salt")?)?
+        share, draw, apart_from
+    }
+}
+
+/// Numbers for names, in the order in which they come up.
+pub struct Names { ids: Map<str, u32>, all: Vec<str> }
+
+priv fn new_names() -> Names { Names { ids: Map.new(), all: [] } }
+
+pub fn Names.id(mut n: Names, name: str) -> u32 {
+    let local = local_name(name)
+    if n.ids.lookup(local) is .Some(known) { return known }
+    let id = n.all.len().to_u32()
+    n.ids.insert(local.clone(), id)
+    n.all.push(move local)
+    id
+}

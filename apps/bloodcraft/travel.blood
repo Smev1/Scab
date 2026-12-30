@@ -1,0 +1,202 @@
+/// Journeys from one dimension to another. The other end is seldom loaded, so they take a few ticks, in
+/// which the game goes on.
+namespace bloodcraft
+
+/// Who travels, and how they stood in the portal.
+@derive(Copy)
+pub struct Traveler {
+    /// An entity id.
+    pub who: u32
+    pub at: world.Vec3
+    pub width: f64
+    pub height: f64
+    pub is_alive: bool
+    /// Whether something is built for them if it is missing at the other end. Spectators change nothing.
+    pub creates: bool
+}
+
+/// Someone who is on their way.
+pub struct Journey {
+    pub traveler: Traveler
+    pub from_: world.Dimension
+    pub to: world.Dimension
+    /// Where they would arrive if there were a portal just there.
+    pub at: world.BlockPos
+    pub way: Way
+    /// The chunks at the other end that are kept loaded for them.
+    held: Vec<world.ChunkPos>
+}
+
+/// What someone travels through, and what that needs at the other end.
+@derive(Copy)
+pub enum Way {
+    /// A Nether portal that runs along x or z. `place` is where in it they stood, as `place_in` measures it,
+    /// and `exit` a block of the portal at the other end, once found.
+    NetherPortal { along_x: bool, place: world.Vec3, exit: Option<world.BlockPos> }
+    /// An End portal in any dimension but the End.
+    EndPortal
+    /// The exit portal of the End, for everything but players.
+    WorldSpawn
+    /// An End gateway, usually to another place in the End.
+    Gateway { search: ExitSearch }
+}
+
+/// The number of the sound that a traveler hears on arrival.
+priv const TRAVEL_SOUND: i32 = 1032
+
+/// Starts a journey from the dimension that the game works on, unless the traveler is on one already.
+pub fn Game.set_out(mut game: Game, traveler: Traveler, to: world.Dimension, at: world.BlockPos, way: Way) -> bool {
+    if game.journeys.any({ other => other.traveler.who == traveler.who }) { return false }
+    game.journeys.push(Journey { traveler, from_: game.here, to, at, way, held: [] })
+    true
+}
+
+pub fn Player.as_traveler(player: Player) -> Traveler {
+    Traveler {
+        who: player.entity
+        at: player.position
+        width: player.width()
+        height: player.height()
+        is_alive: true
+        creates: !(player.mode is .Spectator)
+    }
+}
+
+/// Keeps the chunks within `reach` blocks of `at` loaded for a journey. Answers whether they all are.
+pub fn Game.hold_around(mut game: Game, mut journey: Journey, at: world.BlockPos, reach: i32) -> bool {
+    let is_there = true
+    for x in (at.x - reach) >> 4..((at.x + reach) >> 4) + 1 {
+        for z in (at.z - reach) >> 4..((at.z + reach) >> 4) + 1 {
+            let chunk = world.ChunkPos { x, z }
+            if !journey.held.contains(chunk) {
+                journey.held.push(chunk)
+                game.chunks.want(chunk)
+                game.chunks.load(chunk)
+            }
+            if !game.chunks.can_change(world.BlockPos { x: x * 16, y: 0, z: z * 16 }) { is_there = false }
+        }
+    }
+    is_there
+}
+
+/// Takes every traveler on, and lets those arrive whose other end is ready.
+pub fn Game.tick_journeys(mut game: Game) {
+    game.drop_tickets()
+    if game.journeys.is_empty() { return }
+    let back = game.here
+    let under_way: Vec<Journey> = []
+    for journey in move std.mem.replace(mut game.journeys, []) {
+        if game.advance(mut journey) {
+            under_way.push(journey)
+        } else {
+            // After the arrival, so that the chunks around it stay loaded in between.
+            game.enter(journey.to)
+            for chunk in journey.held { game.chunks.release(chunk) }
+        }
+    }
+    game.journeys = under_way
+    game.enter(back)
+}
+
+/// Whether the journey goes on in the next tick.
+priv fn Game.advance(mut game: Game, mut journey: Journey) -> bool {
+    game.enter(journey.from_)
+    let who = game.find_player(journey.traveler.who)
+    let look = match who {
+        .Some(player) => game.look_of_leaver(player),
+        .None => game.look_of_waiting(journey.traveler.who),
+    }
+    // They died, or went somewhere else on the way.
+    let rotation = look ?? return false
+    game.enter(journey.to)
+    let end = match journey.way {
+        .NetherPortal { .. } => game.find_exit(mut journey, rotation),
+        .EndPortal => game.find_platform(mut journey, rotation),
+        .WorldSpawn => game.find_spawn(mut journey, rotation),
+        .Gateway(_) => game.find_gateway_exit(mut journey, rotation),
+    }
+    let place = end ?? return true
+    if place is .Some((to, turn)) {
+        game.keep_loaded(to.block().chunk())
+        match who {
+            .Some(player) => game.deliver_player(player, journey, to, turn),
+            .None => game.deliver_entity(journey, to, turn),
+        }
+    } else if who is .None {
+        game.enter(journey.from_)
+        game.stop_waiting(journey.traveler.who)
+    }
+    false
+}
+
+/// Which way a player looks who is still about to leave the dimension that the game works on.
+priv fn Game.look_of_leaver(game: Game, who: u64) -> Option<world.Rotation> {
+    let player = game.players[who]
+    // Or they got on something, which travels by itself.
+    if player.vehicle is .Some(_) { return .None }
+    if player.leaving || player.vitals.life.is_dead() || player.dimension != game.here { return .None }
+    // What they got on takes them along, or not.
+    if player.vehicle is .Some(_) { return .None }
+    .Some(player.rotation)
+}
+
+priv fn Game.deliver_player(mut game: Game, who: u64, journey: Journey, to: world.Vec3, turn: world.Rotation) {
+    if journey.to != journey.from_ {
+        game.travel(who, journey.to, to, turn, true)
+        game.players[who].out.level_event(TRAVEL_SOUND, .{ x: 0, y: 0, z: 0 }, 0)
+        return
+    }
+    // Without a new world, and without a sound.
+    game.get_up(who)
+    game.players[who].rotation = turn
+    game.players[who].vitals.life.fallen = 0.0
+    game.players[who].teleport_to(to, .Speed)
+    game.update_view(who)
+}
+
+/// Moves a living player to a place in another dimension, which the game enters too. They look the
+/// way of `turn`.
+pub fn Game.travel(
+    mut game: Game, who: u64, to: world.Dimension, at: world.Vec3, turn: world.Rotation, keeps_speed: bool,
+) {
+    let (from_, left) = (game.players[who].dimension, game.players[who].position)
+    game.enter(from_)
+    game.get_up(who)
+    game.stop_using(who)
+    game.abandon_mining(who)
+    game.close_window(who)
+    game.vanish(who)
+    game.cross(who, to)
+    game.players[who].rotation = turn
+    game.players[who].vitals.loading = LOADING_TIME
+    game.players[who].vitals.told = Told.nothing()
+    game.players[who].vitals.life.fallen = 0.0
+    game.arrive(who, at, true, keeps_speed)
+    game.note_travel(who, from_, left)
+    // Whoever looks through them comes along, but has to look for themselves then.
+    let entity = game.players[who].entity
+    for other in 0..game.players.len() {
+        if game.players[other].camera != .Some(entity) { continue }
+        game.players[other].camera = .None
+        game.players[other].out.camera(game.players[other].entity)
+        game.travel(other, to, at, turn, false)
+    }
+}
+
+/// Shows a player the dimension that the game works on, and puts them at `at`. If they are the same as
+/// before, not back from the dead, the client keeps what it knows about them.
+pub fn Game.arrive(mut game: Game, who: u64, at: world.Vec3, is_same: bool, keeps_speed: bool) {
+    // Whoever watched the credits is back, even if they never left the dimension.
+    game.players[who].in_credits = false
+    game.players[who].is_here = true
+    let arrival = game.arrival(game.players[who])
+    game.players[who].out.respawn(arrival, is_same)
+    game.players[who].teleport_to(at, if keeps_speed { .Speed } else { .Nothing })
+    game.players[who].shown.position = at
+    let news = game.surroundings(game.players[who])
+    game.players[who].out.append(news)
+    game.players[who].view.restart(at.block().chunk())
+    game.players[who].out.view_center(at.block().chunk())
+    // The client starts over with an empty inventory.
+    game.players[who].window.outdated = true
+}

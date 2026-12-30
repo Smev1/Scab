@@ -1,0 +1,18 @@
+/// Shared defaults for Scab's status responses. The edge and the Bedrock plugin read these so that a server list
+/// entry, a MOTD and the Eaglercraft branding stay the same everywhere.
+namespace editions
+
+pub const SCAB_NAME: str = "Scab"
+pub const SCAB_MOTD_LINE1: str = "Scab"
+pub const SCAB_MOTD_LINE2: str = "Bloodcraft core - Eaglercraft - Bedrock"
+pub const SCAB_MOTD_UUID: str = "6f1c7b3a-5e2d-4f0b-9a41-2d8c7e5b6a10"
+pub const SCAB_VERSION: str = "0.1.0"
+pub const SCAB_EAGLER_PORT: u16 = 8080
+pub const SCAB_BEDROCK_PORT: u16 = 19132
+/// `0` tells Bedrock clients that this entry is not joinable yet. Change it only when the Bedrock session bridge
+/// speaks the protocol of that version.
+pub const SCAB_BEDROCK_PROTOCOL: u16 = 0
+pub const SCAB_BEDROCK_VERSION: str = "0.1.0-status"
+pub const SCAB_MAX_PLAYERS: u32 = 100
+/// A stable positive 64-bit server id for the Bedrock server list.
+pub const SCAB_SERVER_ID: u64 = 0x5343_4142_4244_3031

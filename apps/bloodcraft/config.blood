@@ -1,0 +1,68 @@
+namespace bloodcraft
+
+/// What the owner of a server decides.
+pub struct Config {
+    /// Where to listen. Empty means every address of this computer.
+    pub address: str = ""
+    pub port: u32 = 25565
+    pub description: str = "A Bloodcraft server"
+    pub max_players: u32 = 100
+    /// The farthest that players see, in chunks.
+    pub view_distance: u32 = 10
+    /// Packets of at least this many bytes are compressed.
+    pub compression_threshold: u32 = 256
+    /// Whether players must own the Minecraft account they join as.
+    pub online_mode: bool = true
+    /// Whether players must sign what they say. That needs `online_mode`.
+    pub enforce_secure_profile: bool = true
+    /// Seconds in which players may send that many messages, or commands. 0 for any number.
+    pub chat_spam_seconds: u32 = 10
+    pub command_spam_seconds: u32 = 10
+    /// Who confirms that they do.
+    pub session_server: str = "https://sessionserver.mojang.com"
+    /// Who knows the accounts of players that have not been here. Empty asks nobody.
+    pub profile_server: str = "https://api.minecraftservices.com"
+    /// Whether only operators and players on the whitelist may join.
+    pub whitelist: bool = false
+    /// Whether players must leave as soon as the whitelist no longer has them.
+    pub enforce_whitelist: bool = false
+    /// The permission level that `/op` gives.
+    pub operator_level: u8 = 4
+    /// Minutes until players who do nothing must leave, or 0 for never.
+    pub idle_minutes: u32 = 0
+    /// The directory that holds the world. A missing one is made.
+    pub world: str = "world"
+    /// What the world's terrain grows from, for `/seed`.
+    pub world_seed: i64 = 0
+    /// What the packs of the world add to the game's registries.
+    pub added: gamedata.Additions = .{}
+    /// The game mode and difficulty of a new world. An old one remembers its own.
+    pub mode: world.GameMode = .Creative
+    /// Decides everything that the game leaves to chance. The real server draws it at random.
+    pub seed: u64 = 0
+    /// The world's seed as the owner typed it, or empty for any.
+    pub level_seed: str = ""
+    pub difficulty: world.Difficulty = .Easy
+    /// Whether tools may run commands over RCON. That needs a password too.
+    pub rcon: bool = false
+    pub rcon_port: u32 = 25575
+    pub rcon_password: str = ""
+    /// Whether operators hear what commands from RCON and from the console did.
+    pub rcon_informs: bool = true
+    pub console_informs: bool = true
+    /// Whether the server answers the query protocol.
+    pub query: bool = false
+    pub query_port: u32 = 25565
+    /// How far around the spawn only operators may change blocks, or 0 for nowhere.
+    pub spawn_protection: u32 = 16
+    /// The resource pack that every client is asked to take.
+    pub pack: Option<protocol.PackOffer> = .None
+    /// Where the pause menu sends players who found a bug. Empty shows no such button.
+    pub bug_report_link: str = ""
+    /// Whether clients draw the horizon and fog of a superflat world.
+    pub flat: bool = true
+    /// Where new players appear in a new world. The default is on the flat world's ground.
+    pub spawn: world.Vec3 = world.Vec3 { x: 0.5, y: -60.0, z: 0.5 }
+    /// Threads that load and encode chunks. `main` starts one for each core.
+    pub workers: u64 = 2
+}

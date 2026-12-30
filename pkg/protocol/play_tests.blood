@@ -1,0 +1,231 @@
+/// Every expected value here was captured from Mojang's 26.4.1 server.
+namespace protocol
+
+priv const OVERWORLD: str = "minecraft:overworld"
+
+/// The SHA-256 of the packets in `out`, without lengths and ids.
+priv fn digest(out: Packets) -> str fails { Error } {
+    let frames = FrameDecoder.new(MAX_FRAME)
+    frames.feed(out.wire_view())
+    let packet: Vec<u8> = []
+    let all: Vec<u8> = []
+    while frames.next(mut packet)? { all.push_bytes(packet[1..]) }
+    let text: Vec<u8> = []
+    for b in std.crypto.sha256(all) { text.push_hex(b.to_u64(), 2, .Lower) }
+    text.to_str() catch { _ => assert false }
+}
+
+test "registry names and tags match the official server" {
+    let registries = Packets.new()
+    registries.registries(true)
+    assert digest(registries)? == "76f3b07bf847e41dd67694698c028ac7cb38398fcdc56bf29aaf15d694070940"
+    // The official server sends these in no particular order, so this is its packet sorted by name.
+    let tags = Packets.new()
+    tags.tags()
+    assert digest(tags)? == "a4906a331b1e067f8ded8afed7e53369f3da64977d1234359b4c79b7cbee5fae"
+}
+
+test "biomes that differ from the game's come with their data" {
+    let (plain, changed) = (Packets.new(), Packets.new())
+    plain.registries(true)
+    let plains = gamedata.biome.PLAINS.id
+    changed.registries(true, [(plains, [10, 0])])
+    let (before, after) = (packets_of(plain)?, packets_of(changed)?)
+    assert before.len() == after.len()
+    let different: u64 = 0
+    for i in 0..before.len() {
+        if before[i] == after[i] { continue }
+        different += 1
+        // The flag that data follows, and the data.
+        assert after[i].len() == before[i].len() + 2
+        let text = std.text.from_utf8_lossy(after[i])
+        assert text.contains("minecraft:worldgen/biome") && text.contains("minecraft:plains\u{1}\n\u{0}")
+    }
+    assert different == 1
+}
+
+priv fn packets_of(out: Packets) -> Vec<Vec<u8>> fails { Error } {
+    let frames = FrameDecoder.new(MAX_FRAME)
+    frames.feed(out.wire_view())
+    let packet: Vec<u8> = []
+    let all: Vec<Vec<u8>> = []
+    while frames.next(mut packet)? { all.push(packet.clone()) }
+    all
+}
+
+test "the recipes that clients must know match the official server" {
+    // It sends the sets of items in no particular order, so this is its packet sorted.
+    let out = Packets.new()
+    out.recipes()
+    assert digest(out)? == "b8ed4a3d27beb370fce306f60449eaaab18da17e0bfaab9d91eef9566f45afb8"
+}
+
+test "a superflat chunk matches the official server" {
+    let biome = gamedata.biome.PLAINS
+    let chunk = world.Chunk.empty(world.ChunkPos { x: -1, z: 0 }, world.OVERWORLD_HEIGHT, biome)
+    for x in 0i32..16 {
+        for z in 0i32..16 {
+            chunk.set_block(x, -64, z, gamedata.state.BEDROCK)
+            chunk.set_block(x, -63, z, gamedata.state.DIRT)
+            chunk.set_block(x, -62, z, gamedata.state.DIRT)
+            chunk.set_block(x, -61, z, gamedata.state.GRASS_BLOCK)
+        }
+    }
+    let ground: Vec<u8> = Vec.filled(world.LIGHT_BYTES, 0xFF)
+    for i in 0u64..512 { ground[i] = 0 }
+    let .Some(surface) = world.LightCells.from_packed(ground) else { assert false }
+    let sky: Vec<world.LightCells> = [world.LightCells.filled(15) for _ in 0u64..26]
+    sky[0] = world.LightCells.filled(0)
+    sky[1] = surface
+    let light = world.ChunkLight.from_sections(sky, [world.LightCells.filled(0) for _ in 0u64..26])
+    let out = Packets.new()
+    out.chunk(chunk, world.Heightmaps.from_chunk(chunk, { state, _ => !state.is_air() }), light, [])
+    assert digest(out)? == "abbd76f987d0adf3d7c37b6e254a009f29e0c5cad1333f73a53d4841eb41624e"
+}
+
+test "joining matches the official server" {
+    let out = Packets.new()
+    out.join(Join {
+        entity: 0x70
+        dimensions: [OVERWORLD, "minecraft:the_end", "minecraft:the_nether"]
+        max_players: 20
+        view_distance: 4
+        simulation_distance: 4
+        online_mode: false
+        limited_crafting: false
+        arrival: Arrival { mode: .Creative, dimension: OVERWORLD, dimension_type: 0, flat: true, sea_level: -63 }
+    })
+    out.abilities(.Creative, false)
+    out.player_position(1, world.Vec3 { x: -3.5, y: -60.0, z: -0.5 }, world.Rotation { yaw: 0.0, pitch: 0.0 })
+    out.default_spawn(OVERWORLD, world.BlockPos { x: 0, y: -60, z: 0 }, world.Rotation { yaw: 0.0, pitch: 0.0 })
+    out.wait_for_chunks()
+    out.view_center(world.ChunkPos { x: -1, z: -1 })
+    out.health(20.0, 20, 5.0)
+    out.chunk_batch_finished(9)
+    let found = bodies(out)?
+    let expected: Vec<str> = [
+        "33000000700003136d696e6563726166743a6f766572776f726c64116d696e6563726166743a7468655f656e64146d696e6563726166743a7468655f6e657468657214040400010000136d696e6563726166743a6f766572776f726c640100010000c1ffffff0f0000"
+        "420d3d4ccccd3dcccccd"
+        "4a01c00c000000000000c04e000000000000bfe0000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        "64136d696e6563726166743a6f766572776f726c640000000000000fc40000000000000000"
+        "280d00000000"
+        "61ffffffff0fffffffff0f"
+        "6b41a000001440a00000"
+        "0c09"
+    ]
+    assert found == expected
+}
+
+test "what players see of each other matches the official server" {
+    let bob = std.Uuid { hi: 0xfaa5dca3c3d4354b, lo: 0xae1bdde9e5a14b3b }
+    let start = world.Vec3 { x: -5.5, y: -60.0, z: -5.5 }
+    let turned = world.Rotation { yaw: 90.0, pitch: 10.0 }
+    let out = Packets.new()
+    out.add_entity(Appearance {
+        entity: 130
+        id: bob
+        kind: gamedata.entity.PLAYER
+        position: start
+        rotation: world.Rotation { yaw: 45.0, pitch: 0.0 }
+        head_yaw: 45.0
+        velocity: world.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        data: 0
+    })
+    let to = world.Vec3 { x: -4.5, y: -60.0, z: -5.0 }
+    let .Some(step) = move_between(start, to, 2, true) else { assert false }
+    out.move_entity(130, step, .Some(turned))
+    out.rotate_head(130, 90.0)
+    out.rotate_entity(130, world.Rotation { yaw: 45.0, pitch: 0.0 }, true)
+    out.equipment(130, .Mainhand, .None)
+    let found = bodies(out)?
+    let expected: Vec<str> = [
+        "018201faa5dca3c3d4354bae1bdde9e5a14b3ba101c016000000000000c04e000000000000c0160000000000000000202000"
+        "3882010300021000000008004007"
+        "56820140"
+        "3a8201012000"
+        "6982010000"
+    ]
+    assert found == expected
+}
+
+test "moves add up without drift" {
+    // 1,000 steps of a third of 1/4096 block.
+    let shown: i64 = 0
+    let at = world.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for i in 1..1001 {
+        let next = world.Vec3 { x: i.to_f64() / 12288.0, ..at }
+        let .Some(step) = move_between(at, next, 1, true) else { assert false }
+        shown += step.x.to_i64()
+        at = next
+    }
+    assert shown == 333
+    let far = world.Vec3 { x: 9.0, ..at }
+    assert move_between(at, far, 1, true) is .None
+}
+
+test "text that is too long for a packet does not stop the server" {
+    // A command may have 32767 characters, of up to three bytes each.
+    let line = std.text.repeat("€", 32_767)
+    let long = Packets.new()
+    long.message(Text.literal("/").then(Text.literal(line)))
+    let short = Packets.new()
+    short.message(Text.literal("..."))
+    assert long.take_wire() == short.take_wire()
+}
+
+test "what players say matches the official server" {
+    let out = Packets.new()
+    // `/say hi` and `/msg @s psst`, with plain names.
+    out.chat(.Say, Text.literal("Bob"), Text.literal("hi"), .None)
+    out.chat(.WhisperSent, Text.literal("Bob"), Text.literal("psst"), .Some(Text.literal("Al")))
+    let found = bodies(out)?
+    assert found[0].ends_with("080002686905080003426f6200")
+    assert found[1].ends_with("0800047073737404080003426f6201080002416c")
+}
+
+test "a light update holds only the sections that were asked for" {
+    let sky: Vec<world.LightCells> = [world.LightCells.filled(15) for _ in 0u64..26]
+    let block: Vec<world.LightCells> = [world.LightCells.filled(0) for _ in 0u64..26]
+    block[9] = world.LightCells.filled(7)
+    let out = Packets.new()
+    out.light(world.ChunkPos { x: 3, z: -1 }, world.ChunkLight.from_sections(sky, block), 0, 0b11 << 8)
+    let found = bodies(out)?
+    let half = "77".repeat(world.LIGHT_BYTES)
+    // The chunk; masks of lit sky, lit block, dark sky and dark block sections; no sky and one block layer.
+    assert found[0].ends_with("03ffffffff0f000200020002000100018010$half")
+}
+
+test "a book with every recipe matches the official server" {
+    // What it sends after `/recipe give @s *`.
+    let entries = [
+        BookEntry { recipe, announced: recipe.is_announced(), highlighted: true }
+        for recipe in [gamedata.Recipe { index } for index in 0..gamedata.recipe_count()]
+    ]
+    let out = Packets.new()
+    out.add_recipes(entries, false)
+    assert digest(out)? == "417fba9cdfa74c3df5abe45777b3f03dec5c0696a436d88c2a0a0cc8f1b97b4b"
+}
+
+test "biomes of packs follow the game's own" {
+    let added = gamedata.Additions { biomes: ["a:hills"] }
+    let id = gamedata.registry.BIOME.len()
+    let (plain, longer) = (Packets.new(), Packets.new())
+    plain.registries(true)
+    longer.registries(true, [(id, [10, 0])], added)
+    let (before, after) = (packets_of(plain)?, packets_of(longer)?)
+    let different = [i for i in 0..before.len() if before[i] != after[i]]
+    assert before.len() == after.len() && different.len() == 1
+    let packet = after[different[0]].clone()
+    assert std.text.from_utf8_lossy(packet).ends_with("a:hills\u{1}\n\u{0}")
+}
+
+test "chunks have room for the biomes of packs" {
+    let chunk = world.Chunk.empty(world.ChunkPos { x: 0, z: 0 }, world.OVERWORLD_HEIGHT, gamedata.biome.PLAINS)
+    for i in 0..300i32 { chunk.set_biome(i % 16, -64 + i / 256, (i / 16) % 16, world.Biome { id: i.to_u16() }) }
+    let (few, many) = (Packets.new(.None), Packets.new(.None))
+    few.chunk_biomes(chunk, 300)
+    many.chunk_biomes(chunk, 500)
+    // Too many for a palette, so each block takes 9 bits, and 10 once there are more than 512 biomes. Of the
+    // former, 7 fit into eight bytes, of the latter 6.
+    assert packets_of(many)?[0].len() - packets_of(few)?[0].len() == (683 - 586) * 8
+}

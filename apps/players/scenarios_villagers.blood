@@ -1,0 +1,360 @@
+/// What villagers do for players.
+namespace players
+
+/// One line of a merchant's list. Whatever it wants besides `wants` is in `also`.
+@derive(Eq)
+pub struct Offer {
+    wants: (gamedata.Item, i32)
+    also: Option<(gamedata.Item, i32)>
+    gives: Stack
+    is_sold_out: bool
+    uses: i32
+    most_uses: i32
+    xp: i32
+    /// What is added to the price for this customer.
+    special: i32
+    multiplier: f32
+    demand: i32
+}
+
+@derive(Eq)
+pub struct Shop { offers: Vec<Offer>, level: i32, xp: i32, shows_progress: bool, restocks: bool }
+
+priv fn Shop.told(shop: Shop) -> str {
+    let offers = ["${offer.wants.1} ${offer.wants.0.name()} for ${offer.gives.told()}, ${offer.uses} of ${offer.most_uses} sold, ${offer.special} more" for offer in shop.offers]
+    "$offers at level ${shop.level} with ${shop.xp} points"
+}
+
+pub fn Player.see_offers(mut player: Player, mut r: Reader) fails { Trouble } {
+    let _ = r.varint()? // The window.
+    let offers = [r.offer()? for _ in 0..r.count()?]
+    let level = r.varint()?
+    let xp = r.varint()?
+    let shows_progress = r.boolean()?
+    player.shop = .Some(Shop { offers, level, xp, shows_progress, restocks: r.boolean()? })
+}
+
+priv fn Reader.offer(mut r: Reader) -> Offer fails { Trouble } {
+    let wants = r.price()?
+    let .Some(gives) = r.slot()? else { fail .Broken { why: "a merchant gives nothing" } }
+    let also: Option<(gamedata.Item, i32)> = if r.boolean()? { .Some(r.price()?) } else { .None }
+    let is_sold_out = r.boolean()?
+    let uses = r.i32()?
+    let most_uses = r.i32()?
+    let xp = r.i32()?
+    let special = r.i32()?
+    let multiplier = r.f32()?
+    Offer { wants, also, gives, is_sold_out, uses, most_uses, xp, special, multiplier, demand: r.i32()? }
+}
+
+priv fn Reader.price(mut r: Reader) -> (gamedata.Item, i32) fails { Trouble } {
+    let item = r.item()?
+    let count = r.varint()?
+    // Only bottles of water have any so far.
+    for _ in 0..r.count()? {
+        let component = r.varint()?
+        if component != gamedata.component.POTION_CONTENTS.to_i32() { fail .Broken { why: "a price asks for the component $component" } }
+        let _ = r.brew()?
+    }
+    (item, count)
+}
+
+/// Picks a line from the merchant's list.
+priv fn Player.choose_offer(mut player: Player, index: i32) {
+    let body = Body.empty()
+    body.varint(index)
+    player.send(.SelectTrade, body)
+}
+
+priv fn Stage.visit(mut stage: Stage, who: u64, villager: i32) -> Shop needs { Outside } fails { Trouble } {
+    stage.players[who].shop = .None
+    stage.players[who].use_on_entity(villager)
+    let shop = stage.find(who, "the offers") { player => player.shop.clone() }?
+    expect(stage.players[who].menu == .Some(gamedata.menu.MERCHANT), "the offers came without their window")?
+    shop
+}
+
+/// The number of the event that shows a happy villager.
+priv const PLEASED: i8 = 14
+
+/// A farmer buys wheat, learns from it, offers more, and then gives a friend a better price.
+priv fn villager_trade(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    stage.pen(who, ground)?
+    let known = stage.players[who].entity_ids()
+    let offer = "{buy:{id:\"wheat\",count:20},sell:{id:\"emerald\",count:1},maxUses:16,xp:2,priceMultiplier:0.5f}"
+    let job = "{type:\"plains\",profession:\"farmer\",level:1}"
+    // One that knows something already keeps its profession without a composter.
+    stage.players[who].command("summon villager ${ground.x} ${ground.y + 1} ${ground.z} {VillagerData:$job,Xp:7,Offers:{Recipes:[$offer]}}")
+    let villager = stage.find(who, "the villager") { player => player.newcomer(gamedata.entity.VILLAGER, known) }?.id
+    stage.clear(who)?
+    stage.players[who].hold_nothing()
+    stage.players[who].set_creative(9, gamedata.item.WHEAT, 45)
+
+    let shop = stage.visit(who, villager)?
+    let wheat = Offer {
+        wants: (gamedata.item.WHEAT, 20), also: .None, gives: stack(gamedata.item.EMERALD), is_sold_out: false, uses: 0
+        most_uses: 16, xp: 2, special: 0, multiplier: 0.5, demand: 0
+    }
+    let first = Shop { offers: [wheat], level: 1, xp: 7, shows_progress: true, restocks: true }
+    expect(shop == first, "the farmer offers ${shop.told()}")?
+    stage.wait(who, "the player's things") { player => player.has(3, stack(gamedata.item.WHEAT, 45)) }?
+    stage.players[who].choose_offer(0)
+    stage.wait_for_slots(who, [(0, stack(gamedata.item.WHEAT, 45)), (2, stack(gamedata.item.EMERALD))])?
+    stage.players[who].shop = .None
+    stage.players[who].send_over(2)
+    let better = stage.find(who, "the farmer to learn") { player => player.shop.clone() }?
+    expect(better.level == 2 && better.xp == 11 && better.offers.len() == 3, "the farmer offers ${better.told()}")?
+    expect(better.offers[0].uses == 2, "the farmer sold ${better.offers[0].uses} emeralds")?
+    stage.wait_for_slots(who, [(0, stack(gamedata.item.WHEAT, 5)), (38, stack(gamedata.item.EMERALD, 2))])?
+    stage.wait(who, "the farmer to be pleased") { player => player.happened.contains((villager, PLEASED)) }?
+    stage.players[who].close_window()
+    stage.settle(200)?
+
+    let again = stage.visit(who, villager)?
+    expect(again.offers[0].special == -1, "a friend pays ${again.offers[0].special} more")?
+    stage.players[who].command("kill @e[type=villager,distance=..9]")
+    stage.wait(who, "the window to close with the villager") { player => player.window == 0 }?
+}
+
+priv fn is_slept_in(player: Player, pillow: world.BlockPos) -> bool {
+    gamedata.property(player.block(pillow) ?? world.AIR, "occupied") == .Some("true")
+}
+
+/// Somebody without a profession takes up the work that there is, sells what goes with it, and goes to bed
+/// at night.
+priv fn villager_day(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    stage.players[who].command("time set 1000")
+    // Behind glass, or it may choose a bed that somebody left farther away before it gets its own.
+    let walls = "${ground.x - 3} ${ground.y} ${ground.z - 3} ${ground.x + 3} ${ground.y + 3} ${ground.z + 3}"
+    stage.players[who].command("fill $walls glass hollow")
+    let uuid = stage.summon(who, gamedata.entity.VILLAGER, "${ground.x} ${ground.y + 1} ${ground.z}")?
+    let villager = stage.find(who, "the villager") { player => player.entity_of(uuid) }?.id
+    stage.players[who].hold_nothing()
+    stage.players[who].command("setblock ${ground.x + 1} ${ground.y + 1} ${ground.z} composter")
+    stage.wait(who, "the villager to find work", { player => player.happened.contains((villager, PLEASED)) }, 30)?
+    // It walks about, and may be out of reach by the time of the click.
+    let answer: Result<Shop, Trouble> = .Err(.Broken { why: "nobody asked for the offers" })
+    for _ in 0..4 {
+        stage.players[who].command("tp ${uuid.text()} ${ground.x} ${ground.y + 1} ${ground.z}")
+        stage.settle(200)?
+        answer = try stage.visit(who, villager)
+        if answer is .Ok(_) { break }
+    }
+    let shop = answer?
+    expect(shop.offers.len() == 2 && shop.level == 1 && shop.xp == 0, "the new farmer offers ${shop.told()}")?
+    stage.players[who].close_window()
+
+    let pillow = world.BlockPos { x: ground.x - 1, y: ground.y + 1, z: ground.z - 1 }
+    stage.players[who].command("setblock ${pillow.x} ${pillow.y} ${pillow.z + 1} red_bed[part=foot,facing=north]")
+    stage.players[who].command("setblock ${pillow.x} ${pillow.y} ${pillow.z} red_bed[part=head,facing=north]")
+    stage.players[who].command("time set 13000")
+    // It may take its time to find the bed.
+    let slept: Result<(), Trouble> = .Err(.Broken { why: "nobody waited for the villager" })
+    for _ in 0..4 {
+        stage.players[who].command("tp ${uuid.text()} ${ground.x} ${ground.y + 1} ${ground.z}")
+        slept = try stage.wait(who, "the villager to go to bed", { player => is_slept_in(player, pillow) }, 20)
+        if slept is .Ok(_) { break }
+    }
+    slept?
+    stage.players[who].command("time set 1000")
+    stage.wait(who, "the villager to get up") { player => !is_slept_in(player, pillow) }?
+    stage.players[who].command("kill @e[type=villager,distance=..16]")
+}
+
+/// Two villagers who have enough to eat and a bed to spare have a child.
+priv fn villager_child(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    // They have the first 2000 ticks of a day for each other, before work.
+    let (x, y, z) = (ground.x - 1, ground.y + 1, ground.z - 1)
+    // Behind glass, or they may stroll off in different directions and lose each other.
+    stage.players[who].command("fill ${x - 1} ${y - 1} ${z - 1} ${x + 3} ${y + 3} ${z + 4} glass hollow")
+    stage.players[who].command("setblock $x $y ${z + 1} red_bed[part=foot,facing=north]")
+    stage.players[who].command("setblock $x $y $z red_bed[part=head,facing=north]")
+    // Both would like to have it, so there is one for each, too.
+    for side in [-1i32, 1] {
+        stage.players[who].command("setblock ${x + 1 + side} $y ${z + 3} blue_bed[part=foot,facing=north]")
+        stage.players[who].command("setblock ${x + 1 + side} $y ${z + 2} blue_bed[part=head,facing=north]")
+    }
+    // Not every pair gets along in time, on Mojang's server neither.
+    let has_child = false
+    for _ in 0..3 {
+        stage.players[who].command("time set 20")
+        let bread = "Inventory:[{id:\"bread\",count:4}]"
+        let parents = [stage.summon(who, gamedata.entity.VILLAGER, "${ground.x} $y ${ground.z}", bread)? for _ in 0..2]
+        for uuid in parents { stage.wait(who, "a villager") { player => player.entity_of(uuid) is .Some(_) }? }
+        let known = stage.players[who].entity_ids()
+        let waited = try stage.wait(who, "a child", { player => player.newcomer(gamedata.entity.VILLAGER, known) is .Some(_) }, 60)
+        has_child = waited is .Ok(_)
+        if has_child { break }
+        stage.players[who].command("kill @e[type=villager,distance=..16]")
+        stage.settle(1500)?
+    }
+    expect(has_child, "three pairs had no child")?
+    stage.players[who].command("kill @e[type=villager,distance=..16]")
+    stage.players[who].command("time set 1000")
+    stage.settle(200)?
+}
+
+/// A farmer reaps what is ripe, and sows where nothing grows.
+priv fn villager_farm(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    stage.players[who].command("time set 3000")
+    // It stands amid its field: it only cares for what is less than a block away, and takes its time to walk there.
+    // The ground is wet, since dry ground without a plant turns to dirt. The composter is sunk into it, since a
+    // villager who jumps off one tramples the field.
+    let (x, y, z) = (ground.x, ground.y + 1, ground.z)
+    stage.players[who].command("fill ${x - 1} ${y - 1} ${z - 1} ${x + 1} ${y - 1} ${z + 1} farmland[moisture=7]")
+    stage.players[who].command("fill ${x - 1} $y ${z - 1} $x $y ${z + 1} wheat[age=7]")
+    stage.players[who].command("setblock ${x + 1} ${y - 1} $z composter")
+    stage.players[who].command("setblock ${x + 1} $y $z white_carpet")
+    let ripe: Vec<world.BlockPos> = []
+    for side in 0i32..2 { for along in -1i32..=1 { ripe.push(world.BlockPos { x: x - side, y, z: z + along }) } }
+    let bare = [world.BlockPos { x: x + 1, y, z: z - 1 }, world.BlockPos { x: x + 1, y, z: z + 1 }]
+    stage.wait(who, "the wheat") { player => is_ripe(player, ripe) }?
+    let farmer = "VillagerData:{type:\"plains\",profession:\"farmer\",level:1},Xp:1"
+    stage.players[who].command("summon villager $x $y $z {$farmer,Inventory:[{id:\"wheat_seeds\",count:8}]}")
+    // A villager who looks at a player does not reap.
+    stage.walk(who, over(ground, 14.0), 0.9)?
+    stage.wait(who, "the farmer to reap", { player => !is_ripe(player, ripe) }, 120)?
+    stage.wait(who, "the farmer to sow", { player => is_sown(player, ripe) || is_sown(player, bare) }, 120)?
+    stage.players[who].command("kill @e[type=villager,distance=..24]")
+    stage.players[who].command("time set 1000")
+    stage.land(who, above(ground))?
+}
+
+priv fn is_ripe(player: Player, field: [world.BlockPos]) -> bool {
+    field.all { pos => age_of_wheat(player, pos) == .Some("7") }
+}
+
+priv fn is_sown(player: Player, field: [world.BlockPos]) -> bool {
+    field.any { pos => age_of_wheat(player, pos) is .Some(age) && age != "7" }
+}
+
+priv fn age_of_wheat(player: Player, pos: world.BlockPos) -> Option<str> {
+    gamedata.property(player.block(pos) ?? world.AIR, "age")
+}
+
+/// The number of the event that starts to shake a zombie villager.
+priv const HEALING: i8 = 16
+/// The number of the difficulty at which nobody that a zombie kills rests in peace.
+priv const HARD: i32 = 3
+
+/// A zombie turns a villager into one of its kind on hard, and a player heals that one again.
+priv fn villager_zombie(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    let before = stage.find(who, "the difficulty") { player => player.difficulty }?
+    stage.set_difficulty(who, HARD)?
+    let outcome = try stage.turn_and_heal(who, ground)
+    stage.players[who].command("kill @e[type=villager,distance=..16]")
+    stage.players[who].command("kill @e[type=zombie,distance=..16]")
+    stage.players[who].command("kill @e[type=zombie_villager,distance=..16]")
+    stage.set_difficulty(who, before)?
+    outcome?
+}
+
+priv fn Stage.turn_and_heal(mut stage: Stage, who: u64, ground: world.BlockPos) needs { Outside } fails { Trouble } {
+    let (x, y, z) = (ground.x, ground.y + 1, ground.z)
+    let bed = world.Vec3 { x: x.to_f64() + 0.5, y: y.to_f64(), z: z.to_f64() + 0.5 }
+    let mason = "VillagerData:{type:\"plains\",profession:\"mason\",level:1},Xp:1"
+    let uuid = stage.summon(who, gamedata.entity.VILLAGER, "$x $y $z", "NoAI:true,Health:1.0f,$mason")?
+    let villager = stage.find(who, "the villager") { player => player.entity_of(uuid) }?.id
+    // The helmet is for the sun.
+    stage.players[who].command("summon zombie ${x + 1} $y ${z + 1} {equipment:{head:{id:\"leather_helmet\"}}}")
+    let patient = stage.find(who, "the villager to turn", { player => player.entity_near(gamedata.entity.ZOMBIE_VILLAGER, bed) }, 30)?.id
+    stage.wait(who, "the villager to be gone") { player => player.entity(villager) is .None }?
+    stage.players[who].command("kill @e[type=zombie,distance=..16]")
+
+    // Others may have come by themselves, zombies or villagers.
+    let .Some(turned) = stage.players[who].entity(patient) else { fail .Broken { why: "the patient is gone" } }
+    let one = turned.uuid.text()
+    stage.players[who].command("data merge entity $one {NoAI:true}")
+    // It may have walked out of reach by now.
+    stage.players[who].command("tp $one $x $y $z")
+    stage.players[who].command("effect give $one weakness 30")
+    stage.players[who].hold(gamedata.item.GOLDEN_APPLE)
+    stage.settle(500)?
+    // The click may come before the server knows of the apple or the weakness.
+    let cured: Result<(), Trouble> = .Err(.Broken { why: "nobody used the apple" })
+    for _ in 0..4 {
+        stage.players[who].use_on_entity(patient)
+        cured = try stage.wait(who, "the cure to work", { player => player.happened.contains((patient, HEALING)) }, 5)
+        if cured is .Ok(_) { break }
+    }
+    cured?
+    // Else it takes minutes.
+    stage.players[who].command("data merge entity $one {ConversionTime:20}")
+    let healed = stage.find(who, "the villager to be back") { player => player.entity_near(gamedata.entity.VILLAGER, bed) }?.id
+    stage.wait(who, "the advancement") { player => player.advancements.has_reached("story/cure_zombie_villager") }?
+    stage.players[who].hold_nothing()
+    let shop = stage.visit(who, healed)?
+    expect(shop.offers.len() == 2 && shop.level == 1 && shop.xp == 1, "the mason offers ${shop.told()}")?
+    expect(shop.offers.all { offer => offer.special < 0 }, "the mason is not grateful: ${shop.told()}")?
+    stage.players[who].close_window()
+}
+
+/// A cartographer sells maps, where there is something to find.
+priv fn villager_maps(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    let known = stage.players[who].entity_ids()
+    let job = "VillagerData:{type:\"plains\",profession:\"cartographer\",level:3},Xp:70"
+    stage.players[who].command("summon villager ${ground.x} ${ground.y + 1} ${ground.z} {NoAI:true,$job}")
+    let villager = stage.find(who, "the cartographer") { player => player.newcomer(gamedata.entity.VILLAGER, known) }?.id
+    stage.players[who].hold_nothing()
+    stage.players[who].shop = .None
+    stage.players[who].use_on_entity(villager)
+    // Finding the structures takes a while.
+    let shop = stage.find(who, "the offers", { player => player.shop.clone() }, 60)?
+    let maps = shop.offers.filter { offer => offer.gives.item != gamedata.item.EMERALD }
+    expect(shop.offers.len() - maps.len() <= 1 && shop.offers.len() <= 2 && !shop.offers.is_empty(), "it offers ${shop.told()}")?
+    for offer in maps {
+        let is_map = offer.gives.item == gamedata.item.OCEAN_MONUMENT_MAP || offer.gives.item.name().contains("trial_chambers_map")
+        let is_paid = offer.wants.0 == gamedata.item.EMERALD && offer.also == .Some((gamedata.item.COMPASS, 1))
+        expect(is_map && is_paid, "it offers ${shop.told()}")?
+    }
+    stage.players[who].close_window()
+    stage.players[who].command("kill @e[type=villager,distance=..16]")
+    stage.settle(200)?
+}
+
+/// A wandering trader sells its goods, hides at night, comes back with the sun and leaves in time.
+priv fn wandering_trader(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    stage.pen(who, ground)?
+    stage.players[who].hold_nothing()
+    stage.players[who].command("time set 1000")
+    let uuid = stage.summon(who, gamedata.entity.WANDERING_TRADER, "${ground.x} ${ground.y + 1} ${ground.z}")?
+    let trader = stage.find(who, "the trader") { player => player.entity_of(uuid) }?.id
+    let shop = stage.visit(who, trader)?
+    expect(shop.offers.len() == 9 && shop.level == 1 && shop.xp == 0, "the trader offers ${shop.told()}")?
+    expect(!shop.shows_progress && !shop.restocks, "the trader learns or fills up")?
+    // It buys two things and sells the rest.
+    let bought = shop.offers.count { offer => offer.gives.item == gamedata.item.EMERALD }
+    expect(bought == 2 && shop.offers.all { offer => offer.special == 0 }, "the trader offers ${shop.told()}")?
+    stage.players[who].close_window()
+    stage.players[who].command("time set 18000")
+    stage.wait(who, "the trader to drink a potion") { player => player.sees_in_hand(trader, gamedata.item.POTION) }?
+    stage.wait(who, "the trader to hide") { player =>
+        player.times_heard(gamedata.sound.ENTITY_WANDERING_TRADER_DISAPPEARED) > 0
+    }?
+    stage.players[who].command("time set 1000")
+    stage.wait(who, "the trader to drink milk") { player => player.sees_in_hand(trader, gamedata.item.MILK_BUCKET) }?
+    stage.wait(who, "the trader to show itself") { player =>
+        player.times_heard(gamedata.sound.ENTITY_WANDERING_TRADER_REAPPEARED) > 0
+    }?
+    stage.players[who].command("data merge entity @e[type=wandering_trader,distance=..16,limit=1] {DespawnDelay:20}")
+    stage.wait(who, "the trader to leave") { player => player.entity(trader) is .None }?
+}
+
+/// Whether an entity holds this item, whatever is special about it.
+priv fn Player.sees_in_hand(player: Player, entity: i32, item: gamedata.Item) -> bool {
+    player.worn(entity, MAIN_HAND) is .Some(it) && it.item == item
+}

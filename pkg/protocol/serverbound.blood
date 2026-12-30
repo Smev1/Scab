@@ -1,0 +1,765 @@
+/// What clients send, decoded. Each function takes one packet as `FrameDecoder.next` returns it.
+namespace protocol
+
+/// The first packet of every connection: what the client speaks and what it wants.
+pub struct Intention {
+    pub protocol: u32
+    /// The address the player typed, which may be anything.
+    pub host: str
+    pub port: u16
+    pub next: Next
+}
+
+@derive(Copy, Eq, Show)
+pub enum Next {
+    Status
+    Login
+    /// Another server sent the client here. Continues like `Login`.
+    Transfer
+}
+
+@derive(Copy, Eq, Show)
+pub enum StatusPacket {
+    Request
+    Ping { token: u64 }
+}
+
+pub enum LoginPacket {
+    /// In offline mode the server picks its own id for the player and ignores `id`.
+    Hello { name: str, id: std.Uuid }
+    /// The client's half of the key exchange. `digest` proves that it saw the same exchange.
+    Key { public_key: Vec<u8>, digest: Vec<u8> }
+    Acknowledged
+    OptionsApplied
+    /// Answers questions that this server never asks.
+    Ignored
+}
+
+pub enum ConfigurationPacket {
+    Settings { settings: ClientSettings }
+    /// The client already has the data of these packs, so the server may send names alone.
+    KnownPacks { packs: Vec<KnownPack> }
+    KeepAlive { token: u64 }
+    /// What became of the resource pack.
+    ResourcePack { answer: PackAnswer }
+    /// The client has everything and is entering the game.
+    Finished
+    Ignored { kind: id.ConfigurationServerbound }
+}
+
+@derive(Eq, Show)
+pub struct KnownPack { pub namespace_: str, pub id: str, pub version: str }
+
+/// The player's choices in the options menu that matter to a server.
+@derive(Eq, Show)
+pub struct ClientSettings {
+    pub language: str
+    /// In chunks. Bound it before use: a client may ask for anything from -128 to 127.
+    pub view_distance: i8
+    pub chat: ChatVisibility
+    pub chat_colors: bool
+    /// Which outer layers of the skin show, one bit each.
+    pub skin_parts: u8
+    pub left_handed: bool
+    pub listed: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChatVisibility { Full, CommandsOnly, Hidden }
+
+@derive(Copy, Eq, Show)
+pub enum Hand { Main, Off }
+
+/// A player's packets in the game. Kinds that the server does not act on yet arrive as `Ignored`.
+pub enum PlayPacket {
+    /// The client moved to where `player_position` with this id told it to.
+    TeleportAccepted { id: u32 }
+    /// A spectator clicked, on an entity if there was one within reach.
+    Spectate { entity: Option<u32> }
+    /// A spectator chose someone to go to.
+    JumpTo { player: std.Uuid }
+    Attack { entity: u32 }
+    /// A right click on an entity.
+    /// `at` is where on the entity the player clicked, from its feet.
+    Interact { entity: u32, hand: Hand, at: world.Vec3 }
+    /// Where the client steered what the player rides.
+    Steer { position: world.Vec3, rotation: world.Rotation, on_ground: bool }
+    /// Which paddles of their boat the player moves.
+    Paddle { left: bool, right: bool }
+    /// The player on a horse let go of the jump key.
+    Leap
+    Chat { line: ChatLine }
+    /// The client saw that many more messages.
+    SawChat { count: u32 }
+    /// The client signs with this key from now on.
+    SetChatSession { session: ChatSession }
+    SignedCommand { command: SignedCommand }
+    /// A command without its slash.
+    Command { command: str }
+    /// The player wants the end of `line` completed. It starts with the slash.
+    SuggestCommand { request: u32, line: str }
+    /// From the menus that operators have.
+    ChangeGameMode { mode: world.GameMode }
+    ChangeDifficulty { difficulty: world.Difficulty }
+    /// Whether the menu may still change the difficulty.
+    LockDifficulty(bool)
+    /// The player opened the screen with the game rules.
+    AskRules
+    SetRules(Vec<RuleWish>)
+    /// How many chunks a tick the client can take. Not bounded.
+    ChunkBatchReceived { chunks_per_tick: f32 }
+    Respawn
+    /// The player opened the statistics screen.
+    AskStatistics
+    Settings { settings: ClientSettings }
+    KeepAlive { token: u64 }
+    Move { move_: Movement }
+    Ping { token: u64 }
+    SetFlying { flying: bool }
+    BlockAction { action: BlockAction, pos: world.BlockPos, face: world.Face, sequence: u32 }
+    DropItem { whole_stack: bool }
+    ReleaseItem
+    /// Stops using an item without any effect.
+    CancelItem
+    SwapHands
+    /// A stab with a spear. The server finds out by itself whom it hits.
+    Stab
+    LeaveBed
+    /// The key for the inventory, pressed on something that has one of its own.
+    OpenRidden
+    /// The player spreads their wings in the air.
+    Glide
+    SetSprinting { sprinting: bool }
+    Input { input: Input }
+    /// The client finished loading the world and shows it.
+    Loaded
+    /// The client has sent all of one of its ticks, and so any step that it took then.
+    TickEnd
+    /// The arm swung without hitting anything.
+    Swing
+    SelectSlot { slot: u8 }
+    /// A creative player put an item in a slot. Components that the server does not know are gone.
+    SetCreativeSlot { slot: i16, item: Option<items.ItemStack> }
+    WindowClick { click: WindowClick }
+    /// A button in a window other than its slots.
+    PressButton { window: u32, button: u32 }
+    /// Picks something from the list of a merchant, whose window is open.
+    ChooseOffer(u32)
+    /// Points at an item in the bundle in a slot of the open window. `.None` to stop pointing.
+    PointInBundle { slot: u32, index: Option<u32> }
+    /// Opens or shuts a cell of a crafter.
+    SwitchCell { window: u32, slot: u32, open: bool }
+    /// Clicks an entry in the recipe book. `all` asks for as many rounds as there are items for.
+    PlaceRecipe { window: u32, display: u32, all: bool }
+    /// Opens or shuts the recipe book of one kind of window, or its filter.
+    SetBook { kind: BookKind, settings: BookSettings }
+    /// The player looked at a new entry in the recipe book.
+    SeeRecipe { display: u32 }
+    /// The player opened this tab of the advancement screen. `.None` for closing the screen.
+    SeeAdvancements { tab: Option<str> }
+    /// The text in the name field of an anvil.
+    RenameItem { name: str }
+    /// The powers for the beacon whose window is open, by their ids in `minecraft:mob_effect`.
+    ChoosePowers { primary: Option<u16>, secondary: Option<u16> }
+    CloseWindow { window: u32 }
+    /// The pick block key. `with_data` asks for what the block holds, too.
+    PickBlock { pos: world.BlockPos, with_data: bool }
+    PickEntity(u32)
+    /// Four lines for one side of a sign.
+    WriteSign { pos: world.BlockPos, lines: Vec<str>, front: bool }
+    /// What a player wrote into the book in a slot of the inventory, as the player's own data numbers
+    /// them. With a title, they sign it.
+    WriteBook { slot: u32, pages: Vec<str>, title: Option<str> }
+    SetCommandBlock { pos: world.BlockPos, settings: CommandSettings }
+    /// The same for the minecart with this entity id.
+    SetCommandCart { entity: u32, line: str, tracks: bool }
+    SetJigsaw { pos: world.BlockPos, settings: JigsawSettings }
+    /// Asks for the buildings that connect to a jigsaw block. `keeps_joints` leaves the jigsaw blocks between them.
+    BuildFromJigsaw { pos: world.BlockPos, levels: i32, keeps_joints: bool }
+    SetStructureBlock { pos: world.BlockPos, settings: StructureSettings, wants: StructureWish }
+    UseItemOn { use_: BlockUse }
+    UseItem { hand: Hand, sequence: u32, rotation: world.Rotation }
+    Ignored { kind: id.PlayServerbound }
+}
+
+/// A game rule and the value that a player typed for it. That may be no value it can have.
+@derive(Eq, Show)
+pub struct RuleWish {
+    pub rule: str
+    pub value: str
+}
+
+/// A move packet: whatever is `.None` did not change.
+@derive(Copy, Eq, Show)
+pub struct Movement {
+    pub position: Option<world.Vec3>
+    pub rotation: Option<world.Rotation>
+    pub on_ground: bool
+}
+
+/// `ChangeFace` is the crosshair moving to another side of the block while breaking it.
+@derive(Copy, Eq, Show)
+pub enum BlockAction { StartBreaking, ChangeFace, AbortBreaking, FinishBreaking }
+
+/// The movement keys a player holds down.
+@derive(Copy, Eq, Show)
+pub struct Input { pub bits: u8 }
+
+/// The kinds of command blocks, in the order of the protocol.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum CommandKind { Chain, Repeating, Impulse }
+
+/// What a player chose in the screen of a command block.
+pub struct CommandSettings {
+    pub line: str
+    pub kind: CommandKind
+    /// Whether the block keeps what the command answers.
+    pub tracks: bool = true
+    /// Whether it runs only after the block behind had success.
+    pub conditional: bool = false
+    /// Whether it needs no redstone.
+    pub automatic: bool = false
+}
+
+/// What a structure block does, in the order of the protocol.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum StructureMode { Save, Load, Corner, Data }
+
+/// Which button closed the screen of a structure block, in the order of the protocol.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum StructureWish { Keep, Save, Load, Detect }
+
+/// How far from its structure block a building may start, and how large it may be, each way.
+pub const MOST_STRUCTURE: i32 = 48
+
+/// What a player chose in the screen of a structure block.
+pub struct JigsawSettings {
+    /// The name of this joint, and the one that the next building's has to have.
+    pub name: str = "minecraft:empty"
+    pub target: str = "minecraft:empty"
+    /// Where to choose the next building from.
+    pub pool: str = "minecraft:empty"
+    /// The block that takes its place, as commands write it.
+    pub final_state: str = "minecraft:air"
+    /// Whether the next building may stand any way around, if the two are above each other.
+    pub rolls: bool = true
+    pub choice_order: i32 = 0
+    pub place_order: i32 = 0
+}
+
+pub struct StructureSettings {
+    pub mode: StructureMode = .Save
+    /// As typed: it need not be a valid id.
+    pub name: str = ""
+    /// From the block to the building's lowest corner.
+    pub offset: world.BlockPos = world.BlockPos { x: 0, y: 1, z: 0 }
+    pub size: world.BlockPos = world.BlockPos { x: 0, y: 0, z: 0 }
+    /// 1 swaps north and south, 2 swaps east and west.
+    pub mirror: u8 = 0
+    /// Quarter turns clockwise.
+    pub turns: u8 = 0
+    /// What a block in data mode says to the game's code.
+    pub metadata: str = ""
+    pub ignores_entities: bool = true
+    /// Whether blocks go down as they are, without a look at what is beside them.
+    pub strict: bool = false
+    pub shows_air: bool = false
+    pub shows_box: bool = true
+    /// How much of the building stays, from 0 to 1.
+    pub integrity: f32 = 1.0
+    /// What chooses the blocks that go. 0 is another one each time.
+    pub seed: i64 = 0
+}
+
+/// A right click on a block.
+@derive(Copy, Eq, Show)
+pub struct BlockUse {
+    pub hand: Hand
+    pub pos: world.BlockPos
+    pub face: world.Face
+    /// Where on the block the player clicked, from 0 to 1 on each axis for a full block.
+    pub cursor: world.Vec3
+    pub inside: bool
+    /// Echo it in `block_changed_ack`, so that the client drops its own guess of the result.
+    pub sequence: u32
+}
+
+/// Where the keys lead, seen from where the player looks: 1 for forward and for left, -1 for the others.
+pub fn Input.way(input: Input) -> (i32, i32) {
+    (input.key(1) - input.key(2), input.key(4) - input.key(8))
+}
+
+priv fn Input.key(input: Input, bit: u8) -> i32 { if input.bits & bit != 0 { 1 } else { 0 } }
+
+pub fn Input.sneaking(input: Input) -> bool { input.bits & 0x20 != 0 }
+
+pub fn Input.sprinting(input: Input) -> bool { input.bits & 0x40 != 0 }
+
+priv const MAX_CHAT: u64 = 256
+/// Only the packet may be this long. Anvils take less.
+priv const MAX_ITEM_NAME: u64 = 32767
+priv const MAX_SIGN_LINE: u64 = 384
+priv const MAX_BOOK_TITLE: u64 = 32
+priv const MAX_COMMAND: u64 = 32767
+priv const MAX_METADATA: u64 = 128
+priv const MAX_SUGGESTED: u64 = 32500
+priv const MAX_RULE_WISHES: u64 = 256
+priv const MAX_RULE_VALUE: u64 = 64
+priv const MAX_KNOWN_PACKS: u64 = 64
+priv const HOTBAR_SLOTS: i16 = 9
+
+pub fn decode_handshake(packet: [u8]) -> Intention fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = d.var_u32()?
+    if kind != 0 { fail .UnknownPacket { id: kind } }
+    let protocol = d.var_u32()?
+    let host = d.text(255)?
+    let port = d.short()?.to_u16()
+    let next: Next = match d.var_u32()? {
+        1 => .Status,
+        2 => .Login,
+        3 => .Transfer,
+        _ => fail .BadValue,
+    }
+    d.finish()?
+    Intention { protocol, host, port, next }
+}
+
+pub fn decode_status(packet: [u8]) -> StatusPacket fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = read_packet_id(mut d, id.STATUS_SERVERBOUND_COUNT)?
+    let decoded: StatusPacket = match id.StatusServerbound.of(kind) {
+        .StatusRequest => .Request,
+        .PingRequest => .Ping(d.long()?.to_u64()),
+    }
+    d.finish()?
+    decoded
+}
+
+pub fn decode_login(packet: [u8]) -> LoginPacket fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = read_packet_id(mut d, id.LOGIN_SERVERBOUND_COUNT)?
+    let decoded: LoginPacket = match id.LoginServerbound.of(kind) {
+        .Hello => {
+            let name = d.text(16)?
+            if !is_player_name(name) { fail .BadValue }
+            .Hello { name, id: d.uuid()? }
+        }
+        .Key => {
+            let len = d.length(MAX_PUBLIC_KEY)?
+            let public_key = d.take(len)?.to_vec()
+            .Key { public_key, digest: d.take(DIGEST_LEN)?.to_vec() }
+        }
+        .LoginAcknowledged => .Acknowledged,
+        .OptionsApplied => .OptionsApplied,
+        .CustomQueryAnswer | .CookieResponse => {
+            d.skip_rest()
+            .Ignored
+        }
+    }
+    d.finish()?
+    decoded
+}
+
+pub fn decode_configuration(packet: [u8]) -> ConfigurationPacket fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = id.ConfigurationServerbound.of(read_packet_id(mut d, id.CONFIGURATION_SERVERBOUND_COUNT)?)
+    let decoded: ConfigurationPacket = match kind {
+        .ClientInformation => .Settings(read_client_settings(mut d)?),
+        .SelectKnownPacks => .KnownPacks(read_known_packs(mut d)?),
+        .KeepAlive => .KeepAlive(d.long()?.to_u64()),
+        .ResourcePack => .ResourcePack(read_pack_answer(mut d)?),
+        .FinishConfiguration => .Finished,
+        _ => {
+            d.skip_rest()
+            .Ignored(kind)
+        }
+    }
+    d.finish()?
+    decoded
+}
+
+priv fn read_pack_answer(mut d: wire.Decoder) -> PackAnswer fails { Error } {
+    // The server offers no more than one, so its id says nothing new.
+    let _ = d.uuid()?
+    let number = d.var_u32()?
+    if number > PackAnswer.Discarded.index().to_u32() { fail .BadValue }
+    PackAnswer.of(number.to_u64())
+}
+
+pub fn decode_play(packet: [u8]) -> PlayPacket fails { Error } {
+    let d = wire.Decoder.new(packet)
+    let kind = id.PlayServerbound.of(read_packet_id(mut d, id.PLAY_SERVERBOUND_COUNT)?)
+    let decoded: PlayPacket = match kind {
+        .AcceptTeleportation => {
+            let teleport = d.var_u32()?
+            let _ = d.vec3()?
+            let _ = d.rotation()?
+            .TeleportAccepted(teleport)
+        }
+        .Attack => .Attack(d.var_u32()?),
+        .Interact => {
+            let entity = d.var_u32()?
+            let hand = read_hand(mut d)?
+            let at = read_small_vec3(mut d)?
+            // Sneaking comes with the input.
+            let _sneaking = d.boolean()?
+            .Interact { entity, hand, at }
+        }
+        .SpectatorAction => .Spectate(match d.var_u32()? {
+            0 => .None,
+            next => .Some(next - 1),
+        }),
+        .TeleportToEntity => .JumpTo(d.uuid()?),
+        .ChangeDifficulty => .ChangeDifficulty(world.Difficulty.from_id(d.var_u32()?.to_i64()) ?? { fail .BadValue }),
+        .ChangeGameMode => .ChangeGameMode(world.GameMode.from_id(d.var_u32()?.to_i64()) ?? { fail .BadValue }),
+        .Chat => .Chat(read_chat_line(mut d)?),
+        .ChatAck => .SawChat { count: d.var_u32()? },
+        .ChatSessionUpdate => .SetChatSession(read_chat_session(mut d)?),
+        .ChatCommand => .Command(d.text(MAX_COMMAND)?),
+        .ChatCommandSigned => .SignedCommand(read_signed_command(mut d)?),
+        .LockDifficulty => .LockDifficulty(d.boolean()?),
+        .SetGameRule => .SetRules(read_rule_wishes(mut d)?),
+        .ChunkBatchReceived => .ChunkBatchReceived(d.float()?),
+        .CommandSuggestion => {
+            let request = d.var_u32()?
+            .SuggestCommand { request, line: d.text(MAX_SUGGESTED)? }
+        }
+        .ClientCommand => match d.var_u32()? {
+            0 => .Respawn,
+            1 => .AskStatistics,
+            2 => .AskRules,
+            _ => fail .BadValue,
+        },
+        .ClientInformation => .Settings(read_client_settings(mut d)?),
+        .ContainerClick => .WindowClick(read_window_click(mut d)?),
+        .ContainerButtonClick => {
+            let window = d.var_u32()?
+            .PressButton { window, button: d.var_u32()? }
+        }
+        .SelectTrade => .ChooseOffer(d.var_u32()?),
+        .BundleItemSelected => {
+            let slot = d.var_u32()?
+            // Clients write -1 for no item.
+            let index = d.var_u32()?
+            if index > 0x7FFF_FFFF && index != 0xFFFF_FFFF { fail .BadValue }
+            .PointInBundle { slot, index: if index == 0xFFFF_FFFF { .None } else { .Some(index) } }
+        }
+        .ContainerSlotStateChanged => {
+            let slot = d.var_u32()?
+            let window = d.var_u32()?
+            .SwitchCell { window, slot, open: d.boolean()? }
+        }
+        .PlaceRecipe => {
+            let window = d.var_u32()?
+            let display = d.var_u32()?
+            .PlaceRecipe { window, display, all: d.boolean()? }
+        }
+        .RecipeBookChangeSettings => {
+            let kind = d.var_u32()?
+            if kind >= BOOK_KINDS { fail .BadValue }
+            let open = d.boolean()?
+            let settings = BookSettings { open, filtering: d.boolean()? }
+            .SetBook { kind: std.arena.Ordinal.of(kind.to_u64()), settings }
+        }
+        .RecipeBookSeenRecipe => .SeeRecipe(d.var_u32()?),
+        .SeenAdvancements => match d.var_u32()? {
+            0 => .SeeAdvancements(.Some(read_name(mut d)?)),
+            1 => .SeeAdvancements(.None),
+            _ => fail .BadValue,
+        },
+        .RenameItem => .RenameItem(d.text(MAX_ITEM_NAME)?),
+        .SetBeacon => {
+            let primary = read_power(mut d)?
+            .ChoosePowers { primary, secondary: read_power(mut d)? }
+        }
+        .ContainerClose => .CloseWindow(d.var_u32()?),
+        .KeepAlive => .KeepAlive(d.long()?.to_u64()),
+        .MovePlayerPos => read_movement(mut d, true, false)?,
+        .MovePlayerPosRot => read_movement(mut d, true, true)?,
+        .MovePlayerRot => read_movement(mut d, false, true)?,
+        .MovePlayerStatusOnly => read_movement(mut d, false, false)?,
+        .MoveVehicle => {
+            let position = d.vec3()?
+            let rotation = d.rotation()?
+            .Steer { position, rotation, on_ground: d.boolean()? }
+        }
+        .PaddleBoat => {
+            let left = d.boolean()?
+            .Paddle { left, right: d.boolean()? }
+        }
+        .PickItemFromBlock => {
+            let pos = d.block_pos()?
+            .PickBlock { pos, with_data: d.boolean()? }
+        }
+        .PickItemFromEntity => {
+            let entity = d.var_u32()?
+            // Asks for the profile of a player, which only operators get.
+            let _with_data = d.boolean()?
+            .PickEntity(entity)
+        }
+        .PingRequest => .Ping(d.long()?.to_u64()),
+        .PlayerAbilities => .SetFlying(d.byte()? & 2 != 0),
+        .PlayerAction => read_player_action(mut d)?,
+        .PlayerCommand => read_player_command(mut d)?,
+        .PlayerInput => .Input(Input { bits: d.byte()? }),
+        .PlayerLoaded => .Loaded,
+        .ClientTickEnd => .TickEnd,
+        .Punch => .Swing,
+        .SetCarriedItem => {
+            let slot = d.short()?
+            if slot < 0 || slot >= HOTBAR_SLOTS { fail .BadValue }
+            .SelectSlot(slot.to_u8())
+        }
+        .SetCreativeModeSlot => {
+            let slot = d.short()?
+            .SetCreativeSlot { slot, item: read_creative_item(mut d)? }
+        }
+        .SignUpdate => {
+            let pos = d.block_pos()?
+            let lines: Vec<str> = []
+            for _ in 0..items.SIGN_LINES { lines.push(d.text(MAX_SIGN_LINE)?) }
+            .WriteSign { pos, lines, front: read_number(mut d, 0, 1)? == 1 }
+        }
+        .SetCommandBlock => {
+            let pos = d.block_pos()?
+            let line = d.text(MAX_COMMAND)?
+            let kind = d.var_u32()?
+            if kind > 2 { fail .BadValue }
+            let flags = d.byte()?
+            .SetCommandBlock { pos, settings: CommandSettings {
+                line, kind: std.arena.Ordinal.of(kind.to_u64())
+                tracks: flags & 1 != 0, conditional: flags & 2 != 0, automatic: flags & 4 != 0
+            } }
+        }
+        .SetJigsawBlock => {
+            let pos = d.block_pos()?
+            .SetJigsaw { pos, settings: JigsawSettings {
+                name: d.text(MAX_COMMAND)?, target: d.text(MAX_COMMAND)?, pool: d.text(MAX_COMMAND)?
+                final_state: d.text(MAX_COMMAND)?, rolls: d.text(MAX_COMMAND)? == "rollable"
+                choice_order: d.var_i32()?, place_order: d.var_i32()?
+            } }
+        }
+        .JigsawGenerate => {
+            let pos = d.block_pos()?
+            .BuildFromJigsaw { pos, levels: d.var_i32()?, keeps_joints: d.boolean()? }
+        }
+        .SetStructureBlock => {
+            let pos = d.block_pos()?
+            let wish = d.var_u32()?
+            if wish > 3 { fail .BadValue }
+            let mode = d.var_u32()?
+            if mode > 3 { fail .BadValue }
+            let name = d.text(MAX_COMMAND)?
+            let offset = read_small_place(mut d, -MOST_STRUCTURE)?
+            let size = read_small_place(mut d, 0)?
+            let mirror = d.var_u32()?
+            if mirror > 2 { fail .BadValue }
+            // Vanilla takes any number of turns.
+            let turns = (d.var_u32()? & 3).to_u8()
+            let metadata = d.text(MAX_METADATA)?
+            let integrity = std.num.clamp(d.float()?, 0.0, 1.0)
+            let seed = d.var_i64()?
+            let flags = d.byte()?
+            .SetStructureBlock { pos, wants: std.arena.Ordinal.of(wish.to_u64()), settings: StructureSettings {
+                mode: std.arena.Ordinal.of(mode.to_u64()), name, offset, size, mirror: mirror.to_u8(), turns, metadata
+                ignores_entities: flags & 1 != 0, shows_air: flags & 2 != 0, shows_box: flags & 4 != 0
+                strict: flags & 8 != 0, integrity, seed
+            } }
+        }
+        .SetCommandMinecart => {
+            let entity = d.var_u32()?
+            let line = d.text(MAX_COMMAND)?
+            .SetCommandCart { entity, line, tracks: d.boolean()? }
+        }
+        .EditBook => {
+            let slot = d.var_u32()?
+            let count = d.length(MAX_BOOK_PAGES)?
+            let pages: Vec<str> = []
+            for _ in 0..count { pages.push(d.text(MAX_BOOK_PAGE)?) }
+            let title: Option<str> = if d.boolean()? { .Some(d.text(MAX_BOOK_TITLE)?) } else { .None }
+            .WriteBook { slot, pages, title }
+        }
+        .UseItemOn => .UseItemOn(read_block_use(mut d)?),
+        .UseItem => {
+            let hand = read_hand(mut d)?
+            let sequence = d.var_u32()?
+            .UseItem { hand, sequence, rotation: d.rotation()? }
+        }
+        _ => {
+            d.skip_rest()
+            .Ignored(kind)
+        }
+    }
+    d.finish()?
+    decoded
+}
+
+/// Three bytes with a sign, brought to between `least` and `MOST_STRUCTURE` as vanilla does.
+priv fn read_small_place(mut d: wire.Decoder, least: i32) -> world.BlockPos fails { Error } {
+    let place: [i32; 3] = [0, 0, 0]
+    for i in 0..place.len { place[i] = std.num.clamp(signed(d.byte()?), least, MOST_STRUCTURE) }
+    world.BlockPos { x: place[0], y: place[1], z: place[2] }
+}
+
+priv fn signed(byte: u8) -> i32 { if byte < 0x80 { byte.to_i32() } else { byte.to_i32() - 0x100 } }
+
+/// Vanilla's rule for names: 1 to 16 printable ASCII characters without spaces.
+pub fn is_player_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 16 { return false }
+    for b in std.bytes.of_str(name) {
+        if b <= ' ' || b >= 0x7F { return false }
+    }
+    true
+}
+
+/// A packet id below `count`, the number of packets the phase has.
+priv fn read_packet_id(mut d: wire.Decoder, count: u32) -> u64 fails { Error } {
+    let v = d.var_u32()?
+    if v >= count { fail .UnknownPacket { id: v } }
+    v.to_u64()
+}
+
+priv fn read_client_settings(mut d: wire.Decoder) -> ClientSettings fails { Error } {
+    let language = d.text(16)?
+    let view_distance = d.byte()?.to_i8()
+    let chat: ChatVisibility = match d.var_u32()? {
+        0 => .Full,
+        1 => .CommandsOnly,
+        2 => .Hidden,
+        _ => fail .BadValue,
+    }
+    let chat_colors = d.boolean()?
+    let skin_parts = d.byte()?
+    // Here 0 is the left hand, unlike in packets about what a hand did.
+    let left_handed = d.var_u32()? == 0
+    let _filter_text = d.boolean()?
+    let listed = d.boolean()?
+    let _particles = d.var_u32()?
+    ClientSettings { language, view_distance, chat, chat_colors, skin_parts, left_handed, listed }
+}
+
+priv fn read_rule_wishes(mut d: wire.Decoder) -> Vec<RuleWish> fails { Error } {
+    let rules = gamedata.registry.GAME_RULE
+    let wishes: Vec<RuleWish> = []
+    for _ in 0..d.length(MAX_RULE_WISHES)? {
+        let id = d.var_u32()?
+        if id >= rules.len().to_u32() { fail .BadValue }
+        wishes.push(RuleWish { rule: rules.entry_name(id.to_u16()), value: d.text(MAX_RULE_VALUE)? })
+    }
+    wishes
+}
+
+priv fn read_known_packs(mut d: wire.Decoder) -> Vec<KnownPack> fails { Error } {
+    let count = d.length(MAX_KNOWN_PACKS)?
+    let packs: Vec<KnownPack> = []
+    for _ in 0..count {
+        let namespace_ = d.text(MAX_COMMAND)?
+        let id = d.text(MAX_COMMAND)?
+        packs.push(KnownPack { namespace_, id, version: d.text(MAX_COMMAND)? })
+    }
+    packs
+}
+
+priv fn read_movement(mut d: wire.Decoder, moved: bool, turned: bool) -> PlayPacket fails { Error } {
+    let position: Option<world.Vec3> = if moved { .Some(d.vec3()?) } else { .None }
+    let rotation: Option<world.Rotation> = if turned { .Some(d.rotation()?) } else { .None }
+    .Move(Movement { position, rotation, on_ground: d.byte()? & 1 != 0 })
+}
+
+priv fn read_player_action(mut d: wire.Decoder) -> PlayPacket fails { Error } {
+    let action = d.var_u32()?
+    let pos = d.block_pos()?
+    let face = face_of(d.byte()?.to_u32())?
+    let sequence = d.var_u32()?
+    match action {
+        0 => .BlockAction { action: .StartBreaking, pos, face, sequence },
+        1 => .BlockAction { action: .ChangeFace, pos, face, sequence },
+        2 => .BlockAction { action: .AbortBreaking, pos, face, sequence },
+        3 => .BlockAction { action: .FinishBreaking, pos, face, sequence },
+        4 => .DropItem(true),
+        5 => .DropItem(false),
+        6 => .ReleaseItem,
+        7 => .CancelItem,
+        8 => .SwapHands,
+        9 => .Stab,
+        _ => fail .BadValue,
+    }
+}
+
+priv fn read_player_command(mut d: wire.Decoder) -> PlayPacket fails { Error } {
+    let _entity = d.var_u32()?
+    let command = d.var_u32()?
+    // How long they held the key, from 0 to 100.
+    let strength = d.var_u32()?
+    match command {
+        1 => .SetSprinting(true),
+        2 => .SetSprinting(false),
+        0 => .LeaveBed,
+        5 => .OpenRidden,
+        3 if strength > 0 && strength <= 100 => .Leap,
+        6 => .Glide,
+        3 | 4 => .Ignored(.PlayerCommand),
+        _ => fail .BadValue,
+    }
+}
+
+priv fn read_block_use(mut d: wire.Decoder) -> BlockUse fails { Error } {
+    let hand = read_hand(mut d)?
+    let pos = d.block_pos()?
+    let face = face_of(d.var_u32()?)?
+    let x = d.float()?.to_f64()
+    let y = d.float()?.to_f64()
+    let z = d.float()?.to_f64()
+    let inside = d.boolean()?
+    let _world_border = d.boolean()?
+    BlockUse { hand, pos, face, cursor: world.Vec3 { x, y, z }, inside, sequence: d.var_u32()? }
+}
+
+/// Reads what `push_small_vec3` writes: a lone 0, or six bytes with the rest of the scale behind them if
+/// a bit says so.
+priv fn read_small_vec3(mut d: wire.Decoder) -> world.Vec3 fails { Error } {
+    let first = d.byte()?.to_u64()
+    if first == 0 { return world.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    let second = d.byte()?.to_u64()
+    let high: u64 = 0
+    for _ in 0..4 { high = high << 8 | d.byte()?.to_u64() }
+    let bits = high << 16 | second << 8 | first
+    let scale = bits & 3
+    if bits & 4 != 0 { scale |= d.var_u32()?.to_u64() << 2 }
+    let by = scale.to_f64()
+    world.Vec3 { x: whole(bits >> 3) * by, y: whole(bits >> 18) * by, z: whole(bits >> 33) * by }
+}
+
+/// From 0..32766 to -1..1.
+priv fn whole(fraction: u64) -> f64 {
+    std.num.min(fraction & 0x7FFF, 32766).to_f64() * 2.0 / 32766.0 - 1.0
+}
+
+priv fn read_hand(mut d: wire.Decoder) -> Hand fails { Error } {
+    match d.var_u32()? {
+        0 => .Main,
+        1 => .Off,
+        _ => fail .BadValue,
+    }
+}
+
+priv fn face_of(id: u32) -> world.Face fails { Error } {
+    match id {
+        0 => .Down,
+        1 => .Up,
+        2 => .North,
+        3 => .South,
+        4 => .West,
+        5 => .East,
+        _ => fail .BadValue,
+    }
+}
+
+/// An effect, or none.
+priv fn read_power(mut d: wire.Decoder) -> Option<u16> fails { protocol.Error } {
+    if !d.boolean()? { return .None }
+    let id = d.var_u32()?
+    if id >= gamedata.registry.MOB_EFFECT.len().to_u32() { fail .BadValue }
+    .Some(id.to_u16())
+}

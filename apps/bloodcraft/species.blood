@@ -1,0 +1,1058 @@
+/// What each kind of mob is like: its body, its habits and its voice.
+namespace bloodcraft
+
+pub struct Species {
+    /// Empty for whatever is no mob.
+    pub goals: Vec<Goal>
+    pub traits: Option<Traits>
+}
+
+/// What all grown mobs of a kind have in common.
+@derive(Copy)
+pub struct Traits {
+    pub temper: Temper
+    /// Items that it follows players for.
+    pub food: Option<gamedata.Tag>
+    /// Width and height of its young.
+    pub baby_size: (f64, f64)
+    pub way: Manner
+    /// It climbs walls that it walks into.
+    pub climbs: bool
+    /// It sinks slowly through the air and never hurts itself.
+    pub flutters: bool
+    /// It finds its ways through the air.
+    pub flies: bool
+    pub is_monster: bool
+    /// Whether it loses interest faster in the light.
+    pub tires_in_light: bool
+    /// Stays loaded for good, however far away players are.
+    pub stays: bool
+    pub most_health: f64
+    /// How fast it walks at its own pace.
+    pub speed: f64
+    /// With bare hands.
+    pub damage: f64
+    /// What it holds when it comes into the world.
+    pub weapon: Option<gamedata.Item>
+    pub armor: f64
+    pub toughness: f64
+    pub steadiness: f64
+    pub sight: f64
+    pub step_height: f64
+    pub gravity: f64
+    pub jump: f64
+    pub hurt_sound: Option<u16>
+    pub death_sound: Option<u16>
+    pub idle_sound: Option<u16>
+    /// Ticks for which it is silent after a sound.
+    pub silence: i32
+}
+
+/// Whom a mob attacks.
+@derive(Copy, Eq, Show)
+pub enum Temper {
+    Meek
+    /// Fights whoever hurts it. If `alerts`, others of its kind come to help.
+    Fierce { alerts: bool, hunts: Hunt }
+    /// Fights as wolves do: for its owner, for its pack and for food.
+    Loyal
+    /// Hunts small animals, as cats do.
+    Stalker
+    /// Spits at whoever hurts it, and at wolves.
+    Spitter
+    /// Hunts by smell, and fights for its friends, as foxes do.
+    Sly
+    /// Hunts in the water, as axolotls do.
+    Fisher
+    /// Charges at whoever hurt it, in the water, as nautiluses do.
+    Charger
+    /// Hates everyone but the undead, as withers do.
+    Ruthless
+    /// Defends its young, as polar bears do.
+    Protective
+    /// Harmless, unless it is the killer bunny.
+    Rabbity
+}
+
+/// When a mob attacks players who did nothing to it. Golems go after monsters instead.
+@derive(Copy, Eq, Show)
+pub enum Hunt { Never, InTheDark, Always, Monsters }
+
+/// Something that a mob does while it lasts. A more urgent goal takes the legs or the eyes from a
+/// less urgent one.
+@derive(Copy)
+pub struct Goal {
+    /// Lower numbers come first, as in vanilla.
+    pub rank: u32
+    pub kind: GoalKind
+}
+
+/// `pace` multiplies the speed of the mob.
+@derive(Copy, Eq, Show)
+pub enum GoalKind {
+    /// Keeps its head above water.
+    Float
+    /// Runs about after being hurt. If `bold`, only fire, cold and the like scare it, not attackers.
+    Panic { pace: f64, bold: bool }
+    /// Stays where its owner told it to.
+    Sit
+    /// Goes to its owner when they are more than `start` blocks away, until `stop` blocks are left.
+    FollowOwner { pace: f64, start: f64, stop: f64 }
+    /// Looks at a player with something tasty.
+    Beg { range: f64 }
+    /// Has young with another one that was fed.
+    Breed { pace: f64 }
+    /// Runs from whatever scares it within `range` blocks, at the pace of `hurry` when that is near.
+    Avoid { scare: Scare, range: f64, pace: f64, hurry: f64 }
+    /// Follows a player who holds its food. If `shy`, any quick move of theirs scares it.
+    Tempt { pace: f64, shy: bool }
+    FollowParent { pace: f64 }
+    /// Jumps at its target, so fast upward.
+    Leap { up: f64 }
+    /// Creeps up on its target.
+    Stalk
+    /// Runs around with a rider that it does not accept.
+    Buck { pace: f64 }
+    /// Rises on its hind legs, for fun.
+    Rear
+    /// Lies down or gets up again, as camels do.
+    Kneel
+    /// Lies down with its sleeping owner.
+    Cuddle
+    /// Lies on a bed or sits on a chest or the like.
+    Perch { on: Perch, pace: f64 }
+    /// `stubborn` ones go on when they lose sight of the target.
+    Melee { pace: f64, stubborn: bool }
+    /// Charges its target with a spear.
+    Joust
+    /// Stops to blow up next to its target.
+    Swell
+    /// Keeps its distance and shoots arrows as long as it holds a bow, with so many ticks in between, or `hard_wait` on hard.
+    Shoot { pace: f64, wait: i32, hard_wait: i32 }
+    /// Loads a crossbow and shoots from within `range` blocks, as long as it holds one.
+    Volley { pace: f64, range: f64 }
+    /// Stops on patrol to watch its target, until that is within `range` blocks.
+    HoldGround { range: f64 }
+    /// Goes on patrol, at the pace of `lead` if it is the captain.
+    March { pace: f64, lead: f64 }
+    /// Goes to the village that its raid is about.
+    JoinRaid
+    /// Goes from house to house in it.
+    SearchHouses { pace: f64 }
+    /// Celebrates that its raid won.
+    Cheer
+    /// Takes the banner of a captain that fell.
+    TakeBanner
+    /// Stands there with its arms up while a spell lasts.
+    Conjure
+    Cast { spell: Spell }
+    /// Flies at its target.
+    Charge
+    /// Flies somewhere near.
+    Flit
+    /// Walks up to its target and throws what its kind throws, with so many ticks in between.
+    Lob { pace: f64, wait: i32 }
+    /// Shoots volleys of fireballs at its target.
+    Blaze
+    /// Stands still under the eyes of its target.
+    Freeze
+    /// Opens its shell and shoots bullets that follow the target.
+    Snipe
+    /// Opens its shell a little.
+    Peek
+    /// Crawls into stone, or strolls to other stones.
+    Burrow { pace: f64 }
+    /// Goes to its target and spits at it from within `range` blocks, every `wait` ticks.
+    Spit { pace: f64, wait: i32, range: f64 }
+    /// Goes to lava nearby when it is out of it.
+    SeekLava { pace: f64 }
+    /// Goes into the water by day.
+    SeekWater { pace: f64 }
+    /// Comes out of the water at night.
+    SeekBeach { pace: f64 }
+    /// Rises from the depths at night.
+    SwimUp { pace: f64 }
+    /// Walks behind another llama that someone leads.
+    JoinCaravan
+    /// Runs into the shade when the sun burns it.
+    FleeSun { pace: f64 }
+    Stroll { pace: f64 }
+    /// The same through the air, best to a tree.
+    FlyAbout { pace: f64 }
+    /// Flies after some other mob, until `stop` blocks are left.
+    FollowMob { pace: f64, stop: f64, range: f64 }
+    /// Sits down on its owner's shoulder.
+    Shoulder
+    /// Eats grass, which grows wool back.
+    Graze
+    /// Waits until its head is out of the snow.
+    GetStuck
+    /// Creeps up on its prey until it can jump at it.
+    CreepUp
+    /// Jumps high and comes down on its prey. Nothing stops it in the air.
+    Pounce
+    /// Goes under a roof by day, or from a thunderstorm.
+    SeekShelter { pace: f64 }
+    /// Sleeps by day.
+    Sleep
+    /// Eats berries off the bush.
+    PickBerries { pace: f64 }
+    /// Eats carrots off a field.
+    RaidField
+    /// Goes to things on the ground, to take them.
+    Fetch { pace: f64 }
+    /// Sits down and looks around.
+    Survey
+    /// Stands still for a customer.
+    Serve
+    WatchCustomer
+    /// Walks to where it is heading, until `stop` blocks are left.
+    Travel { pace: f64, stop: f64 }
+    /// Goes back to where it belongs.
+    HeadHome { pace: f64 }
+    /// Stops for any player that comes close.
+    Greet { range: f64 }
+    /// Breaks the door in its way. Some stand still for that.
+    BreakDoor { stands: bool }
+    OpenDoor
+    /// Goes into its hive.
+    EnterHive
+    /// Hovers in a flower until it has nectar.
+    Pollinate
+    /// Looks for a hive to live in.
+    FindHive
+    /// Flies to its hive.
+    GoHome
+    /// Flies to the flower that it remembers.
+    SeekFlower
+    /// Drops some of its nectar on the crops below.
+    GrowCrops
+    /// Flies about, not too far from its hive.
+    Roam
+    /// Takes a run at somebody and butts them.
+    Ram
+    /// Leaps to a place that it cannot walk to.
+    LeapFar
+    /// Charges through the water, as nautiluses do.
+    Lunge
+    /// Lies still as if dead, as axolotls do.
+    PlayDead
+    /// Crawls to water nearby.
+    SeekPool { pace: f64 }
+    /// Swims about without a rest, or on land walks.
+    Paddle { pace: f64 }
+    /// Digs a hole in the sand near its home for its egg, as turtles do.
+    LayEgg
+    /// Crawls to the sea nearby.
+    GoToSea
+    /// Swims back to where it was born.
+    GoToBeach
+    /// Swims to some place far away.
+    SwimAway
+    /// Sits down with bamboo, as pandas do, or fetches some.
+    SitAndEat
+    /// Lies on its back.
+    LieDown
+    Sneeze
+    /// Turns somersaults.
+    RollAbout
+    /// Strolls about and digs up seeds, as sniffers do.
+    FollowNose
+    WatchPlayer { range: f64 }
+    /// Looks at some other mob.
+    WatchMob { range: f64 }
+    LookAround
+}
+
+/// The parts of a mob that a goal keeps busy.
+priv const LEGS: u32 = 1
+priv const EYES: u32 = 2
+priv const JUMP: u32 = 4
+
+pub fn GoalKind.needs_parts(kind: GoalKind) -> u32 {
+    match kind {
+        .Float => JUMP,
+        .BreakDoor { stands } => if stands { LEGS } else { 0 },
+        .Panic { .. } | .Stroll { .. } | .Burrow { .. } | .FleeSun { .. } | .Swell | .Avoid { .. }
+            | .SeekWater { .. } | .SeekShelter { .. } | .Fetch { .. } | .Buck { .. } | .FlyAbout { .. } | .JoinCaravan
+            | .Pollinate | .GoHome | .SeekFlower | .Roam | .Travel { .. } | .HeadHome { .. } | .March { .. } | .Charge | .Flit
+            | .JoinRaid | .SearchHouses { .. } | .Cheer | .TakeBanner | .SeekPool { .. } | .Paddle { .. } | .SitAndEat => LEGS,
+        .Graze | .GetStuck | .Sleep | .PlayDead | .RollAbout => LEGS | EYES | JUMP,
+        .Sit | .Leap { .. } | .Freeze | .SeekLava { .. } | .SeekBeach { .. } | .Perch { .. }
+            | .LayEgg | .GoToSea | .Pounce | .PickBerries { .. } | .RaidField | .Serve => LEGS | JUMP,
+        .Breed { .. } | .Tempt { .. } | .Melee { .. } | .Shoot { .. } | .Lob { .. } | .Blaze | .Snipe
+            | .LookAround | .FollowOwner { .. } | .Stalk | .CreepUp | .Survey | .Ram | .LeapFar | .FollowMob { .. } | .Spit { .. } | .Joust
+            | .FollowNose | .Greet { .. } | .Volley { .. } | .HoldGround { .. } | .Conjure => {
+            LEGS | EYES
+        }
+        .WatchPlayer { .. } | .WatchMob { .. } | .WatchCustomer | .Beg { .. } => EYES,
+        .FollowParent { .. } | .Peek | .Cuddle | .SwimUp { .. } | .Rear | .Shoulder | .Kneel
+            | .GoToBeach | .SwimAway | .LieDown | .Sneeze | .EnterHive | .FindHive | .GrowCrops | .Cast { .. } | .OpenDoor | .Lunge => 0,
+    }
+}
+
+/// Whether the goal acts every tick. The others do every other tick.
+pub fn GoalKind.is_steady(kind: GoalKind) -> bool {
+    kind is .Float | .SeekLava { .. } | .SeekBeach { .. } | .Melee { .. } | .Shoot { .. } | .Lob { .. } | .Blaze
+        | .Snipe | .LookAround | .Swell | .Stalk | .Perch { .. }
+        | .Volley { .. } | .HoldGround { .. } | .Charge | .PickBerries { .. } | .RaidField | .Rear | .Spit { .. } | .Pollinate | .Ram | .LeapFar | .BreakDoor { .. }
+        | .Lunge
+        | .LayEgg | .GoToSea | .FollowNose
+}
+
+/// The species of every kind of entity, by its id.
+pub fn all_species() -> Vec<Species> {
+    let all: Vec<Species> = []
+    for id in 0..gamedata.registry.ENTITY_TYPE.len() {
+        let kind = gamedata.EntityType { id }
+        let traits = traits_of(kind)
+        all.push(Species { goals: if traits is .Some(_) { goals_of(kind, is_monster(kind)) } else { [] }, traits })
+    }
+    all
+}
+
+/// Vanilla spawns zombies' horses, camels, nautiluses and sulfur cubes like monsters, but they are none.
+priv fn is_monster(kind: gamedata.EntityType) -> bool { kind.category() is .Monster && !is_steed(kind) && !is_nautilus(kind) && !is_sulfur_cube(kind) }
+
+priv fn traits_of(kind: gamedata.EntityType) -> Option<Traits> {
+    let .Some(most_health) = kind.attribute(gamedata.attribute.MAX_HEALTH) else { return .None }
+    // Players and armor stands live, but are no mobs. Mannequins see nothing.
+    let .Some(sight) = (if is_mannequin(kind) { Option.Some(0.0f64) } else { kind.attribute(gamedata.attribute.FOLLOW_RANGE) }) else { return .None }
+    let is_monster = is_monster(kind)
+    let voice = voice_of(kind)
+    let weapon = weapon_of(kind)
+    .Some(Traits {
+        temper: temper_of(kind, is_monster)
+        food: food_of(kind)
+        baby_size: baby_size_of(kind)
+        way: way_of(kind)
+        climbs: is_spider(kind)
+        flutters: kind == gamedata.entity.CHICKEN || kind == gamedata.entity.BLAZE || kind == gamedata.entity.PARROT
+        flies: kind == gamedata.entity.PARROT || is_happy(kind) || is_bee(kind) || kind == gamedata.entity.WITHER || is_allay(kind)
+        is_monster
+        tires_in_light: is_monster && !is_even_tempered(kind)
+        stays: guards_place(kind) || !is_monster && !is_feline(kind) && !(kind.category() is .Ambient | .WaterAmbient | .WaterCreature | .UndergroundWaterCreature | .Axolotls | .Monster)
+        most_health
+        speed: kind.attribute(gamedata.attribute.MOVEMENT_SPEED) ?? 0.0
+        damage: kind.attribute(gamedata.attribute.ATTACK_DAMAGE) ?? 0.0
+        weapon
+        armor: kind.attribute(gamedata.attribute.ARMOR) ?? 0.0
+        toughness: kind.attribute(gamedata.attribute.ARMOR_TOUGHNESS) ?? 0.0
+        steadiness: kind.attribute(gamedata.attribute.KNOCKBACK_RESISTANCE) ?? 0.0
+        sight
+        step_height: kind.attribute(gamedata.attribute.STEP_HEIGHT) ?? 0.6
+        // It holds on to a wall or floor.
+        gravity: if kind == gamedata.entity.SHULKER { 0.0 } else { kind.attribute(gamedata.attribute.GRAVITY) ?? 0.08 }
+        jump: kind.attribute(gamedata.attribute.JUMP_STRENGTH) ?? 0.42
+        hurt_sound: sound_of(voice, "hurt")
+        death_sound: sound_of(voice, "death")
+        idle_sound: sound_of(voice, "ambient")
+        silence: if is_guardian(kind) { 160 } else if is_monster { 80 } else if kind == gamedata.entity.OCELOT { 900 } else if is_turtle(kind) { 200 } else if is_steed(kind) { 400 } else { 120 }
+    })
+}
+
+/// Spawns like monsters do, but light means nothing to it.
+priv fn is_even_tempered(kind: gamedata.EntityType) -> bool {
+    is_slime(kind) || kind == gamedata.entity.HOGLIN || kind == gamedata.entity.GHAST
+        || kind == gamedata.entity.SHULKER || kind == gamedata.entity.PHANTOM
+        || kind == gamedata.entity.ENDER_DRAGON
+}
+
+/// Counts as a monster, but never leaves the place it guards.
+priv fn guards_place(kind: gamedata.EntityType) -> bool { 
+    kind == gamedata.entity.SHULKER || kind == gamedata.entity.WARDEN || kind == gamedata.entity.ELDER_GUARDIAN
+        || kind == gamedata.entity.WITHER
+}
+
+/// The name in the sounds of this kind.
+pub fn voice_of(kind: gamedata.EntityType) -> str {
+    let borrowed = if kind == gamedata.entity.CAVE_SPIDER {
+        gamedata.entity.SPIDER
+    } else if kind == gamedata.entity.MOOSHROOM {
+        gamedata.entity.COW
+    } else {
+        kind
+    }
+    if is_mannequin(kind) { return "generic" }
+    let name = borrowed.name()
+    name["minecraft:".len()..name.len()].clone()
+}
+
+pub fn sound_of(voice: str, what: str) -> Option<u16> {
+    gamedata.registry.SOUND_EVENT.id_of("minecraft:entity.$voice.$what")
+}
+
+priv fn is_spider(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.SPIDER || kind == gamedata.entity.CAVE_SPIDER
+}
+
+/// The walking dead, which share their habits and their young.
+pub fn is_zombie(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.ZOMBIE || kind == gamedata.entity.HUSK || kind == gamedata.entity.ZOMBIE_VILLAGER
+        || kind == gamedata.entity.DROWNED || kind == gamedata.entity.ZOMBIFIED_PIGLIN
+        || kind == gamedata.entity.FROSTBITE
+}
+
+/// Those who shoot with a bow.
+pub fn is_archer(kind: gamedata.EntityType) -> bool {
+    gamedata.entity_tag.SKELETONS.contains(kind.id) && weapon_of(kind) == .Some(gamedata.item.BOW)
+}
+
+priv fn weapon_of(kind: gamedata.EntityType) -> Option<gamedata.Item> {
+    if kind == gamedata.entity.WITHER_SKELETON { return .Some(gamedata.item.STONE_SWORD) }
+    if kind == gamedata.entity.ZOMBIFIED_PIGLIN { return .Some(gamedata.item.GOLDEN_SWORD) }
+    if kind == gamedata.entity.VINDICATOR { return .Some(gamedata.item.IRON_AXE) }
+    if kind == gamedata.entity.PILLAGER { return .Some(gamedata.item.CROSSBOW) }
+    if kind == gamedata.entity.ILLUSIONER { return .Some(gamedata.item.BOW) }
+    if kind == gamedata.entity.VEX { return .Some(gamedata.item.IRON_SWORD) }
+    if kind == gamedata.entity.PIGLIN_BRUTE { return .Some(gamedata.item.GOLDEN_AXE) }
+    let has_bow = kind == gamedata.entity.SKELETON || kind == gamedata.entity.STRAY
+        || kind == gamedata.entity.BOGGED || kind == gamedata.entity.PARCHED
+    if has_bow { .Some(gamedata.item.BOW) } else { .None }
+}
+
+priv fn is_cow(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.COW || kind == gamedata.entity.MOOSHROOM
+}
+
+/// Kinds that this server has no habits for yet stroll about, and the monsters among them fight with
+/// their hands.
+priv fn goals_of(kind: gamedata.EntityType, is_monster: bool) -> Vec<Goal> {
+    if is_mannequin(kind) { return [] }
+    if is_cow(kind) { return animal(2.0, 1.25, 1.25) }
+    if kind == gamedata.entity.PIG { return animal(1.25, 1.2, 1.1) }
+    if kind == gamedata.entity.SHEEP {
+        let goals = animal(1.25, 1.1, 1.1)
+        // It would rather eat than stroll.
+        for goal in mut goals { if goal.rank >= 5 { goal.rank += 1 } }
+        goals.push(Goal { rank: 5, kind: .Graze })
+        return goals
+    }
+    if is_fox(kind) {
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .GetStuck },
+            Goal { rank: 2, kind: .Panic { pace: 2.2, bold: false } },
+            Goal { rank: 3, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 4, kind: .Avoid { scare: .Players, range: 16.0, pace: 1.6, hurry: 1.4 } },
+            Goal { rank: 4, kind: .Avoid { scare: .Wolves, range: 8.0, pace: 1.6, hurry: 1.4 } },
+            Goal { rank: 4, kind: .Avoid { scare: .Bears, range: 8.0, pace: 1.6, hurry: 1.4 } },
+            Goal { rank: 5, kind: .CreepUp },
+            Goal { rank: 6, kind: .Pounce },
+            Goal { rank: 6, kind: .SeekShelter { pace: 1.25 } },
+            Goal { rank: 7, kind: .Melee { pace: 1.2, stubborn: true } },
+            Goal { rank: 7, kind: .Sleep },
+            Goal { rank: 8, kind: .FollowParent { pace: 1.25 } },
+            Goal { rank: 10, kind: .PickBerries { pace: 1.2 } },
+            Goal { rank: 10, kind: .Leap { up: 0.4 } },
+            Goal { rank: 11, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 11, kind: .Fetch { pace: 1.2 } },
+            Goal { rank: 12, kind: .WatchPlayer { range: 24.0 } },
+            Goal { rank: 13, kind: .Survey },
+        ]
+    }
+    if is_bee(kind) {
+        return [
+            Goal { rank: 0, kind: .Melee { pace: 1.4, stubborn: true } },
+            Goal { rank: 1, kind: .EnterHive },
+            Goal { rank: 2, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 3, kind: .Tempt { pace: 1.25, shy: false } },
+            Goal { rank: 4, kind: .Pollinate },
+            Goal { rank: 5, kind: .FollowParent { pace: 1.25 } },
+            Goal { rank: 5, kind: .FindHive },
+            Goal { rank: 5, kind: .GoHome },
+            Goal { rank: 6, kind: .SeekFlower },
+            Goal { rank: 7, kind: .GrowCrops },
+            Goal { rank: 8, kind: .Roam },
+            Goal { rank: 9, kind: .Float },
+        ]
+    }
+    if kind == gamedata.entity.CHICKEN { return animal(1.4, 1.0, 1.1) }
+    if is_bear(kind) {
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .Melee { pace: 1.25, stubborn: true } },
+            Goal { rank: 1, kind: .Panic { pace: 2.0, bold: true } },
+            Goal { rank: 4, kind: .FollowParent { pace: 1.25 } },
+            Goal { rank: 5, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 6, kind: .WatchPlayer { range: 6.0 } },
+            Goal { rank: 7, kind: .LookAround },
+        ]
+    }
+    if is_rabbit(kind) {
+        return [
+            Goal { rank: 1, kind: .Float },
+            Goal { rank: 1, kind: .Panic { pace: 2.2, bold: false } },
+            Goal { rank: 2, kind: .Breed { pace: 0.8 } },
+            Goal { rank: 3, kind: .Tempt { pace: 1.0, shy: false } },
+            Goal { rank: 4, kind: .Avoid { scare: .Players, range: 8.0, pace: 2.2, hurry: 2.2 } },
+            Goal { rank: 4, kind: .Avoid { scare: .Only(gamedata.entity.WOLF), range: 10.0, pace: 2.2, hurry: 2.2 } },
+            Goal { rank: 4, kind: .Avoid { scare: .Monsters, range: 4.0, pace: 2.2, hurry: 2.2 } },
+            Goal { rank: 4, kind: .Melee { pace: 1.4, stubborn: true } },
+            Goal { rank: 5, kind: .RaidField },
+            Goal { rank: 6, kind: .Stroll { pace: 0.6 } },
+            Goal { rank: 11, kind: .WatchPlayer { range: 10.0 } },
+        ]
+    }
+    if is_turtle(kind) {
+        return [
+            Goal { rank: 0, kind: .Panic { pace: 1.2, bold: false } },
+            Goal { rank: 1, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 1, kind: .LayEgg },
+            Goal { rank: 2, kind: .Tempt { pace: 1.1, shy: false } },
+            Goal { rank: 3, kind: .GoToSea },
+            Goal { rank: 4, kind: .GoToBeach },
+            Goal { rank: 7, kind: .SwimAway },
+            Goal { rank: 8, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 9, kind: .Stroll { pace: 1.0 } },
+        ]
+    }
+    if is_sniffer(kind) {
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .Panic { pace: 2.0, bold: false } },
+            Goal { rank: 2, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 3, kind: .Tempt { pace: 1.25, shy: false } },
+            Goal { rank: 4, kind: .FollowNose },
+        ]
+    }
+    if is_panda(kind) {
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 2, kind: .Panic { pace: 2.0, bold: true } },
+            Goal { rank: 2, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 3, kind: .Melee { pace: 1.2, stubborn: true } },
+            Goal { rank: 4, kind: .Tempt { pace: 1.0, shy: false } },
+            Goal { rank: 6, kind: .Avoid { scare: .Players, range: 8.0, pace: 2.0, hurry: 2.0 } },
+            Goal { rank: 6, kind: .Avoid { scare: .Monsters, range: 4.0, pace: 2.0, hurry: 2.0 } },
+            Goal { rank: 7, kind: .SitAndEat },
+            Goal { rank: 8, kind: .LieDown },
+            Goal { rank: 8, kind: .Sneeze },
+            Goal { rank: 9, kind: .WatchPlayer { range: 6.0 } },
+            Goal { rank: 10, kind: .LookAround },
+            Goal { rank: 12, kind: .RollAbout },
+            Goal { rank: 13, kind: .FollowParent { pace: 1.25 } },
+            Goal { rank: 14, kind: .Stroll { pace: 1.0 } },
+        ]
+    }
+    if is_armadillo(kind) {
+        let goals = animal(2.0, 1.25, 1.25)
+        for goal in mut goals { if goal.kind is .Panic { .. } { goal.kind = .Panic { pace: 2.0, bold: true } } }
+        return goals
+    }
+    if is_axolotl(kind) { return axolotl_goals() }
+    if is_nautilus(kind) { return nautilus_goals(kind) }
+    if kind == gamedata.entity.WITHER {
+        return [
+            Goal { rank: 2, kind: .Lob { pace: 1.0, wait: 40 } },
+            Goal { rank: 5, kind: .FlyAbout { pace: 1.0 } },
+            Goal { rank: 6, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 7, kind: .LookAround },
+        ]
+    }
+    if is_goat(kind) {
+        let goals = animal(2.0, 1.25, 1.25)
+        for goal in mut goals { if goal.rank >= 4 { goal.rank += 2 } }
+        goals.push(Goal { rank: 4, kind: .Ram })
+        goals.push(Goal { rank: 5, kind: .LeapFar })
+        return goals
+    }
+    if kind == gamedata.entity.WOLF {
+        return [
+            Goal { rank: 1, kind: .Float },
+            Goal { rank: 1, kind: .Panic { pace: 1.5, bold: true } },
+            Goal { rank: 2, kind: .Sit },
+            Goal { rank: 3, kind: .Avoid { scare: .Llamas, range: 24.0, pace: 1.5, hurry: 1.5 } },
+            Goal { rank: 4, kind: .Leap { up: 0.4 } },
+            Goal { rank: 5, kind: .Melee { pace: 1.0, stubborn: true } },
+            Goal { rank: 6, kind: .FollowOwner { pace: 1.0, start: 10.0, stop: 2.0 } },
+            Goal { rank: 7, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 8, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 9, kind: .Beg { range: 8.0 } },
+            Goal { rank: 10, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 10, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.STRIDER {
+        return [
+            Goal { rank: 1, kind: .Panic { pace: 1.65, bold: false } },
+            Goal { rank: 2, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 3, kind: .Tempt { pace: 1.4, shy: false } },
+            Goal { rank: 4, kind: .SeekLava { pace: 1.0 } },
+            Goal { rank: 5, kind: .FollowParent { pace: 1.0 } },
+            Goal { rank: 7, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 8, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 8, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.CAT {
+        return [
+            Goal { rank: 1, kind: .Float },
+            Goal { rank: 1, kind: .Panic { pace: 1.5, bold: false } },
+            Goal { rank: 2, kind: .Sit },
+            Goal { rank: 3, kind: .Cuddle },
+            Goal { rank: 4, kind: .Tempt { pace: CREEPING, shy: true } },
+            Goal { rank: 4, kind: .Avoid { scare: .Players, range: 16.0, pace: 0.8, hurry: RUNNING } },
+            Goal { rank: 5, kind: .Perch { on: .Bed, pace: 1.1 } },
+            Goal { rank: 6, kind: .FollowOwner { pace: 1.0, start: 10.0, stop: 5.0 } },
+            Goal { rank: 7, kind: .Perch { on: .Seat, pace: 0.8 } },
+            Goal { rank: 8, kind: .Leap { up: 0.3 } },
+            Goal { rank: 9, kind: .Stalk },
+            Goal { rank: 10, kind: .Breed { pace: 0.8 } },
+            Goal { rank: 11, kind: .Stroll { pace: 0.8 } },
+            Goal { rank: 12, kind: .WatchPlayer { range: 10.0 } },
+        ]
+    }
+    if is_happy(kind) {
+        // These are the young ones' alone. The grown drift.
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .Panic { pace: 2.0, bold: false } },
+            Goal { rank: 2, kind: .Tempt { pace: 1.25, shy: false } },
+            Goal { rank: 3, kind: .FollowParent { pace: 1.1 } },
+            Goal { rank: 4, kind: .FlyAbout { pace: 1.0 } },
+            Goal { rank: 5, kind: .WatchPlayer { range: 6.0 } },
+        ]
+    }
+    if kind == gamedata.entity.PARROT {
+        return [
+            Goal { rank: 0, kind: .Panic { pace: 1.25, bold: false } },
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 2, kind: .Sit },
+            Goal { rank: 2, kind: .FollowOwner { pace: 1.0, start: 5.0, stop: 1.0 } },
+            Goal { rank: 2, kind: .FlyAbout { pace: 1.0 } },
+            Goal { rank: 3, kind: .Shoulder },
+            Goal { rank: 3, kind: .FollowMob { pace: 1.0, stop: 3.0, range: 7.0 } },
+        ]
+    }
+    if kind == gamedata.entity.OCELOT {
+        return [
+            Goal { rank: 1, kind: .Float },
+            Goal { rank: 3, kind: .Tempt { pace: CREEPING, shy: true } },
+            Goal { rank: 4, kind: .Avoid { scare: .Players, range: 16.0, pace: 0.8, hurry: RUNNING } },
+            Goal { rank: 7, kind: .Leap { up: 0.3 } },
+            Goal { rank: 8, kind: .Stalk },
+            Goal { rank: 9, kind: .Breed { pace: 0.8 } },
+            Goal { rank: 10, kind: .Stroll { pace: 0.8 } },
+            Goal { rank: 11, kind: .WatchPlayer { range: 10.0 } },
+        ]
+    }
+    if kind == gamedata.entity.VILLAGER {
+        // It follows its routine instead, but swims like the others.
+        return [Goal { rank: 0, kind: .Float }]
+    }
+    if kind == gamedata.entity.WANDERING_TRADER {
+        let goals: Vec<Goal> = [Goal { rank: 0, kind: .Float }, Goal { rank: 1, kind: .Serve }]
+        let scares: [(Scare, f64); 7] = [
+            (.Zombies, 8.0),
+            (.Only(gamedata.entity.EVOKER), 12.0),
+            (.Only(gamedata.entity.VINDICATOR), 8.0),
+            (.Only(gamedata.entity.VEX), 8.0),
+            (.Only(gamedata.entity.PILLAGER), 15.0),
+            (.Only(gamedata.entity.ILLUSIONER), 12.0),
+            (.Only(gamedata.entity.ZOGLIN), 10.0),
+        ]
+        for (scare, range) in scares { goals.push(Goal { rank: 1, kind: .Avoid { scare, range, pace: 0.5, hurry: 0.5 } }) }
+        let rest: [Goal; 7] = [
+            Goal { rank: 1, kind: .Panic { pace: 0.5, bold: false } },
+            Goal { rank: 1, kind: .WatchCustomer },
+            Goal { rank: 2, kind: .Travel { pace: 0.35, stop: 2.0 } },
+            Goal { rank: 4, kind: .HeadHome { pace: 0.35 } },
+            Goal { rank: 8, kind: .Stroll { pace: 0.35 } },
+            Goal { rank: 9, kind: .Greet { range: 3.0 } },
+            Goal { rank: 10, kind: .WatchMob { range: 8.0 } },
+        ]
+        for goal in rest { goals.push(goal) }
+        return goals
+    }
+    if is_llama(kind) {
+        // Those of traders run faster.
+        let panic: Goal = if kind == gamedata.entity.TRADER_LLAMA {
+            Goal { rank: 1, kind: .Panic { pace: 2.0, bold: false } }
+        } else {
+            Goal { rank: 3, kind: .Panic { pace: 1.2, bold: false } }
+        }
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .Buck { pace: 1.2 } },
+            Goal { rank: 2, kind: .JoinCaravan },
+            Goal { rank: 3, kind: .Spit { pace: 1.25, wait: 40, range: 20.0 } },
+            panic,
+            Goal { rank: 4, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 5, kind: .Tempt { pace: 1.25, shy: false } },
+            Goal { rank: 6, kind: .FollowParent { pace: 1.0 } },
+            Goal { rank: 7, kind: .Stroll { pace: 0.7 } },
+            Goal { rank: 8, kind: .WatchPlayer { range: 6.0 } },
+            Goal { rank: 9, kind: .LookAround },
+        ]
+    }
+    if is_camel(kind) {
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .Panic { pace: 4.0, bold: false } },
+            Goal { rank: 2, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 3, kind: .Tempt { pace: 2.5, shy: false } },
+            Goal { rank: 4, kind: .FollowParent { pace: 2.5 } },
+            Goal { rank: 5, kind: .Stroll { pace: 2.0 } },
+            Goal { rank: 5, kind: .Kneel },
+            Goal { rank: 6, kind: .WatchPlayer { range: 6.0 } },
+            Goal { rank: 7, kind: .LookAround },
+        ]
+    }
+    if is_dead_horse(kind) {
+        let goals: Vec<Goal> = [
+            Goal { rank: 1, kind: .Buck { pace: 1.2 } },
+            Goal { rank: 4, kind: .FollowParent { pace: 1.0 } },
+            Goal { rank: 6, kind: .Stroll { pace: 0.7 } },
+            Goal { rank: 7, kind: .WatchPlayer { range: 6.0 } },
+            Goal { rank: 8, kind: .LookAround },
+            Goal { rank: 9, kind: .Rear },
+        ]
+        // Skeletons sink, and follow nobody for food.
+        if kind == gamedata.entity.ZOMBIE_HORSE {
+            goals.push(Goal { rank: 0, kind: .Float })
+            goals.push(Goal { rank: 3, kind: .Tempt { pace: 1.25, shy: false } })
+        }
+        return goals
+    }
+    if is_steed(kind) {
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .Buck { pace: 1.2 } },
+            Goal { rank: 1, kind: .Panic { pace: 1.2, bold: false } },
+            Goal { rank: 2, kind: .Breed { pace: 1.0 } },
+            Goal { rank: 3, kind: .Tempt { pace: 1.25, shy: false } },
+            Goal { rank: 4, kind: .FollowParent { pace: 1.0 } },
+            Goal { rank: 6, kind: .Stroll { pace: 0.7 } },
+            Goal { rank: 7, kind: .WatchPlayer { range: 6.0 } },
+            Goal { rank: 8, kind: .LookAround },
+            Goal { rank: 9, kind: .Rear },
+        ]
+    }
+    if is_spider(kind) {
+        return [
+            Goal { rank: 1, kind: .Float },
+            Goal { rank: 3, kind: .Leap { up: 0.4 } },
+            Goal { rank: 4, kind: .Melee { pace: 1.0, stubborn: true } },
+            Goal { rank: 5, kind: .Stroll { pace: 0.8 } },
+            Goal { rank: 6, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 6, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.DROWNED {
+        return [
+            Goal { rank: 1, kind: .SeekWater { pace: 1.0 } },
+            Goal { rank: 2, kind: .Lob { pace: 1.0, wait: 40 } },
+            Goal { rank: 2, kind: .Melee { pace: 1.0, stubborn: false } },
+            Goal { rank: 5, kind: .SeekBeach { pace: 1.0 } },
+            Goal { rank: 6, kind: .SwimUp { pace: 1.0 } },
+            Goal { rank: 7, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 8, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 8, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.FROSTBITE {
+        return [
+            Goal { rank: 1, kind: .BreakDoor { stands: false } },
+            Goal { rank: 1, kind: .Lob { pace: 1.0, wait: 20 } },
+            Goal { rank: 2, kind: .Melee { pace: 1.0, stubborn: false } },
+            Goal { rank: 3, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 8, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 8, kind: .LookAround },
+        ]
+    }
+    if is_zombie(kind) {
+        return [
+            Goal { rank: 1, kind: .BreakDoor { stands: false } },
+            Goal { rank: 2, kind: .Joust },
+            Goal { rank: 3, kind: .Melee { pace: 1.0, stubborn: false } },
+            Goal { rank: 7, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 8, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 8, kind: .LookAround },
+        ]
+    }
+    if is_archer(kind) {
+        let is_slow = kind == gamedata.entity.BOGGED || kind == gamedata.entity.PARCHED
+        let shoot: GoalKind = if is_slow { .Shoot { pace: 1.0, wait: 70, hard_wait: 50 } } else { .Shoot { pace: 1.0, wait: 40, hard_wait: 20 } }
+        return [
+            Goal { rank: 3, kind: .FleeSun { pace: 1.0 } },
+            Goal { rank: 4, kind: shoot },
+            Goal { rank: 4, kind: .Melee { pace: 1.2, stubborn: false } },
+            Goal { rank: 5, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 6, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 6, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.WITHER_SKELETON {
+        return [
+            Goal { rank: 3, kind: .FleeSun { pace: 1.0 } },
+            Goal { rank: 4, kind: .Melee { pace: 1.2, stubborn: false } },
+            Goal { rank: 5, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 6, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 6, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.BLAZE {
+        return [
+            Goal { rank: 4, kind: .Blaze },
+            Goal { rank: 7, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 8, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 8, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.CREEPER {
+        return [
+            Goal { rank: 1, kind: .Float },
+            Goal { rank: 2, kind: .Swell },
+            Goal { rank: 3, kind: .Avoid { scare: .Cats, range: 6.0, pace: 1.0, hurry: 1.2 } },
+            Goal { rank: 4, kind: .Melee { pace: 1.0, stubborn: false } },
+            Goal { rank: 5, kind: .Stroll { pace: 0.8 } },
+            Goal { rank: 6, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 6, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.ENDERMAN {
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .Freeze },
+            Goal { rank: 2, kind: .Melee { pace: 1.0, stubborn: false } },
+            Goal { rank: 7, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 8, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 8, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.WITCH {
+        return [
+            Goal { rank: 1, kind: .Float },
+            Goal { rank: 2, kind: .Lob { pace: 1.0, wait: 60 } },
+            Goal { rank: 2, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 3, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 3, kind: .LookAround },
+            Goal { rank: 4, kind: .March { pace: 0.7, lead: 0.595 } },
+            Goal { rank: 1, kind: .TakeBanner },
+            Goal { rank: 3, kind: .JoinRaid },
+            Goal { rank: 4, kind: .SearchHouses { pace: 1.05 } },
+            Goal { rank: 5, kind: .Cheer },
+        ]
+    }
+    if is_illager(kind) { return illager(kind) }
+    if kind == gamedata.entity.RAVAGER {
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 4, kind: .March { pace: 0.7, lead: 0.595 } },
+            Goal { rank: 1, kind: .TakeBanner },
+            Goal { rank: 3, kind: .JoinRaid },
+            Goal { rank: 4, kind: .SearchHouses { pace: 1.05 } },
+            Goal { rank: 5, kind: .Cheer },
+            Goal { rank: 4, kind: .Melee { pace: 1.0, stubborn: true } },
+            Goal { rank: 5, kind: .Stroll { pace: 0.4 } },
+            Goal { rank: 6, kind: .WatchPlayer { range: 6.0 } },
+            Goal { rank: 10, kind: .WatchMob { range: 8.0 } },
+        ]
+    }
+    if kind == gamedata.entity.VEX {
+        return [
+            Goal { rank: 4, kind: .Charge },
+            Goal { rank: 8, kind: .Flit },
+            Goal { rank: 9, kind: .WatchPlayer { range: 3.0 } },
+            Goal { rank: 10, kind: .WatchMob { range: 8.0 } },
+        ]
+    }
+    if kind == gamedata.entity.SHULKER {
+        return [
+            Goal { rank: 1, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 4, kind: .Snipe },
+            Goal { rank: 7, kind: .Peek },
+            Goal { rank: 8, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.SILVERFISH {
+        return [
+            Goal { rank: 1, kind: .Float },
+            Goal { rank: 4, kind: .Melee { pace: 1.0, stubborn: false } },
+            Goal { rank: 5, kind: .Burrow { pace: 1.0 } },
+        ]
+    }
+    if kind == gamedata.entity.ENDERMITE {
+        return [
+            Goal { rank: 1, kind: .Float },
+            Goal { rank: 2, kind: .Melee { pace: 1.0, stubborn: false } },
+            Goal { rank: 3, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 7, kind: .WatchPlayer { range: 8.0 } },
+            Goal { rank: 8, kind: .LookAround },
+        ]
+    }
+    // `porters.blood` has what they do. They cannot swim.
+    if is_porter(kind) { return [] }
+    if kind == gamedata.entity.IRON_GOLEM {
+        return [
+            Goal { rank: 1, kind: .Melee { pace: 1.0, stubborn: true } },
+            Goal { rank: 4, kind: .Stroll { pace: 0.6 } },
+            Goal { rank: 7, kind: .WatchPlayer { range: 6.0 } },
+            Goal { rank: 8, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.SNOW_GOLEM {
+        return [
+            Goal { rank: 1, kind: .Lob { pace: 1.25, wait: 20 } },
+            Goal { rank: 2, kind: .Stroll { pace: 1.0 } },
+            Goal { rank: 3, kind: .WatchPlayer { range: 6.0 } },
+            Goal { rank: 4, kind: .LookAround },
+        ]
+    }
+    if kind == gamedata.entity.CREAKING {
+        return [
+            Goal { rank: 0, kind: .Float },
+            Goal { rank: 1, kind: .Melee { pace: 1.0, stubborn: true } },
+            Goal { rank: 2, kind: .Stroll { pace: 0.3 } },
+            Goal { rank: 3, kind: .WatchPlayer { range: 8.0 } },
+        ]
+    }
+    let goals: Vec<Goal> = [Goal { rank: 0, kind: .Float }]
+    if is_monster { goals.push(Goal { rank: 3, kind: .Melee { pace: 1.0, stubborn: false } }) }
+    goals.push(Goal { rank: 5, kind: .Stroll { pace: 1.0 } })
+    goals.push(Goal { rank: 6, kind: .WatchPlayer { range: 8.0 } })
+    goals.push(Goal { rank: 7, kind: .LookAround })
+    goals
+}
+
+/// The habits of farm animals, with their paces when they flee, are fed and follow a parent.
+priv fn animal(panic: f64, tempt: f64, follow: f64) -> Vec<Goal> {
+    [
+        Goal { rank: 0, kind: .Float },
+        Goal { rank: 1, kind: .Panic { pace: panic, bold: false } },
+        Goal { rank: 2, kind: .Breed { pace: 1.0 } },
+        Goal { rank: 3, kind: .Tempt { pace: tempt, shy: false } },
+        Goal { rank: 4, kind: .FollowParent { pace: follow } },
+        Goal { rank: 5, kind: .Stroll { pace: 1.0 } },
+        Goal { rank: 6, kind: .WatchPlayer { range: 6.0 } },
+        Goal { rank: 7, kind: .LookAround },
+    ]
+}
+
+/// The habits of illagers, each with its own way to fight.
+priv fn illager(kind: gamedata.EntityType) -> Vec<Goal> {
+    let shy: (f64, f64) = if kind == gamedata.entity.EVOKER { (0.6, 1.0) } else { (1.0, 1.2) }
+    let (pace, hurry) = shy
+    let creaking: Scare = .Only(gamedata.entity.CREAKING)
+    let goals: Vec<Goal> = [
+        Goal { rank: 0, kind: .Float },
+        Goal { rank: 4, kind: .March { pace: 0.7, lead: 0.595 } },
+        Goal { rank: 1, kind: .TakeBanner },
+        Goal { rank: 3, kind: .JoinRaid },
+        Goal { rank: 4, kind: .SearchHouses { pace: 1.05 } },
+        Goal { rank: 5, kind: .Cheer },
+        Goal { rank: 8, kind: .Stroll { pace: 0.6 } },
+        Goal { rank: 9, kind: .WatchPlayer { range: if kind == gamedata.entity.PILLAGER { 15.0 } else { 3.0 } } },
+        Goal { rank: 10, kind: .WatchMob { range: if kind == gamedata.entity.PILLAGER { 15.0 } else { 8.0 } } },
+    ]
+    if casts_spells(kind) {
+        goals.push(Goal { rank: 1, kind: .Conjure })
+        goals.push(Goal { rank: 3, kind: .Avoid { scare: creaking, range: 8.0, pace, hurry } })
+    } else {
+        goals.push(Goal { rank: 1, kind: .Avoid { scare: creaking, range: 8.0, pace, hurry } })
+    }
+    if kind == gamedata.entity.PILLAGER {
+        goals.push(Goal { rank: 2, kind: .HoldGround { range: 10.0 } })
+        goals.push(Goal { rank: 3, kind: .Volley { pace: 1.0, range: 8.0 } })
+    } else if kind == gamedata.entity.VINDICATOR {
+        goals.push(Goal { rank: 2, kind: .BreakDoor { stands: true } })
+        goals.push(Goal { rank: 3, kind: .OpenDoor })
+        goals.push(Goal { rank: 4, kind: .HoldGround { range: 10.0 } })
+        goals.push(Goal { rank: 5, kind: .Melee { pace: 1.0, stubborn: false } })
+    } else if kind == gamedata.entity.EVOKER {
+        goals.push(Goal { rank: 2, kind: .Avoid { scare: .Players, range: 8.0, pace: 0.6, hurry: 1.0 } })
+        goals.push(Goal { rank: 4, kind: .Cast { spell: .Vexes } })
+        goals.push(Goal { rank: 5, kind: .Cast { spell: .Fangs } })
+        goals.push(Goal { rank: 6, kind: .Cast { spell: .Wololo } })
+    } else {
+        goals.push(Goal { rank: 4, kind: .Cast { spell: .Mirror } })
+        goals.push(Goal { rank: 5, kind: .Cast { spell: .Blindness } })
+        goals.push(Goal { rank: 6, kind: .Shoot { pace: 0.5, wait: 20, hard_wait: 20 } })
+    }
+    goals
+}
+
+priv fn temper_of(kind: gamedata.EntityType, is_monster: bool) -> Temper {
+    if kind == gamedata.entity.IRON_GOLEM || kind == gamedata.entity.SNOW_GOLEM {
+        return .Fierce { alerts: false, hunts: .Monsters }
+    }
+    if kind == gamedata.entity.WOLF { return .Loyal }
+    if is_feline(kind) { return .Stalker }
+    if is_llama(kind) { return .Spitter }
+    if is_fox(kind) { return .Sly }
+    if is_axolotl(kind) { return .Fisher }
+    if is_nautilus(kind) { return .Charger }
+    if is_bee(kind) || is_panda(kind) { return .Fierce { alerts: true, hunts: .Never } }
+    if kind == gamedata.entity.WITHER { return .Ruthless }
+    if is_bear(kind) { return .Protective }
+    if is_rabbit(kind) { return .Rabbity }
+    // `creaking.blood` and `breezes.blood` find their targets.
+    if !is_monster || kind == gamedata.entity.CREAKING || is_breeze(kind) { return .Meek }
+    let hunts: Hunt = if is_spider(kind) {
+        .InTheDark
+    } else if kind == gamedata.entity.ENDERMAN || kind == gamedata.entity.ZOMBIFIED_PIGLIN {
+        .Never
+    } else {
+        .Always
+    }
+    let alerts = is_zombie(kind) || kind == gamedata.entity.BLAZE || kind == gamedata.entity.SHULKER
+        || kind == gamedata.entity.SILVERFISH || kind == gamedata.entity.ENDERMITE || is_raider(kind) || kind == gamedata.entity.VEX
+    .Fierce { alerts, hunts }
+}
+
+priv fn food_of(kind: gamedata.EntityType) -> Option<gamedata.Tag> {
+    if is_cow(kind) { return .Some(gamedata.item_tag.COW_FOOD) }
+    if kind == gamedata.entity.PIG { return .Some(gamedata.item_tag.PIG_FOOD) }
+    if kind == gamedata.entity.SHEEP { return .Some(gamedata.item_tag.SHEEP_FOOD) }
+    if kind == gamedata.entity.CHICKEN { return .Some(gamedata.item_tag.CHICKEN_FOOD) }
+    if kind == gamedata.entity.HOGLIN { return .Some(gamedata.item_tag.HOGLIN_FOOD) }
+    if kind == gamedata.entity.WOLF { return .Some(gamedata.item_tag.WOLF_FOOD) }
+    if kind == gamedata.entity.STRIDER { return .Some(gamedata.item_tag.STRIDER_FOOD) }
+    if kind == gamedata.entity.CAT { return .Some(gamedata.item_tag.CAT_FOOD) }
+    if is_fox(kind) { return .Some(gamedata.item_tag.FOX_FOOD) }
+    if is_bee(kind) { return .Some(gamedata.item_tag.BEE_FOOD) }
+    if is_goat(kind) { return .Some(gamedata.item_tag.GOAT_FOOD) }
+    if is_rabbit(kind) { return .Some(gamedata.item_tag.RABBIT_FOOD) }
+    if is_turtle(kind) { return .Some(gamedata.item_tag.TURTLE_FOOD) }
+    if is_armadillo(kind) { return .Some(gamedata.item_tag.ARMADILLO_FOOD) }
+    if is_panda(kind) { return .Some(gamedata.item_tag.PANDA_FOOD) }
+    if is_sniffer(kind) { return .Some(gamedata.item_tag.SNIFFER_FOOD) }
+    if is_frog(kind) { return .Some(gamedata.item_tag.FROG_FOOD) }
+    if is_axolotl(kind) { return .Some(gamedata.item_tag.AXOLOTL_FOOD) }
+    if is_nautilus(kind) { return .Some(gamedata.item_tag.NAUTILUS_FOOD) }
+    if kind == gamedata.entity.OCELOT { return .Some(gamedata.item_tag.OCELOT_FOOD) }
+    if is_llama(kind) { return .Some(gamedata.item_tag.LLAMA_TEMPT_ITEMS) }
+    if is_happy(kind) { return .Some(gamedata.item_tag.HAPPY_GHAST_FOOD) }
+    if kind == gamedata.entity.CAMEL { return .Some(gamedata.item_tag.CAMEL_FOOD) }
+    if kind == gamedata.entity.CAMEL_HUSK { return .Some(gamedata.item_tag.CAMEL_HUSK_FOOD) }
+    if kind == gamedata.entity.ZOMBIE_HORSE { return .Some(gamedata.item_tag.ZOMBIE_HORSE_FOOD) }
+    if kind == gamedata.entity.SKELETON_HORSE { return .None }
+    // They eat more than what they follow players for.
+    if is_steed(kind) { return .Some(gamedata.item_tag.HORSE_TEMPT_ITEMS) }
+    .None
+}
+
+priv fn baby_size_of(kind: gamedata.EntityType) -> (f64, f64) {
+    if is_cow(kind) { return (0.45, 0.7) }
+    if kind == gamedata.entity.PIG { return (0.45, 0.45) }
+    if kind == gamedata.entity.SHEEP || is_goat(kind) { return (0.45, 0.65) }
+    if kind == gamedata.entity.CHICKEN { return (0.3, 0.4) }
+    if is_zombie(kind) || kind == gamedata.entity.PIGLIN || kind == gamedata.entity.VILLAGER { return (0.49, 0.98) }
+    if is_hoglin(kind) { return (0.75, 0.85) }
+    if kind == gamedata.entity.STRIDER { return (0.45, 0.85) }
+    if kind == gamedata.entity.WOLF { return (0.3, 0.425) }
+    if is_feline(kind) { return (0.3, 0.35) }
+    if is_happy(kind) { return (0.95, 0.95) }
+    if is_bear(kind) { return (0.7, 0.7) }
+    if is_rabbit(kind) { return (0.24, 0.4) }
+    if is_squid(kind) { return (0.5, 0.5) }
+    if is_turtle(kind) { return (kind.width().to_f64() * 0.3, kind.height().to_f64() * 0.3) }
+    if is_armadillo(kind) { return (kind.width().to_f64() * 0.6, kind.height().to_f64() * 0.6) }
+    if is_fox(kind) { return (0.36, 0.42) }
+    if is_axolotl(kind) { return (0.375, 0.21) }
+    if is_dolphin(kind) { return (kind.width().to_f64() * 0.65, kind.height().to_f64() * 0.65) }
+    if kind == gamedata.entity.HORSE || is_dead_horse(kind) { return (kind.width().to_f64() * 0.7, kind.height().to_f64() * 0.7) }
+    (kind.width().to_f64() / 2.0, kind.height().to_f64() / 2.0)
+}

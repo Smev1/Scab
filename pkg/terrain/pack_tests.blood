@@ -1,0 +1,490 @@
+/// Structure files, pools and structures as data packs add them.
+namespace terrain
+
+/// A floor of 3 by 3 stone bricks with a door to the west, dirt, glass and a chest.
+priv fn room_file() -> Vec<u8> {
+    let blocks_: Vec<CopiedBlock> = []
+    for x in 0i32..3 { for z in 0i32..3 { blocks_.push(CopiedBlock { at: world.BlockPos { x, y: 0, z }, state: gamedata.state.STONE_BRICKS.id }) } }
+    let door = nbt.Compound.new()
+    door.insert("name", .String("a:door"))
+    door.insert("target", .String("a:door"))
+    door.insert("pool", .String("a:rooms"))
+    door.insert("joint", .String("rollable"))
+    door.insert("final_state", .String("minecraft:gold_block"))
+    let front = gamedata.with_property(gamedata.state.JIGSAW, "orientation", "west_up") ?? gamedata.state.JIGSAW
+    blocks_.push(CopiedBlock { at: world.BlockPos { x: 0, y: 1, z: 1 }, state: front.id, data: .Some(door) })
+    let chest = nbt.Compound.new()
+    chest.insert("CustomName", .String("Box"))
+    blocks_.push(CopiedBlock { at: world.BlockPos { x: 1, y: 1, z: 0 }, state: gamedata.state.CHEST.id, data: .Some(chest) })
+    blocks_.push(CopiedBlock { at: world.BlockPos { x: 2, y: 1, z: 0 }, state: gamedata.state.DIRT.id })
+    blocks_.push(CopiedBlock { at: world.BlockPos { x: 2, y: 1, z: 2 }, state: gamedata.state.GLASS.id })
+    pack_template(write_template(world.BlockPos { x: 3, y: 2, z: 3 }, blocks_, [])) ?? []
+}
+
+/// A pool with one building. `more` are more fields of its element.
+priv fn pool_of(building: str, processors: str = "[]", more: str = "") -> Vec<u8> {
+    std.bytes.of_str("""
+        {"fallback": "minecraft:empty", "elements": [{"weight": 1, "element": {
+            "element_type": "minecraft:single_pool_element", "location": "$building", "projection": "rigid",
+            "processors": {"processors": $processors}$more
+        }}]}
+        """)
+}
+
+priv fn loaded(data: WorldgenData) -> WorldGenerator fails { DataError } {
+    WorldGenerator.load_for_commands(data, "normal", "overworld", 5, world.OVERWORLD_HEIGHT, .Some(-60))?
+}
+
+/// What two rooms of the pool `a:rooms` change.
+priv fn built_rooms(data: WorldgenData) -> Option<Placement> fails { DataError } {
+    let t = loaded(data)?
+    let s = t.new_scratch()
+    let .Some(planned) = t.plan_buildings(mut s, "a:rooms", "a:door", 1, world.BlockPos { x: 40, y: 70, z: 40 }) else { return .None }
+    let (low, high) = planned.chunks()
+    .Some(t.build(planned, empty_land(low, high), 1))
+}
+
+priv fn count_of(made: Placement, state: world.BlockState) -> u64 { made.writes.count({ write => write.new == state.id }) }
+
+test "a pool of a pack joins buildings from its own files" {
+    let data = pack_with([])
+    data.cover_template("a:room", room_file())
+    data.add_from_pack("template_pool", "a:rooms", pool_of("a:room"))
+    assert data.pools().any({ name => name == "a:rooms" })
+    let .Some(made) = built_rooms(data)? else { assert false }
+    assert count_of(made, gamedata.state.STONE_BRICKS) == 18 && count_of(made, gamedata.state.GOLD_BLOCK) == 2
+    assert count_of(made, gamedata.state.GLASS) == 2
+    let t = loaded(data)?
+    assert t.problems().is_empty() && t.uses_template("a:room") && !t.uses_template("minecraft:room")
+}
+
+test "processors of packs leave out, change and fill blocks" {
+    let data = pack_with([])
+    data.cover_template("a:room", room_file())
+    let always = "{\"predicate_type\": \"always_true\"}"
+    data.add_from_pack("template_pool", "a:rooms", pool_of("a:room", """
+        [
+            {"processor_type": "nop"}, {"processor_type": "jigsaw_replacement"},
+            {"processor_type": "block_ignore", "blocks": [{"id": "glass"}, "gold_block"]},
+            {"processor_type": "capped", "limit": 1, "delegate": {"processor_type": "block_rot", "rottable_blocks": "dirt", "integrity": 0.0}},
+            {"processor_type": "rule", "rules": [
+                {
+                    "input_predicate": {"predicate_type": "not", "rule": {"predicate_type": "tag_match", "tag": "stone_bricks"}},
+                    "location_predicate": $always, "output_state": {"id": "barrel"},
+                    "position_predicate": {"predicate_type": "linear_pos", "min_chance": 1.0, "max_chance": 1.0, "min_dist": 0, "max_dist": 9},
+                    "block_entity_modifier": {"type": "append_static", "data": {"Lock": "key"}}
+                },
+                {
+                    "input_predicate": {"predicate_type": "tag_match", "tag": "stone_bricks"}, "location_predicate": $always,
+                    "output_state": {"id": "stone"}, "position_predicate": {"predicate_type": "linear_pos", "max_dist": 1}
+                }
+            ]}
+        ]
+        """))
+    let .Some(made) = built_rooms(data)? else { assert false }
+    assert count_of(made, gamedata.state.GLASS) == 0 && count_of(made, gamedata.state.GOLD_BLOCK) == 0
+    assert count_of(made, gamedata.state.STONE_BRICKS) == 18
+    // The chests keep their names and get a lock, and the dirt has nothing to keep.
+    assert made.writes.count({ write => gamedata.block_of(world.BlockState { id: write.new }) == gamedata.block.BARREL }) == 4
+    assert made.contents.count({ data => data.get_str_view("Lock") == .Some("key") }) == 4
+    assert made.contents.count({ data => data.get_str_view("CustomName") == .Some("Box") }) == 2
+}
+
+test "a limit on what does nothing does nothing" {
+    let inner = "{\"processor_type\": \"capped\", \"limit\": 1, \"delegate\": {\"processor_type\": \"gravity\"}}"
+    for delegate in ["{\"processor_type\": \"nop\"}", "{\"processor_type\": \"jigsaw_replacement\"}", "$inner"] {
+        let data = pack_with([])
+        data.cover_template("a:room", room_file())
+        let idle = "[{\"processor_type\": \"capped\", \"limit\": 3, \"delegate\": $delegate}]"
+        data.add_from_pack("template_pool", "a:rooms", pool_of("a:room", idle))
+        assert loaded(data)?.problems().is_empty()
+        let .Some(made) = built_rooms(data)? else { assert false }
+        assert count_of(made, gamedata.state.STONE_BRICKS) == 18 && count_of(made, gamedata.state.GLASS) == 2
+    }
+}
+
+test "a feature keeps jigsaw blocks unless a processor replaces them" {
+    let at = world.BlockPos { x: 24, y: 70, z: 24 }
+    let land = empty_land(at.chunk(), at.chunk())
+    let replace = "{\"processor_type\": \"jigsaw_replacement\"}"
+    let ignore = "{\"processor_type\": \"block_ignore\", \"blocks\": [\"gold_block\"]}"
+    for (processors, gold) in [
+        ("", 0u64), ("$replace", 1), ("{\"processor_type\": \"capped\", \"limit\": 1, \"delegate\": $replace}", 1)
+        // Each sees what those before it left.
+        ("$ignore, $replace", 1), ("$replace, $ignore", 0)
+        ("${rewrite("{\"type\": \"clear\"}")}, $replace", 0), ("${rewrite("{\"type\": \"append_static\", \"data\": {\"a\": 1}}")}, $replace", 1)
+        ("${rewrite("{\"type\": \"append_static\", \"data\": {\"final_state\": \"stone\"}}")}, $replace", 0)
+    ] {
+        let data = pack_with([])
+        data.cover_template("a:room", room_file())
+        data.add_from_pack("feature", "a:room", room_feature("[$processors]"))
+        let .Some(made) = loaded(data)?.build_feature(data, "a:room", at, land.clone(), 1) else { assert false }
+        assert count_of(made, gamedata.state.STONE_BRICKS) == 9 && count_of(made, gamedata.state.GOLD_BLOCK) == gold
+    }
+}
+
+/// A processor that changes what jigsaw blocks hold.
+priv fn rewrite(change: str) -> str {
+    """
+    {"processor_type": "rule", "rules": [{
+        "input_predicate": {"predicate_type": "block_match", "block": "jigsaw"}, "location_predicate": {"predicate_type": "always_true"},
+        "output_state": {"id": "jigsaw"}, "block_entity_modifier": $change
+    }]}
+    """
+}
+
+priv fn room_feature(processors: str) -> Vec<u8> {
+    std.bytes.of_str("""
+        {"type": "template", "templates": [{"weight": 1, "data": {"id": "a:room"}}], "processors": {"processors": $processors}}
+        """)
+}
+
+test "gravity lets a building down to the ground, column by column" {
+    let data = pack_with([])
+    data.cover_template("a:room", room_file())
+    data.add_from_pack("template_pool", "a:rooms", pool_of("a:room", "[{\"processor_type\": \"gravity\", \"heightmap\": \"WORLD_SURFACE\", \"offset\": 135}]"))
+    // The land is empty, so its surface is the bottom of the world.
+    let .Some(made) = built_rooms(data)? else { assert false }
+    assert made.writes.count({ write => write.new == gamedata.state.STONE_BRICKS.id && write.at.y == -64 + 135 }) > 0
+}
+
+test "a building only goes where its corners suit it" {
+    for (range, required, fits) in [
+        ("[0.0, 500.0]", "8", true), ("[0.0, 500.0]", "[1, 7]", false), ("[-500.0, 0.0]", "{\"min_inclusive\": 1, \"max_inclusive\": 8}", false)
+        ("{\"min_inclusive\": 60.0, \"max_inclusive\": 68.5}", "4", true)
+    ] {
+        let data = pack_with([])
+        data.cover_template("a:room", room_file())
+        data.add("density_function/height", std.bytes.of_str("""
+            {"type": "gradient", "axis": "y", "from_coordinate": -4064, "from_value": -4064.0, "to_coordinate": 4062, "to_value": 4062.0}
+            """))
+        let corners = ", \"corner_constraint\": [{\"density_function\": \"height\", \"acceptable_density\": $range, \"required_corners\": $required}]"
+        data.add_from_pack("template_pool", "a:rooms", pool_of("a:room", "[]", corners))
+        assert loaded(data)?.problems().is_empty()
+        assert (built_rooms(data)? is .Some(_)) == fits
+    }
+}
+
+test "what is wrong in a pack is left out, and the rest works" {
+    let data = pack_with_towns()
+    data.cover_template("a:room", room_file())
+    data.add_from_pack("template_pool", "a:rooms", pool_of("a:room"))
+    data.cover_template("a:broken", std.bytes.of_str("nothing"))
+    data.add_from_pack("template_pool", "a:damaged", pool_of("a:broken"))
+    data.add_from_pack("template_pool", "a:strange", pool_of("a:room", "[{\"processor_type\": \"a:melt\"}]"))
+    data.add_from_pack("template_pool", "a:no_json", std.bytes.of_str("{"))
+    data.add_from_pack("structure", "a:tower", std.bytes.of_str("{\"type\": \"jigsaw\"}"))
+    // Damaged files do not take the place of the game's own.
+    data.cover_template("minecraft:town/well", std.bytes.of_str("nothing"))
+    let t = loaded(data)?
+    let s = t.new_scratch()
+    let pos = world.ChunkPos { x: 3, z: 4 }
+    let problems = [match problem { .Missing { file } => file.clone(), .Invalid { file, .. } => file.clone() } for problem in t.problems()]
+    problems.sort()
+    assert problems == ["structure/a:broken.nbt", "structure/a:tower", "template_pool/a:no_json", "template_pool/a:strange"]
+    assert t.plan_structure(mut s, "a:tower", pos) is .None && t.plan_structure(mut s, "a_town", pos) is .Some(_)
+    assert built_rooms(data)? is .Some(_)
+}
+
+test "packs under the game's own only add what it lacks" {
+    let data = pack_with([])
+    data.add("feature/pile", std.bytes.of_str("1"))
+    data.add_from_pack("feature", "minecraft:pile", std.bytes.of_str("2"), true)
+    data.add_from_pack("feature", "minecraft:heap", std.bytes.of_str("3"), true)
+    assert data.open("feature/pile")?.as_i64()? == 1 && data.open("feature/heap")?.as_i64()? == 3
+    data.add_from_pack("feature", "minecraft:pile", std.bytes.of_str("4"))
+    assert data.open("feature/pile")?.as_i64()? == 4
+}
+
+test "structure files of older versions and unknown blocks can be read" {
+    let entry = nbt.Compound.new()
+    entry.insert("Name", .String("minecraft:oak_stairs"))
+    let properties = nbt.Compound.new()
+    properties.insert("facing", .String("east"))
+    entry.insert("Properties", .Compound(properties))
+    let lost = nbt.Compound.new()
+    lost.insert("id", .String("minecraft:not_a_block"))
+    let states = read_palette([.Compound(entry), .Compound(lost)])?
+    assert gamedata.property(world.BlockState { id: states[0] }, "facing") == .Some("east") && states[1] == AIR
+}
+
+/// A structure of one or two rooms on the ground, in the biomes of `a:warm`.
+priv fn hut_file(biomes: str = "#a:warm") -> Vec<u8> {
+    std.bytes.of_str("""
+        {
+            "type": "jigsaw", "biomes": "$biomes", "step": "surface_structures", "spawn_overrides": {}, "start_pool": "a:rooms", "size": 1,
+            "start_height": {"absolute": 0}, "project_start_to_heightmap": "WORLD_SURFACE_WG", "max_distance_from_center": 80, "use_expansion_hack": false
+        }
+        """)
+}
+
+priv fn set_file(structures: str, more: str = "") -> Vec<u8> {
+    std.bytes.of_str("""
+        {"structures": [$structures], "placement": {"type": "random_spread", "spacing": 4, "separation": 2, "salt": 77$more}}
+        """)
+}
+
+priv fn pack_with_huts() -> WorldgenData fails { DataError } {
+    let data = pack_with([])
+    data.cover_template("a:room", room_file())
+    data.add_from_pack("template_pool", "a:rooms", pool_of("a:room"))
+    data.add_from_pack("structure", "a:hut", hut_file())
+    data.add_from_pack("structure_set", "a:huts", set_file("{\"structure\": \"a:hut\", \"weight\": 1}"))
+    data.add_tag_from_pack("biome", "a:warm", b"{\"values\": [\"#a:all\", {\"id\": \"a:lost\", \"required\": false}]}")?
+    data.add_tag_from_pack("biome", "a:all", b"{\"values\": [\"#minecraft:is_overworld\"]}")?
+    data
+}
+
+priv fn for_new_chunks(data: WorldgenData) -> WorldGenerator fails { DataError } {
+    WorldGenerator.load(data, "normal", "overworld", 5, world.OVERWORLD_HEIGHT)?
+}
+
+priv fn problem_files(t: WorldGenerator) -> Vec<str> {
+    let files = [match problem { .Missing { file } => file.clone(), .Invalid { file, .. } => file.clone() } for problem in t.problems()]
+    files.sort()
+    files
+}
+
+test "structures of packs start in new chunks, and searches find them" {
+    let t = for_new_chunks(pack_with_huts()?)?
+    assert t.problems().is_empty() && t.structure_names() == ["a:hut"]
+    let s = t.new_scratch()
+    let .Some(found) = t.locate_structure(mut s, ["a:hut"], world.BlockPos { x: 0, y: 64, z: 0 }, 10) else { assert false }
+    let pool = new_chunk_pool()
+    defer release_chunk_pool(move pool)
+    let made = t.generate(pool, mut s, found.id.chunk)
+    assert made.structures.any({ here => here.name == "a:hut" && here.start == found.id.chunk })
+    let bricks: u64 = 0
+    let corner = made.chunk.pos
+    for x in 0i32..16 { for z in 0i32..16 { for y in -64i32..320 {
+        if made.chunk.block(corner.x * 16 + x, y, corner.z * 16 + z) == gamedata.state.STONE_BRICKS { bricks += 1 }
+    } } }
+    assert bricks > 0
+}
+
+test "structures count by their paths, and only then by whose they are" {
+    let data = pack_with([])
+    for name in ["b:mill", "a:well", "mill", "a:mill"] { data.add_from_pack("structure", name, hut_file()) }
+    assert names_in_order(data, "structure/") == ["a:mill", "b:mill", "mill", "a:well"]
+}
+
+test "a chunk starts a structure once, whatever sets have it" {
+    let data = pack_with_huts()?
+    data.add_from_pack("structure_set", "a:more_huts", set_file("{\"structure\": \"a:hut\", \"weight\": 1}"))
+    let t = for_new_chunks(data)?
+    let s = t.new_scratch()
+    let .Some(found) = t.locate_structure(mut s, ["a:hut"], world.BlockPos { x: 0, y: 64, z: 0 }, 10) else { assert false }
+    assert t.structures.sets.len() == 2 && starts_in(t, mut s.densities, found.id.chunk).len() == 1
+}
+
+test "sets stay away from places in rings, once those are known" {
+    let data = pack_with_strongholds()
+    data.cover_template("a:room", room_file())
+    data.add_from_pack("template_pool", "a:rooms", pool_of("a:room"))
+    data.add_from_pack("structure", "z:hut", hut_file("#is_overworld"))
+    data.add_from_pack("structure_set", "z:huts", set_file(
+        "{\"structure\": \"z:hut\", \"weight\": 1}", ", \"exclusion_zone\": {\"other_set\": \"keeps\", \"chunk_count\": 5}",
+    ))
+    let t = for_new_chunks(data)?
+    let s = t.new_scratch()
+    let index = t.structures.sets.find_index({ set => set.name == "z:huts" }) ?? 0
+    let (near, far): (u32, u32) = (0, 0)
+    for at in chosen_chunks(t.structures.sets, index.to_u32(), t.seed, world.ChunkPos { x: 0, z: 0 }, 32) {
+        // As in the test of strongholds, those that the official server has.
+        let is_near = STRONGHOLD_STARTS.any { start => distance_1d(start.0, at.x) <= 5 && distance_1d(start.1, at.z) <= 5 }
+        // Finding out where one is takes long.
+        if (if is_near { near } else { far }) == 2 { continue }
+        if is_near { near += 1 } else { far += 1 }
+        assert is_far_from_rings(t, mut s.densities, t.structures.sets[index], at) == !is_near
+    }
+    assert near == 2 && far == 2
+    // One that avoids the huts minds only those that are there.
+    data.add_from_pack("structure_set", "z:shy", set_file(
+        "{\"structure\": \"z:hut\", \"weight\": 1}", ", \"exclusion_zone\": {\"other_set\": \"z:huts\", \"chunk_count\": 1}",
+    ))
+    let both = for_new_chunks(data)?
+    let shy = both.structures.sets.find_index({ set => set.name == "z:shy" }) ?? 0
+    for at in chosen_chunks(both.structures.sets, shy.to_u32(), both.seed, world.ChunkPos { x: 0, z: 0 }, 6) {
+        let huts = chosen_chunks(both.structures.sets, index.to_u32(), both.seed, at, 1)
+        let left = huts.filter { hut => !STRONGHOLD_STARTS.any { start => distance_1d(start.0, hut.x) <= 5 && distance_1d(start.1, hut.z) <= 5 } }
+        assert is_far_from_rings(both, mut s.densities, both.structures.sets[shy], at) == left.is_empty()
+    }
+}
+
+test "sets that cannot be used do no harm" {
+    let data = pack_with_huts()?
+    let one = "{\"structure\": \"a:hut\", \"weight\": 1}"
+    data.add_from_pack("structure_set", "a:afraid", set_file(one, ", \"exclusion_zone\": {\"other_set\": \"a:nobody\", \"chunk_count\": 3}"))
+    data.add_from_pack("structure_set", "a:left", set_file(one, ", \"exclusion_zone\": {\"other_set\": \"a:right\", \"chunk_count\": 3}"))
+    data.add_from_pack("structure_set", "a:right", set_file(one, ", \"exclusion_zone\": {\"other_set\": \"a:left\", \"chunk_count\": 3}"))
+    data.add_from_pack("structure_set", "a:broken", std.bytes.of_str("{"))
+    data.add_from_pack("structure_set", "a:lost", set_file("{\"structure\": \"a:gone\", \"weight\": 1}"))
+    data.add_from_pack("structure", "a:tower", hut_file("#a:no_such_tag"))
+    let t = for_new_chunks(data)?
+    assert problem_files(t) == ["structure/a:gone", "structure/a:tower", "structure_set/a:broken", "structure_set/a:left", "structure_set/a:nobody"]
+    let s = t.new_scratch()
+    assert t.locate_structure(mut s, ["a:hut"], world.BlockPos { x: 0, y: 64, z: 0 }, 10) is .Some(_)
+}
+
+test "where a pack damages what the game has, the game's own stays" {
+    let data = pack_with([("pebble", "{\"feature\": {\"type\": \"no_op\"}, \"placement\": []}")])
+    data.add("structure/keep", hut_file("#is_overworld"))
+    data.add("structure_set/keeps", set_file("{\"structure\": \"keep\", \"weight\": 1}"))
+    data.cover_template("a:room", room_file())
+    data.add("template_pool/huts", pool_of("a:room"))
+    data.add_from_pack("template_pool", "a:rooms", std.bytes.of_str(std.text.from_utf8_lossy(pool_of("a:room").view_of()).replace("minecraft:empty", "huts")))
+    let sound = for_new_chunks(data)?
+    for (directory, name) in [("placed_feature", "pebble"), ("structure", "keep"), ("structure_set", "keeps"), ("template_pool", "huts")] {
+        data.add_from_pack(directory, "minecraft:$name", std.bytes.of_str("{"))
+    }
+    let t = for_new_chunks(data)?
+    assert problem_files(t) == ["placed_feature/pebble", "structure/keep", "structure_set/keeps", "template_pool/huts"]
+    assert t.structures.pools.count({ pool => !pool.choices.is_empty() }) == 2
+    let (s, origin) = (t.new_scratch(), world.BlockPos { x: 0, y: 64, z: 0 })
+    assert t.locate_structure(mut s, ["keep"], origin, 10) == sound.locate_structure(mut s, ["keep"], origin, 10)
+    assert t.decorations.features.len() == sound.decorations.features.len()
+}
+
+test "tags of packs add to those before them, unless they replace them" {
+    let data = pack_with([])
+    data.add("structure/keep", hut_file())
+    data.add_tag("structure", "minecraft:big", b"{\"values\": [\"minecraft:keep\"]}")?
+    data.add_tag_from_pack("structure", "minecraft:big", b"{\"values\": [\"a:hut\", \"#a:some\"]}")?
+    assert data.structure_tag("big") == ["minecraft:keep", "a:hut", "#a:some"]
+    assert data.tag_problems().len() == 2
+    data.add_tag_from_pack("structure", "minecraft:big", b"{\"replace\": true, \"values\": []}", true)?
+    assert data.structure_tag("big").len() == 3
+    data.add_tag_from_pack("structure", "minecraft:big", b"{\"replace\": true, \"values\": [{\"id\": \"b:x\", \"required\": false}]}")?
+    assert data.structure_tag("big") == ["b:x"] && data.tag_problems().is_empty() && data.structure_tags() == ["big"]
+    // Packs below the game's own replace each other.
+    data.add_tag_from_pack("structure", "a:low", b"{\"values\": [\"minecraft:keep\", \"b:x\"]}", true)?
+    data.add_tag_from_pack("structure", "a:low", b"{\"replace\": true, \"values\": [\"keep\"]}", true)?
+    assert data.structure_tag("a:low") == ["minecraft:keep"] && data.tag_problems().is_empty()
+    // One tag that has itself.
+    data.add_tag_from_pack("biome", "a:loop", b"{\"values\": [\"#a:loop\", \"#a:loop\", \"plains\"]}")?
+    assert data.tag_problems().len() == 1
+    assert biomes_with_tag(data, "a:loop") is .Some(found) && found.len() == 1 && biomes_with_tag(data, "a:other") is .None
+}
+
+/// A biome that has only the features in `steps`.
+priv fn biome_with(steps: str) -> Vec<u8> {
+    std.bytes.of_str("""
+        {"temperature": 0.5, "downfall": 0.5, "has_precipitation": true, "carvers": [], "features": $steps, "effects": {"water_color": 0}}
+        """)
+}
+
+test "biomes of packs have features of packs, as far as those can be used" {
+    let data = pack_with([])
+    let gem = "{\"feature\": {\"type\": \"simple_block\", \"to_place\": {\"id\": \"glass\"}}, \"placement\": []}"
+    data.add_from_pack("placed_feature", "a:gem", std.bytes.of_str(gem))
+    for id in 0..gamedata.registry.BIOME.len() {
+        data.add_from_pack("biome", gamedata.registry.BIOME.entry_name(id), biome_with("[[\"a:none\"], [\"a:gem\"]]"))
+    }
+    let t = for_new_chunks(data)?
+    assert problem_files(t) == ["placed_feature/a:none"]
+    let s = t.new_scratch()
+    let pool = new_chunk_pool()
+    defer release_chunk_pool(move pool)
+    let chunk = t.generate(pool, mut s, world.ChunkPos { x: 1, z: 1 }).chunk
+    assert chunk.block(0, -64, 0) == gamedata.state.GLASS
+}
+
+test "biomes of packs that contradict each other about features count for all but those" {
+    let data = pack_with([])
+    for name in ["a:one", "a:two"] {
+        data.add_from_pack("placed_feature", name, std.bytes.of_str("{\"feature\": \"flower_plain\", \"placement\": []}"))
+    }
+    for id in 0..gamedata.registry.BIOME.len() {
+        let steps = if id % 2 == 0 { "[[\"a:one\", \"a:two\"]]" } else { "[[\"a:two\", \"a:one\"]]" }
+        data.add_from_pack("biome", gamedata.registry.BIOME.entry_name(id), biome_with(steps))
+    }
+    let t = for_new_chunks(data)?
+    assert t.problems().len() == 1 && t.decorations.features.is_empty()
+    assert t.bone_meal_flowers(gamedata.biome.PLAINS).is_empty()
+}
+
+/// The biomes at some places in new chunks, with spaces between them, if a pack gives this source of biomes.
+priv fn biomes_with(source: str, mut problems: Vec<DataError>) -> str fails { DataError } {
+    let data = pack_with([])
+    data.add_from_pack("biome", "a:hills", biome_with("[]"))
+    data.add_from_pack("biome", "a:broken", std.bytes.of_str("{}"))
+    data.add_from_pack(DIMENSION_DIRECTORY, "minecraft:overworld", std.bytes.of_str("""
+        {"type": "overworld", "generator": {"type": "noise", "settings": "overworld", "biome_source": $source}}
+        """))
+    let _ = BiomeBook.from_data(mut data, mut problems)
+    let t = WorldGenerator.load(data, "normal", "overworld", 1, world.OVERWORLD_HEIGHT)?
+    for problem in t.problems() { problems.push(problem.clone()) }
+    let s = t.new_scratch()
+    let names = ""
+    for x in [8i32, 32, 96, 160, -32, -96] {
+        let here = t.generate_terrain(mut s, world.ChunkPos { x: x >> 4, z: 2 }).biome(x, 64, 32)
+        // Structures ask for one place at a time. Where two biomes fit equally well, the last one stays.
+        if !(t.biomes is .Nearest { .. }) { assert biome_at(t, mut s.densities, x, 64, 32) == here }
+        names = "$names${if names.len() > 0 { " " } else { "" }}${data.added.entry_name(gamedata.registry.BIOME, here.id)}"
+    }
+    names
+}
+
+test "packs say which biomes grow where, with their own among them" {
+    let problems: Vec<DataError> = []
+    assert biomes_with("{\"type\": \"fixed\", \"biome\": \"a:hills\"}", mut problems)? == "a:hills a:hills a:hills a:hills a:hills a:hills"
+    let board = "{\"type\": \"checkerboard\", \"biomes\": [\"plains\", \"a:hills\", \"desert\"]}"
+    assert biomes_with(board, mut problems)? == "minecraft:plains minecraft:plains a:hills minecraft:desert minecraft:desert a:hills"
+    let wide = board.replace("\"biomes\"", "\"scale\": 10, \"biomes\"")
+    assert biomes_with(wide, mut problems)? == "minecraft:plains minecraft:plains minecraft:plains minecraft:plains minecraft:desert minecraft:desert"
+    let anywhere = "\"humidity\": 0, \"continentalness\": [-1, 1], \"erosion\": 0, \"depth\": 0, \"weirdness\": {\"min\": 0, \"max\": 0.5}"
+    let climates = """
+        {"type": "multi_noise", "biomes": [
+            {"biome": "a:hills", "parameters": {"temperature": 0, $anywhere, "offset": 0}},
+            {"biome": "plains", "parameters": {"temperature": 0, $anywhere, "offset": 1}}
+        ]}
+        """
+    assert biomes_with(climates, mut problems)? == "a:hills a:hills a:hills a:hills a:hills a:hills"
+    // Only the biome that says nothing was wrong, each time.
+    assert problems.len() == 4
+    for problem in problems { assert problem is .Invalid { file, .. } && file == "biome/a:broken" }
+}
+
+test "squares of a checkerboard follow the order in a tag" {
+    let data = pack_with([])
+    data.add_from_pack("biome", "a:hills", biome_with("[]"))
+    data.add_tag_from_pack("biome", "a:last", std.bytes.of_str("{\"values\": [\"desert\", \"plains\"]}"))?
+    data.add_tag_from_pack("biome", "a:board", std.bytes.of_str("{\"values\": [\"a:hills\", \"#a:last\", \"desert\"]}"))?
+    let _ = BiomeBook.from_data(mut data, mut [])
+    let board = read_checkerboard(data, std.json.Cursor.new(std.bytes.of_str("{\"biomes\": \"#a:board\"}")))?
+    let hills = world.Biome { id: gamedata.registry.BIOME.len() }
+    assert board is .Checkerboard { biomes, .. } && biomes == [hills, gamedata.biome.DESERT, gamedata.biome.PLAINS]
+}
+
+test "biomes of packs that contradict each other grow nothing of their own" {
+    let data = pack_with([])
+    for name in ["a:one", "a:two"] {
+        data.add_from_pack("placed_feature", name, std.bytes.of_str("{\"feature\": \"flower_plain\", \"placement\": []}"))
+    }
+    data.add_from_pack("biome", "a:hills", biome_with("[[\"a:one\", \"a:two\"]]"))
+    data.add_from_pack("biome", "a:dales", biome_with("[[\"a:two\", \"a:one\"]]"))
+    data.add_from_pack(DIMENSION_DIRECTORY, "minecraft:overworld", std.bytes.of_str("""
+        {"type": "overworld", "generator": {
+            "type": "noise", "settings": "overworld", "biome_source": {"type": "checkerboard", "biomes": ["a:hills", "a:dales"]}
+        }}
+        """))
+    let _ = BiomeBook.from_data(mut data, mut [])
+    assert WorldGenerator.from_pack(data, "minecraft:overworld", 1, world.OVERWORLD_HEIGHT)? is .Some(_)
+    assert WorldGenerator.from_pack(data, "minecraft:the_end", 1, world.END_HEIGHT)? is .None
+    let t = WorldGenerator.load(data, "normal", "overworld", 1, world.OVERWORLD_HEIGHT)?
+    assert t.problems().len() == 1 && t.decorations.features.is_empty()
+    assert t.bone_meal_flowers(world.Biome { id: gamedata.registry.BIOME.len() }).is_empty()
+}
+
+test "a dimension that cannot be used stays as it was" {
+    for (source, reason) in [
+        ("{\"type\": \"fixed\", \"biome\": \"a:broken\"}", "unknown biome a:broken"), ("{\"type\": \"moon\"}", "unknown biome source moon")
+        ("{\"type\": \"checkerboard\", \"biomes\": []}", "needs biomes"), ("{\"type\": \"multi_noise\", \"biomes\": []}", "there have to be biomes")
+        ("{\"type\": \"checkerboard\", \"biomes\": \"plains\", \"scale\": 63}", "0 to 62"), ("{\"type\": \"multi_noise\", \"preset\": \"a:b\"}", "preset")
+    ] {
+        let problems: Vec<DataError> = []
+        let names = biomes_with(source, mut problems)?
+        assert !names.contains("a:") && problems.len() == 2
+        assert problems[1] is .Invalid { file, reason: told } && file == "dimension/overworld" && told.contains(reason)
+    }
+}

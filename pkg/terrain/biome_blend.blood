@@ -1,0 +1,181 @@
+/// Biomes for every block, from biomes that are chosen once for each 4x4x4 blocks.
+namespace terrain
+
+/// Biome cells across a chunk, with one more on either side.
+const BLEND_WIDTH: u64 = 6
+
+/// The biomes of a chunk's 4x4x4 cells and of the cells around it.
+pub struct BiomeCells {
+    pub chunk: world.ChunkPos
+    pub height: world.Height
+    /// By x, then z, then y, each from one cell before the chunk to one after it.
+    pub ids: Vec<u16>
+}
+
+pub fn BiomeCells.size_y(cells: BiomeCells) -> u64 { cells.height.sections.to_u64() * 4 + 2 }
+
+priv fn BiomeCells.index(cells: BiomeCells, x: u64, y: u64, z: u64) -> u64 { (x * BLEND_WIDTH + z) * cells.size_y() + y }
+
+/// The seed that biome borders are roughened with. Clients get it too, instead of the world's seed.
+pub fn biome_zoom_seed(seed: i64) -> i64 {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(seed.to_u64())
+    std.bytes.load_i64_le(std.crypto.sha256(bytes), 0)
+}
+
+/// Gives each block the biome of the cell whose middle is nearest, after moving every middle a bit.
+/// The answer has one cube for each section, from the bottom up.
+pub fn BiomeCells.blend(cells: BiomeCells, zoom_seed: i64) -> Vec<world.Cells> {
+    let sections: Vec<world.Cells> = []
+    let count = cells.height.sections.to_u64()
+    sections.reserve(count)
+    let middles: Vec<[f64; 3]> = []
+    for section in 0..count {
+        let first = cells.ids[cells.index(1, section * 4 + 1, 1)]
+        if cells.is_uniform(0, section * 4, 0, 6) {
+            sections.push(world.Cells.filled(world.SECTION_CELLS, first))
+            continue
+        }
+        if middles.is_empty() { middles = cells.moved_middles(zoom_seed) }
+        let ids = Vec.filled(world.SECTION_CELLS, first)
+        for x in 0..5 {
+            for z in 0..5 {
+                for y in 0..5 { cells.blend_cube(middles, section, (x, y, z), mut ids) }
+            }
+        }
+        sections.push(world.Cells.from_ids(move ids))
+    }
+    sections
+}
+
+/// Whether the cube of `size` cells from `x`, `y`, `z` holds one biome.
+priv fn BiomeCells.is_uniform(cells: BiomeCells, x: u64, y: u64, z: u64, size: u64) -> bool {
+    let first = cells.ids[cells.index(x, y, z)]
+    for i in x..x + size {
+        for k in z..z + size {
+            for j in y..y + size { if cells.ids[cells.index(i, j, k)] != first { return false } }
+        }
+    }
+    true
+}
+
+/// Fills the blocks between the middles of the cell `at`, counted within a section, and the next
+/// ones. Cells start one before the section, and their middles are two blocks further.
+priv fn BiomeCells.blend_cube(cells: BiomeCells, middles: [[f64; 3]], section: u64, at: (u64, u64, u64), mut ids: [u16]) {
+    let (x, local_y, z) = at
+    let y = section * 4 + local_y
+    let (from_x, from_y, from_z) = (cube_start(x), cube_start(local_y), cube_start(z))
+    let (to_x, to_y, to_z) = (cube_end(x), cube_end(local_y), cube_end(z))
+    if cells.is_uniform(x, y, z, 2) {
+        let known = cells.ids[cells.index(x, y, z)]
+        for block_y in from_y..to_y {
+            for block_z in from_z..to_z {
+                let row = block_y << 8 | block_z << 4
+                std.slice.fill(mut ids[row | from_x..(row | from_x) + to_x - from_x], known)
+            }
+        }
+        return
+    }
+    let corner_ids: [u16; 8] = [0; 8]
+    // The squared distance of each corner along each axis, for the four places of a block in the cube.
+    let squares: [[[f64; 8]; 4]; 3] = [[[0.0; 8]; 4]; 3]
+    for corner in 0..8u64 {
+        let next = [corner >> 2, corner >> 1 & 1, corner & 1]
+        let cell = cells.index(x + next[0], y + next[1], z + next[2])
+        corner_ids[corner] = cells.ids[cell]
+        for axis in 0..3u64 {
+            for step in 0..4u64 {
+                let away = step.to_f64() / 4.0 - next[axis].to_f64() + middles[cell][axis]
+                squares[axis][step][corner] = away * away
+            }
+        }
+    }
+    for block_y in from_y..to_y {
+        for block_z in from_z..to_z {
+            for block_x in from_x..to_x {
+                let (along_x, along_y, along_z) = (squares[0][(block_x + 2) % 4], squares[1][(block_y + 2) % 4], squares[2][(block_z + 2) % 4])
+                let nearest = std.f64.INFINITY
+                let id: u16 = 0
+                for corner in 0..8u64 {
+                    let distance = along_x[corner] + along_y[corner] + along_z[corner]
+                    if distance < nearest {
+                        nearest = distance
+                        id = corner_ids[corner]
+                    }
+                }
+                ids[block_y << 8 | block_z << 4 | block_x] = id
+            }
+        }
+    }
+}
+
+priv fn cube_start(cell: u64) -> u64 { if cell == 0 { 0 } else { cell * 4 - 2 } }
+
+priv fn cube_end(cell: u64) -> u64 { std.num.min(cell * 4 + 2, 16) }
+
+/// How far each middle moves, in cells.
+priv fn BiomeCells.moved_middles(cells: BiomeCells, zoom_seed: i64) -> Vec<[f64; 3]> {
+    let moves: Vec<[f64; 3]> = []
+    moves.reserve(cells.ids.len())
+    for x in 0..BLEND_WIDTH {
+        for z in 0..BLEND_WIDTH {
+            for y in 0..cells.size_y() {
+                moves.push(moved_middle(zoom_seed, (
+                    cells.chunk.x * 4 - 1 + x.to_i32(),
+                    cells.height.min_section * 4 - 1 + y.to_i32(),
+                    cells.chunk.z * 4 - 1 + z.to_i32(),
+                )))
+            }
+        }
+    }
+    moves
+}
+
+/// How far the middle of one cell of the world moves, in cells.
+priv fn moved_middle(zoom_seed: i64, cell: (i32, i32, i32)) -> [f64; 3] {
+    let seed = zoom_seed.to_u64()
+    let state = seed
+    for _ in 0..2 { for part in [cell.0, cell.1, cell.2] { state = next_congruential(state, part.to_i64().to_u64()) } }
+    let moved: [f64; 3] = [0.0, 0.0, 0.0]
+    for part in mut moved {
+        part = ((state.to_i64() >> 24 & 1023).to_f64() / 1024.0 - 0.5) * 0.9
+        state = next_congruential(state, seed)
+    }
+    moved
+}
+
+/// Biomes of cells that were asked for one by one, far from any chunk that is being made.
+pub struct BiomeSurvey { priv cells: Map<world.BlockPos, u16> }
+
+pub fn BiomeSurvey.new() -> BiomeSurvey { BiomeSurvey { cells: [] } }
+
+/// The biome of one block, as the chunk there has it or will have it.
+pub fn WorldGenerator.biome_of_block(t: WorldGenerator, mut s: ChunkScratch, mut survey: BiomeSurvey, at: world.BlockPos) -> world.Biome {
+    let (x, y, z) = (at.x - 2, at.y - 2, at.z - 2)
+    let nearest = std.f64.INFINITY
+    let id: u16 = 0
+    for corner in 0..8i32 {
+        let next: [i32; 3] = [corner >> 2, corner >> 1 & 1, corner & 1]
+        let cell = world.BlockPos { x: (x >> 2) + next[0], y: (y >> 2) + next[1], z: (z >> 2) + next[2] }
+        let moved = moved_middle(t.zoom_seed, (cell.x, cell.y, cell.z))
+        let along: [i32; 3] = [x & 3, y & 3, z & 3]
+        let distance: f64 = 0.0
+        for axis in 0..3u64 {
+            let away = along[axis].to_f64() / 4.0 - next[axis].to_f64() + moved[axis]
+            distance += away * away
+        }
+        if distance >= nearest { continue }
+        nearest = distance
+        id = survey.cells.get(cell) ?? {
+            let found = biome_at(t, mut s.densities, cell.x * 4, cell.y * 4, cell.z * 4).id
+            survey.cells.insert(cell, found)
+            found
+        }
+    }
+    world.Biome { id }
+}
+
+@overflow(wrap)
+priv fn next_congruential(state: u64, add: u64) -> u64 {
+    state * (state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) + add
+}

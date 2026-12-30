@@ -1,0 +1,396 @@
+/// Finding who a command is about, and naming them.
+namespace bloodcraft
+
+priv const SNEAKING_HEIGHT: f64 = 1.5
+
+/// Someone or something that a command is about.
+@derive(Copy, Eq)
+pub enum Target {
+    /// By their place in `game.players`.
+    Player { who: u64 }
+    /// A mob, an item and so on, by its entity id. It may have left the world since.
+    Thing { id: u32 }
+}
+
+/// Where a target is, for commands that only ask for that.
+@derive(Copy)
+pub struct Whereabouts {
+    pub dimension: world.Dimension
+    pub position: world.Vec3
+    pub rotation: world.Rotation
+    /// How far the eyes are above the feet.
+    pub eye_height: f64
+}
+
+pub fn Game.whereabouts(game: Game, target: Target) -> Whereabouts {
+    match target {
+        .Player(who) => {
+            let player = game.players[who]
+            Whereabouts {
+                dimension: player.dimension
+                position: player.position
+                rotation: player.rotation
+                eye_height: player.eye_height()
+            }
+        }
+        .Thing(id) => {
+            let .Some(entity) = game.thing(id) else {
+                let rotation = world.Rotation { yaw: 0.0, pitch: 0.0 }
+                return Whereabouts { dimension: game.spawn_dimension, position: game.spawn, rotation, eye_height: 0.0 }
+            }
+            Whereabouts {
+                dimension: game.dimension_of(id) ?? game.here
+                position: entity.body.position
+                rotation: entity.rotation
+                eye_height: entity.eye_height()
+            }
+        }
+    }
+}
+
+/// The id that clients know a target by.
+pub fn Game.entity_id(game: Game, target: Target) -> u32 {
+    match target {
+        .Player(who) => game.players[who].entity,
+        .Thing(id) => id,
+    }
+}
+
+/// A target's name in messages, in the looks of its team. Pointing at it shows who it is, and a click on
+/// a player starts a message to them.
+pub fn Game.name_text(game: Game, target: Target) -> protocol.Text {
+    match target {
+        .Player(who) => {
+            let player = game.players[who]
+            let name = protocol.Text.literal(player.profile.name)
+            game.teamed(player.profile.name, name.clone())
+                .with_click(.SuggestCommand("/tell ${player.profile.name} "))
+                .with_hover(.ShowEntity { kind: gamedata.entity.PLAYER, id: player.profile.id, name: Box.new(name) })
+                .with_insertion(player.profile.name)
+        }
+        .Thing(id) => match game.thing(id) {
+            .Some(entity) => {
+                game.teamed("${entity.uuid}", entity.bare_name())
+                    .with_hover(.ShowEntity { kind: entity.kind, id: entity.uuid, name: Box.new(entity.bare_name()) })
+                    .with_insertion("${entity.uuid}")
+            }
+            .None => protocol.Text.literal(""),
+        },
+    }
+}
+
+/// Its name for messages, which each client shows in its own language.
+pub fn Entity.bare_name(entity: Entity) -> protocol.Text {
+    if entity.name is .Some(given) { return protocol.Text.saved(given) }
+    if entity.what is .Item(dropped) { return item_name(dropped.stack) }
+    protocol.Text.translated("entity.${entity.kind.name().replace(":", ".")}")
+}
+
+/// Its name for selectors. Vanilla compares the English one, which is nearly always the id in other
+/// letters: `iron_golem` is an Iron Golem.
+pub fn Entity.plain_name(entity: Entity) -> str {
+    if entity.name is .Some(given) { return protocol.Text.saved(given).plain({ key, _ => key.clone() }) }
+    if entity.what is .Item(dropped) && dropped.stack.components.get_view(gamedata.component.ITEM_NAME) is .Some(_) {
+        return item_name(dropped.stack).plain({ key, _ => key.clone() })
+    }
+    let id = match entity.what {
+        .Item(dropped) => dropped.stack.item.name(),
+        _ => entity.kind.name(),
+    }
+    let name = ""
+    for word in id.replace("minecraft:", "").split("_") {
+        if !name.is_empty() { name.push(" ") }
+        let first = word[0..1].clone()
+        name.push(std.text.ascii_upper_str(first))
+        name.push(word[1..word.len()])
+    }
+    name
+}
+
+/// A target's name without its looks, for lists and files.
+pub fn Game.plain_name(game: Game, target: Target) -> str {
+    match target {
+        .Player(who) => game.players[who].profile.name.clone(),
+        .Thing(id) => match game.thing(id) {
+            .Some(entity) => entity.plain_name(),
+            .None => "",
+        },
+    }
+}
+
+/// The names of several players, with commas.
+pub fn Game.names(game: Game, who: [u64]) -> protocol.Text {
+    let names = [game.name_text(.Player(i)) for i in who]
+    with_commas(names)
+}
+
+/// A list as vanilla writes it.
+pub fn with_commas(texts: [protocol.Text]) -> protocol.Text {
+    if texts.len == 1 { return texts[0].clone() }
+    let all = protocol.Text.literal("")
+    for i in 0..texts.len {
+        if i > 0 { all = all.then(protocol.Text.literal(", ").with_color(.Gray)) }
+        all = all.then(texts[i].clone())
+    }
+    all
+}
+
+/// The name of the only one, or how many there are. For answers with a `.single` and a `.multiple`
+/// form.
+pub fn Game.name_or_count(game: Game, who: [u64]) -> protocol.Text {
+    if who.len == 1 { game.name_text(.Player(who[0])) } else { protocol.Text.literal("${who.len}") }
+}
+
+/// The same for any targets.
+pub fn Game.target_or_count(game: Game, found: [Target]) -> protocol.Text {
+    if found.len == 1 { game.name_text(found[0]) } else { protocol.Text.literal("${found.len}") }
+}
+
+pub fn single_or_multiple(key: str, count: u64) -> str {
+    if count == 1 { "$key.single" } else { "$key.multiple" }
+}
+
+/// Which players an argument means. If the command ended before it, that is `@s` with `or_self`, or else
+/// nobody. Fails if the argument finds nobody.
+pub fn Game.targets(
+    mut game: Game,
+    source: Source,
+    stage: command.Stage,
+    name: str,
+    or_self: bool = false,
+) -> Vec<u64> fails { Refusal } {
+    let .Some(value) = stage.find(name) else {
+        if !or_self { return [] }
+        if source.who is .Some(target) && target is .Player(who) { return [who] }
+        fail Refusal.new("permissions.requires.player")
+    }
+    let .Targets(selector) = value else { return [] }
+    let found = game.select_players(source, selector)?
+    if found.is_empty() { fail Refusal.new("argument.entity.notfound.player") }
+    found
+}
+
+/// The same for arguments that take mobs and things too.
+pub fn Game.any_targets(
+    mut game: Game,
+    source: Source,
+    stage: command.Stage,
+    name: str,
+    or_self: bool = false,
+) -> Vec<Target> fails { Refusal } {
+    let .Some(value) = stage.find(name) else {
+        if !or_self { return [] }
+        let .Some(target) = source.who else { fail Refusal.new("permissions.requires.entity") }
+        return [target]
+    }
+    let .Targets(selector) = value else { return [] }
+    let found = game.select(source, selector)?
+    if found.is_empty() { fail Refusal.new("argument.entity.notfound.entity") }
+    found
+}
+
+/// Whichever players a selector finds, perhaps nobody.
+pub fn Game.select_players(mut game: Game, source: Source, selector: command.Selector) -> Vec<u64> fails { Refusal } {
+    let who: Vec<u64> = []
+    for target in game.select(source, selector)? { if target is .Player(i) { who.push(i) } }
+    who
+}
+
+/// Whoever a selector finds, perhaps nobody.
+pub fn Game.select(mut game: Game, source: Source, selector: command.Selector) -> Vec<Target> fails { Refusal } {
+    if selector.is_pattern() && source.level < OPERATOR { fail Refusal.new("argument.entity.selector.not_allowed") }
+    let from_ = world.Vec3 {
+        x: selector.x ?? source.position.x
+        y: selector.y ?? source.position.y
+        z: selector.z ?? source.position.z
+    }
+    let found: Vec<Target> = []
+    let is_local = selector.is_local()
+    // For predicates with a chance, which start from here for everyone.
+    if !selector.predicates.is_empty() { let _ = game.random.next() }
+    for i in 0..game.players.len() {
+        let player = game.players[i]
+        if player.leaving { continue }
+        if is_local && selector.who is .Players | .Entities && player.dimension != source.dimension { continue }
+        let wanted = match selector.who {
+            .Named(name) => {
+                std.text.ascii_lower_str(name) == std.text.ascii_lower_str(player.profile.name)
+            }
+            .Exactly(id) => player.profile.id == id,
+            .Self_ => source.who == .Some(.Player(i)),
+            .Players => true,
+            .Entities => !player.vitals.life.is_dead(),
+        }
+        let suits = wanted && player.passes(selector, from_) && game.is_marked(selector, player.profile.name)
+            && game.has_reached_all(selector, i)
+        if suits && game.meets(selector, .Player(i)) { found.push(.Player(i)) }
+    }
+    match selector.who {
+        .Named(_) | .Players => (),
+        .Self_ => {
+            if source.who is .Some(target) && target is .Thing(id) {
+                let suits = if game.thing(id) is .Some(entity) {
+                    !entity.gone && entity.passes(selector, from_) && game.is_marked(selector, "${entity.uuid}")
+                } else {
+                    false
+                }
+                if suits && game.meets(selector, target) { found.push(target) }
+            }
+        }
+        .Exactly(id) => if game.with_id(id) is .Some(one) { found.push(.Thing(one)) },
+        .Entities => if !selector.only_players() {
+            for dimension in world.DIMENSIONS {
+                if is_local && dimension != source.dimension { continue }
+                game.enter(dimension)
+                game.select_here(selector, from_, mut found)
+            }
+            game.enter(source.dimension)
+        }
+    }
+    match selector.sort {
+        .Arbitrary => (),
+        .Random => game.random.shuffle(mut found),
+        .Nearest => found.sort_by_key { target => game.distance_order(target, from_) },
+        .Furthest => {
+            found.sort_by_key { target => game.distance_order(target, from_) }
+            found.reverse()
+        }
+    }
+    if selector.limit is .Some(limit) { found.truncate(limit.to_u64()) }
+    found
+}
+
+/// The same as `has_data`, for someone in any dimension.
+priv fn Game.meets(mut game: Game, selector: command.Selector, target: Target) -> bool {
+    if selector.predicates.is_empty() { return game.has_data(selector, target) }
+    let back = game.here
+    game.visit(target)
+    let does = game.has_data(selector, target)
+    game.enter(back)
+    does
+}
+
+/// Whether someone's data has what a selector asks for, and the predicates that it names hold.
+priv fn Game.has_data(game: Game, selector: command.Selector, target: Target) -> bool {
+    for wanted in selector.predicates {
+        // Nobody fits one that is not there, even if it should not hold.
+        if !game.runs.library.loot.has("predicate", wanted.value) || game.fits(wanted.value, target) == wanted.not { return false }
+    }
+    if selector.data.is_empty() { return true }
+    let data: nbt.Tag = .Compound(game.data_of_target(target))
+    selector.data.all({ wanted => data.is_like(wanted.value) != wanted.not })
+}
+
+/// Adds the entities of the dimension that the game works on, without players.
+priv fn Game.select_here(game: Game, selector: command.Selector, from_: world.Vec3, mut found: Vec<Target>) {
+    // Writing out the UUID takes time.
+    let asks = !selector.teams.is_empty() || selector.scores is .Some(_)
+    for at in 0..game.entities.list.len() {
+        let entity = game.entities.list[at]
+        if entity.gone || !entity.passes(selector, from_) { continue }
+        if game.mob_at(at) is .Some(me) && game.entities.mobs[me.slot].life.is_dead() { continue }
+        if asks && !game.is_marked(selector, "${entity.uuid}") { continue }
+        if game.has_data(selector, .Thing(entity.id)) { found.push(.Thing(entity.id)) }
+    }
+}
+
+/// The entity with this UUID that is no player, in any dimension.
+pub fn Game.with_id(game: Game, uuid: std.Uuid) -> Option<u32> {
+    for entity in game.entities.list { if entity.uuid == uuid && !entity.gone { return .Some(entity.id) } }
+    for dimension in world.DIMENSIONS {
+        if dimension == game.here { continue }
+        for entity in game.parked[dimension.index()].entities.list {
+            if entity.uuid == uuid && !entity.gone { return .Some(entity.id) }
+        }
+    }
+    .None
+}
+
+/// Whether a selector asks for a place, and so only finds who is in the dimension that it runs in.
+priv fn command.Selector.is_local(selector: command.Selector) -> bool {
+    let parts = [selector.x, selector.y, selector.z, selector.dx, selector.dy, selector.dz]
+    selector.distance is .Some(_) || parts.any({ part => part is .Some(_) })
+}
+
+/// Whether someone has the team and the scores that a selector asks for.
+priv fn Game.is_marked(game: Game, selector: command.Selector, holder: str) -> bool {
+    game.is_teamed(selector, holder) && game.is_scored(selector, holder)
+}
+
+/// Whether a player meets everything in a selector's brackets.
+priv fn Player.passes(player: Player, selector: command.Selector, from_: world.Vec3) -> bool {
+    if selector.level is .Some(range) && !range.contains(player.vitals.level.to_f64()) { return false }
+    let height = if player.posture.bed is .None && player.is_crouching() { SNEAKING_HEIGHT * player.vitals.scale } else { player.body().height }
+    is_in_place(selector, from_, physics.box_at(player.position, player.width(), height), player.position, player.rotation)
+        && selector.names.all({ wanted => (player.profile.name == wanted.value) != wanted.not })
+        && selector.modes.all({ wanted => (player.mode == wanted.value) != wanted.not })
+        && has_tags(selector, player.tags)
+        && is_kind(selector, gamedata.entity.PLAYER)
+}
+
+/// The same for a mob or a thing.
+priv fn Entity.passes(entity: Entity, selector: command.Selector, from_: world.Vec3) -> bool {
+    // Only players have levels and game modes, so asking for one leaves out everything else.
+    if selector.level is .Some(_) || !selector.modes.is_empty() || selector.asks_advancements() || !is_kind(selector, entity.kind) { return false }
+    is_in_place(selector, from_, entity.bounds(), entity.body.position, entity.rotation)
+        && selector.names.all({ wanted => (entity.plain_name() == wanted.value) != wanted.not })
+        && has_tags(selector, entity.tags)
+}
+
+priv fn is_in_place(
+    selector: command.Selector,
+    from_: world.Vec3,
+    bounds: gamedata.Box,
+    at: world.Vec3,
+    rotation: world.Rotation,
+) -> bool {
+    if selector.distance is .Some(range) && !range.contains(distance_squared(at, from_).sqrt()) { return false }
+    if selector.dx is .Some(_) || selector.dy is .Some(_) || selector.dz is .Some(_) {
+        let inside = overlaps(from_.x, selector.dx, bounds.min.x, bounds.max.x)
+            && overlaps(from_.y, selector.dy, bounds.min.y, bounds.max.y)
+            && overlaps(from_.z, selector.dz, bounds.min.z, bounds.max.z)
+        if !inside { return false }
+    }
+    if selector.pitch is .Some(range) && !range.contains(wrap_degrees(rotation.pitch.to_f64())) { return false }
+    if selector.yaw is .Some(range) && !range.contains(wrap_degrees(rotation.yaw.to_f64())) { return false }
+    true
+}
+
+priv fn has_tags(selector: command.Selector, tags: Set<str>) -> bool {
+    selector.tags.all { wanted =>
+        // An empty name asks for those without any tag.
+        let has = if wanted.value.is_empty() { tags.is_empty() } else { tags.contains(wanted.value) }
+        has != wanted.not
+    }
+}
+
+priv fn is_kind(selector: command.Selector, kind: gamedata.EntityType) -> bool {
+    selector.kinds.all { wanted =>
+        let is_one = match wanted.value {
+            .One(one) => one == kind,
+            .Tagged(kinds) => kinds.has(kind.id),
+        }
+        is_one != wanted.not
+    }
+}
+
+/// Whether low..high touches the blocks from `start` through `start + size`.
+priv fn overlaps(start: f64, size: Option<f64>, low: f64, high: f64) -> bool {
+    let length = size ?? 0.0
+    high > start + std.f64.min(length, 0.0) && low < start + std.f64.max(length, 0.0) + 1.0
+}
+
+/// Sorts by distance: numbers without fractions have a total order.
+priv fn Game.distance_order(game: Game, target: Target, from_: world.Vec3) -> u64 {
+    std.f64.to_bits(distance_squared(game.whereabouts(target).position, from_))
+}
+
+pub fn distance_squared(a: world.Vec3, b: world.Vec3) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    let z = a.z - b.z
+    x * x + y * y + z * z
+}
+
+/// The same angle from -180 to 180.
+pub fn wrap_degrees(angle: f64) -> f64 { std.f64.rem_euclid(angle + 180.0, 360.0) - 180.0 }

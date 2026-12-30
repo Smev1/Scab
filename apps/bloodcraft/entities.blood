@@ -1,0 +1,463 @@
+/// Everything in the world that is neither a block nor a player.
+namespace bloodcraft
+
+pub struct Entities {
+    /// In the order of their ids, which only go up.
+    pub list: Vec<Entity>
+    /// Which entities stand in each chunk, to find neighbors without looking at them all.
+    priv by_chunk: Map<world.ChunkPos, Vec<Listed>>
+    pub random: std.rand.Rng
+    /// What the mobs in `list` are besides entities. They stay in their places, and `free_mobs` lists
+    /// the places of those that are gone.
+    pub mobs: Vec<Mob>
+    pub free_mobs: Vec<u64>
+    pub dragons: Vec<Dragon>
+    /// By the ids of the entity types.
+    pub species: Vec<Species>
+    pub finder: pathing.Finder
+    pub grounds: Grounds
+    /// The ids of golems and turtles, for the monsters that hunt them.
+    pub hunted: Vec<u32>
+    /// The entities that may stop others like blocks do, as of the beginning of the tick.
+    pub solids: Vec<u32>
+    /// Mobs that spawners brought in the last tick.
+    pub puffs: Vec<u32>
+    /// Ticks until phantoms may come again.
+    pub phantoms_wait: u32
+    /// And until a patrol may.
+    pub patrols_wait: u32
+    pub archive: EntityArchive
+}
+
+/// An entity in the index of its chunk. Its place in `list` only changes when `bury_entities` closes the
+/// gaps, which writes the index anew.
+@derive(Copy)
+priv struct Listed { id: u32, at: u64 }
+/// The health of all but mobs and armor stands.
+pub const THING_HEALTH: f32 = 5.0
+
+pub struct Entity {
+    pub id: u32
+    pub uuid: std.Uuid
+    pub kind: gamedata.EntityType
+    pub body: physics.Body
+    /// How far its box reaches beyond its body, such as with the open lid of a shulker.
+    pub stretch: world.Vec3
+    pub rotation: world.Rotation
+    pub head_yaw: f32
+    /// Set by commands.
+    pub name: Option<nbt.Tag>
+    pub tags: Set<str>
+    /// Fields of its save that this server does not know.
+    pub rest: nbt.Compound
+    /// Ticks since it appeared.
+    pub ticks: u32
+    pub health: f32
+    /// Nothing pulls it down.
+    pub is_weightless: bool = false
+    /// It makes no sound.
+    pub is_silent: bool = false
+    /// A command changed its data, so clients have to hear also of what it has no more.
+    pub is_edited: bool = false
+    pub what: What
+    /// Leaves the world at the end of the tick. Nothing else may touch it then.
+    pub gone: bool
+    /// Its movement changed in a way that clients cannot guess.
+    pub needs_sync: bool
+    /// Its data changed, so clients need it again.
+    pub changed: bool
+    /// What it rides, and who rides it, those who steer first.
+    pub vehicle: Option<u32>
+    pub riders: Vec<u32>
+    /// Clients need to hear again who rides it.
+    pub seats_changed: bool
+    /// The lead that it is on, and whether clients need to hear about that again.
+    pub leash: Option<Leash>
+    pub leash_changed: bool
+    /// The slots of a boat or a minecart that carries items. Empty for everything else.
+    pub cargo: Vec<Option<items.ItemStack>>
+    /// Ticks until it boards a boat or a minecart by itself again.
+    pub boarding_pause: u32
+    /// How far it got in the last tick, by itself or not, and where it was before this one.
+    pub pace: world.Vec3
+    paced_from: Option<world.Vec3>
+    pub passage: Passage
+    /// For those who hear it move.
+    pub stir: Stir = Stir {}
+    chunk: world.ChunkPos
+    seen: Seen
+}
+
+/// What makes each kind of entity different.
+pub enum What {
+    Item { item: DroppedItem }
+    Experience { orb: Orb }
+    Falling { block: FallingBlock }
+    Tnt { tnt: PrimedTnt }
+    Arrow { arrow: Arrow }
+    Thrown { item: Thrown }
+    Spit { spit: Spit }
+    Fireball { ball: Fireball }
+    Rocket { rocket: Rocket }
+    Bullet { bullet: Bullet }
+    Cloud { cloud: Cloud }
+    Eye { eye: Eye }
+    ItemSpawner { spawner: ItemSpawner }
+    /// A point with data, which clients never hear of.
+    Marker
+    Interaction { box: Interaction }
+    Display { display: Display }
+    Crystal { crystal: Crystal }
+    Bolt { bolt: Bolt }
+    Bobber { bobber: Bobber }
+    Hanging { hanging: Hanging }
+    /// The end of leads on a fence.
+    Knot { pos: world.BlockPos }
+    Cushion { cushion: Cushion }
+    Stand { stand: Stand }
+    Fangs { fangs: Fangs }
+    Boat { boat: Boat }
+    Cart { cart: Cart }
+    /// The rest is in `Entities.mobs`.
+    Mob { slot: u64 }
+}
+
+pub fn Entities.new(seed: u64) -> Entities {
+    Entities {
+        list: []
+        by_chunk: []
+        random: std.rand.seeded(seed)
+        mobs: []
+        free_mobs: []
+        dragons: []
+        species: all_species()
+        finder: pathing.Finder.new()
+        grounds: Grounds.new()
+        hunted: []
+        solids: []
+        puffs: []
+        phantoms_wait: 0
+        patrols_wait: 0
+        archive: EntityArchive.new()
+    }
+}
+
+/// The place in `list` of an entity that is still in the world.
+pub fn Entities.find(entities: Entities, id: u32) -> Option<u64> {
+    match entities.place_of(id) {
+        .Some(at) if !entities.list[at].gone => .Some(at),
+        _ => .None,
+    }
+}
+
+/// How much of a pull has an effect on it.
+pub fn Entity.weight(entity: Entity, gravity: f64) -> f64 { if entity.is_weightless { 0.0 } else { gravity } }
+
+/// The place in `list` of an entity, even if it leaves the world at the end of this tick.
+pub fn Entities.place_of(entities: Entities, id: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = entities.list.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let found = entities.list[middle].id
+        if found == id { return .Some(middle) }
+        if found < id { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+/// The places in `list` of the entities whose boxes overlap `box`.
+pub fn Entities.touching(entities: Entities, box: gamedata.Box) -> Vec<u64> {
+    let found: Vec<u64> = []
+    // An entity is listed where its middle is, and may reach into the next chunk.
+    let low = physics.add(box.min, world.Vec3 { x: -WIDEST, y: 0.0, z: -WIDEST }).block().chunk()
+    let high = physics.add(box.max, world.Vec3 { x: WIDEST, y: 0.0, z: WIDEST }).block().chunk()
+    for x in low.x..high.x + 1 {
+        for z in low.z..high.z + 1 {
+            let .Some(here) = entities.by_chunk.get_view(world.ChunkPos { x, z }) else { continue }
+            for Listed { at, .. } in here.view_of() {
+                if entities.list[at].gone { continue }
+                if physics.overlaps(entities.list[at].bounds(), box) { found.push(at) }
+            }
+        }
+    }
+    found
+}
+
+/// The room that the entity takes up.
+pub fn Entity.bounds(entity: Entity) -> gamedata.Box {
+    if entity.what is .Hanging(hanging) { return hanging.bounds() }
+    if entity.stretch == physics.ZERO { entity.body.bounds() } else { physics.swept(entity.body.bounds(), entity.stretch) }
+}
+
+/// Half the width of the widest entities that are common. Ghasts are 4 wide.
+priv const WIDEST: f64 = 2.0
+
+pub fn Entities.move_index(mut entities: Entities, at: u64) {
+    let was = entities.list[at].chunk
+    let now = entities.list[at].body.position.block().chunk()
+    if was == now { return }
+    let id = entities.list[at].id
+    entities.forget(was, id)
+    entities.by_chunk.push_entry(now, Listed { id, at })
+    entities.list[at].chunk = now
+}
+
+priv fn Entities.forget(mut entities: Entities, chunk: world.ChunkPos, id: u32) {
+    let emptied = false
+    let _ = entities.by_chunk.modify(chunk) { mut ids =>
+        for i in 0..ids.len() {
+            if ids[i].id != id { continue }
+            let _ = ids.swap_remove(i) catch { NotFound { .. } => Listed { id, at: 0 } }
+            break
+        }
+        emptied = ids.is_empty()
+    }
+    if emptied {
+        let _ = entities.by_chunk.remove(chunk)
+        entities.archive.note_empty(chunk)
+    }
+}
+
+/// The chunks that have entities in them.
+pub fn Entities.chunks(entities: Entities) -> Vec<world.ChunkPos> { [chunk for chunk in entities.by_chunk.keys()] }
+
+/// The ids of the entities in a chunk.
+pub fn Entities.in_chunk(entities: Entities, chunk: world.ChunkPos) -> Vec<u32> {
+    let .Some(here) = entities.by_chunk.get_view(chunk) else { return [] }
+    [each.id for each in here.view_of()]
+}
+
+/// Puts a new entity in the world and returns its id. Players see it at the end of the tick.
+pub fn Game.add_entity(
+    mut game: Game,
+    kind: gamedata.EntityType,
+    position: world.Vec3,
+    velocity: world.Vec3,
+    move what: What,
+) -> u32 {
+    let id = game.next_entity
+    game.next_entity += 1
+    let random = game.entities.random.next()
+    let uuid = std.Uuid {
+        hi: random & 0xFFFFFFFFFFFF0FFF | 0x4000
+        lo: game.entities.random.next() & 0x3FFFFFFFFFFFFFFF | 0x8000000000000000
+    }
+    let rotation = world.Rotation { yaw: game.entities.random.unit_f32() * 360.0, pitch: 0.0 }
+    let body = physics.Body {
+        velocity
+        treads_lava: kind == gamedata.entity.STRIDER
+        ..physics.Body.at(position, kind.width().to_f64(), kind.height().to_f64())
+    }
+    let chunk = position.block().chunk()
+    game.entities.by_chunk.push_entry(chunk, Listed { id, at: game.entities.list.len() })
+    game.entities.list.push(Entity {
+        id
+        uuid
+        kind
+        body
+        stretch: physics.ZERO
+        rotation
+        head_yaw: rotation.yaw
+        name: .None
+        tags: []
+        rest: nbt.Compound.new()
+        ticks: 0
+        health: THING_HEALTH
+        what
+        gone: false
+        needs_sync: false
+        changed: false
+        vehicle: .None
+        riders: []
+        seats_changed: false
+        leash: .None
+        leash_changed: false
+        boarding_pause: 0
+        pace: physics.ZERO
+        paced_from: .None
+        cargo: if cargo_size(kind) == 0 { [] } else { Vec.filled(cargo_size(kind), .None) }
+        passage: Passage.new()
+        chunk
+        seen: seen_now(body, rotation, rotation.yaw)
+    })
+    id
+}
+
+/// Takes an entity out of the world, without drops or a death animation.
+pub fn Game.remove_entity(mut game: Game, id: u32) {
+    let .Some(at) = game.entities.find(id) else { return }
+    game.unmark_frame(at)
+    game.entities.list[at].gone = true
+}
+
+/// The ids of all entities, players included, whose boxes overlap a box in world coordinates.
+pub fn Game.entities_touching(game: Game, box: gamedata.Box) -> Vec<u32> {
+    let ids = [game.entities.list[at].id for at in game.entities.touching(box)]
+    for player in game.players {
+        if player.is_present() && physics.overlaps(player.bounds(), box) { ids.push(player.entity) }
+    }
+    ids
+}
+
+/// Moves an entity by a piston or the like, as far as the blocks allow.
+pub fn Game.push_entity(mut game: Game, id: u32, by: world.Vec3) {
+    let .Some(at) = game.entities.find(id) else { return }
+    if game.entities.list[at].is_unnoticed() { return }
+    match game.entities.list[at].what {
+        // Those stay where they came up.
+        .Cloud(_) | .Fangs(_) => return,
+        .Hanging(hanging) => {
+            // Those of map makers stay where they are.
+            let is_fixed = hanging.picture is .Frame(frame) && frame.fixed
+            if !is_fixed { game.take_down(at, .None) }
+            return
+        }
+        .Knot(_) | .Cushion(_) => {
+            if by != physics.ZERO { game.dislodge(at) }
+            return
+        }
+        _ => (),
+    }
+    let body = game.entities.list[at].body
+    let moved = physics.reach(game.chunks, body.bounds(), by, 0.0, body.on_ground)
+    game.entities.list[at].body.position = physics.add(body.position, moved)
+    game.entities.list[at].needs_sync = true
+}
+
+/// Puts an entity somewhere else, where it stands still at first.
+pub fn Game.move_entity(mut game: Game, id: u32, to: world.Vec3, rotation: world.Rotation) {
+    let .Some(at) = game.entities.find(id) else { return }
+    let _ = game.leave_seat(id)
+    let velocity = game.entities.list[at].body.velocity
+    game.entities.list[at].body.velocity = world.Vec3 { y: 0.0, ..velocity }
+    game.entities.list[at].body.position = to
+    game.entities.list[at].passage.has_jumped = true
+    game.entities.list[at].body.on_ground = true
+    game.entities.list[at].rotation = rotation
+    game.entities.list[at].head_yaw = rotation.yaw
+    game.entities.list[at].needs_sync = true
+    if game.mob_at(at) is .Some(me) { game.entities.mobs[me.slot].legs.path = .None }
+    game.unmark_frame(at)
+    game.entities.rehang(at, to.block())
+    game.entities.move_index(at)
+    game.seat_riders(at)
+}
+
+pub fn Game.turn_entity(mut game: Game, id: u32, rotation: world.Rotation) {
+    let .Some(at) = game.entities.find(id) else { return }
+    game.entities.list[at].rotation = rotation
+    game.entities.list[at].head_yaw = rotation.yaw
+    game.entities.list[at].needs_sync = true
+}
+
+/// Lets every entity live for a tick.
+pub fn Game.tick_entities(mut game: Game) {
+    // Those that appear during the tick wait for the next one.
+    let count = game.entities.list.len()
+    game.entities.solids = [entity.id for entity in game.entities.list if may_be_solid(entity.kind)]
+    for at in 0..count {
+        let chunk = game.entities.list[at].chunk
+        // Those that everyone left wait for their chunk to be saved.
+        if game.entities.list[at].gone || !game.chunks.is_loaded(chunk) || !game.chunks.is_needed(chunk) { continue }
+        // It waits in the portal until the other end is ready.
+        if game.entities.list[at].passage.is_leaving { continue }
+        if game.send_through(at) { continue }
+        game.entities.list[at].ticks += 1
+        let before = game.entities.list[at].body.position
+        game.entities.list[at].pace = physics.subtract(before, game.entities.list[at].paced_from ?? before)
+        game.entities.list[at].paced_from = .Some(before)
+        game.entities.list[at].passage.has_jumped = false
+        if game.entities.list[at].leash is .Some(_) { game.tick_leash(at) }
+        match game.entities.list[at].what {
+            .Item(_) => game.tick_item(at),
+            .Experience(_) => game.tick_orb(at),
+            .Falling(block) => game.tick_falling(at, block),
+            .Tnt(tnt) => game.tick_tnt(at, tnt),
+            .Arrow(_) => game.tick_arrow(at),
+            .Thrown(_) => game.tick_thrown(at),
+            .Fireball(_) => game.tick_fireball(at),
+            .Rocket(_) => game.tick_rocket(at),
+            .Bullet(_) => game.tick_bullet(at),
+            .Spit(_) => game.tick_spit(at),
+            .Cloud(_) => game.tick_cloud(at),
+            .Crystal(_) => game.tick_crystal(at),
+            .Eye(_) => game.tick_eye(at),
+            .ItemSpawner(_) => game.tick_item_spawner(at),
+            .Marker | .Interaction(_) | .Display(_) => (),
+            .Bolt(_) => game.tick_bolt(at),
+            .Bobber(bobber) => game.tick_bobber(at, bobber),
+            .Hanging(_) => game.tick_hanging(at),
+            .Knot(pos) => game.tick_knot(at, pos),
+            .Cushion(_) => game.tick_cushion(at),
+            .Stand(_) => game.tick_stand(at),
+            .Fangs(fangs) => game.tick_fangs(at, fangs),
+            .Boat(boat) => game.tick_boat(at, boat),
+            .Cart(cart) => game.tick_cart(at, cart),
+            .Mob { .. } => game.tick_mob(at),
+        }
+        if game.feels_blocks_last(at) {
+            let body = game.entities.list[at].body
+            game.feel_blocks(at, before, mut body)
+            game.entities.list[at].body = body
+        }
+        // Vanilla removes what falls out of the world 64 blocks below its floor.
+        let is_inert = game.entities.list[at].is_inert()
+        if !is_inert && game.entities.list[at].body.position.y < game.void_level() {
+            game.entities.list[at].gone = true
+        }
+        if !is_inert { game.find_portal(at, before) }
+        game.entities.move_index(at)
+        game.seat_riders(at)
+        // What rides goes nowhere by itself, whichever of the two had its turn first.
+        if game.entities.list[at].vehicle is .Some(vehicle) && game.entities.find(vehicle) is .Some(below_) {
+            game.seat_riders(below_)
+        }
+    }
+    game.pick_things_up()
+    game.run_command_carts()
+}
+
+/// Whether blocks act on an entity after everything else in its tick. Others feel them halfway through theirs.
+priv fn Game.feels_blocks_last(game: Game, at: u64) -> bool {
+    if game.entities.list[at].gone || game.entities.list[at].vehicle is .Some(_) { return false }
+    match game.entities.list[at].what {
+        .Arrow(arrow) => !arrow.is_stuck,
+        .Stand(stand) => !stand.marker,
+        .Thrown(_) | .Fireball(_) | .Rocket(_) | .Boat(_) | .Cart(_) => true,
+        .Mob(_) => game.entities.list[at].kind != gamedata.entity.VEX && game.entities.list[at].kind != gamedata.entity.ENDER_DRAGON,
+        _ => false,
+    }
+}
+
+/// Tells players about entities that left, and forgets those. Runs after everything that may remove
+/// one.
+pub fn Game.bury_entities(mut game: Game) {
+    game.clear_seats()
+    let gone = [entity.id for entity in game.entities.list if entity.gone]
+    if gone.is_empty() { return }
+    for player in mut game.players {
+        let known = [id for id in gone if player.sees.contains(id)]
+        if known.is_empty() { continue }
+        player.out.remove_entities(known)
+        for id in known { let _ = player.sees.remove(id) }
+    }
+    for id in gone {
+        if game.entities.place_of(id) is .Some(at) {
+            game.entities.forget(game.entities.list[at].chunk, id)
+            if game.entities.list[at].what is .Mob { slot } { game.entities.free_mobs.push(slot) }
+        }
+    }
+    game.entities.dragons.retain { dragon => !gone.contains(dragon.id) }
+    game.entities.list.retain { entity => !entity.gone }
+    game.entities.hunted.retain { id => !gone.contains(id) }
+    game.entities.by_chunk.clear()
+    for at in 0..game.entities.list.len() {
+        let Entity { id, chunk, .. } = game.entities.list[at]
+        game.entities.by_chunk.push_entry(chunk, Listed { id, at })
+    }
+}
+
+impl physics.Blocks for ChunkStore {
+    fn state_at(blocks: ChunkStore, pos: world.BlockPos) -> Option<world.BlockState> { blocks.block(pos) }
+}

@@ -1,0 +1,28 @@
+/// Which mobs appear by themselves, and where.
+namespace gamedata
+
+/// One of the mobs that a biome may have. Those with more weight appear more often.
+@derive(Copy)
+pub struct Spawner {
+    pub kind: EntityType
+    pub category: SpawnCategory
+    pub weight: u32
+    /// How many appear together.
+    pub least: u32
+    pub most: u32
+}
+
+/// The mobs that a biome has in the game itself. Data packs can change them, so ask `terrain.BiomeBook` during a game.
+pub fn spawners_of(biome: world.Biome) -> Vec<Spawner> { [SPAWNERS[i] for i in spawner_rows(biome)] }
+
+/// How likely it is that a new chunk in this biome has animals. More of them follow as likely.
+pub fn animal_chance(biome: world.Biome) -> f32 {
+    let id = biome.id.to_u64()
+    if id >= ANIMAL_CHANCES.len() { 0.0 } else { ANIMAL_CHANCES[id] }
+}
+
+priv fn spawner_rows(biome: world.Biome) -> std.Range {
+    let id = biome.id.to_u64()
+    if id >= ANIMAL_CHANCES.len() { return 0..0 }
+    SPAWNER_STARTS[id].to_u64()..SPAWNER_STARTS[id + 1].to_u64()
+}

@@ -1,0 +1,177 @@
+/// RFC 6455 WebSocket: the HTTP upgrade, unmasked server frames and a decoder for masked client frames.
+/// EaglercraftX connects over this. The frames are small control messages; chunk traffic is not WebSocket-sized.
+namespace editions
+
+pub const WS_CONTINUATION: u8 = 0x0
+pub const WS_TEXT: u8 = 0x1
+pub const WS_BINARY: u8 = 0x2
+pub const WS_CLOSE: u8 = 0x8
+pub const WS_PING: u8 = 0x9
+pub const WS_PONG: u8 = 0xA
+
+/// Most payload that one frame from a client may carry.
+pub const WS_MAX_FRAME: u64 = 1_048_576
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// The `Sec-WebSocket-Accept` value for the client's `Sec-WebSocket-Key`: base64(SHA-1(key + GUID)).
+pub fn ws_accept_key(client_key: str) -> str {
+    let joined = "$client_key$WS_GUID"
+    let digest: [u8; 20] = std.crypto.sha1(std.bytes.of_str(joined))
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// One HTTP header value, without leading or trailing whitespace. Header names are case-insensitive.
+pub fn http_header(request: str, name: str) -> Option<str> {
+    for line in request.split("\r\n") {
+        let parts = line.split(":")
+        if parts.len() < 2 { continue }
+        if std.text.eq_ignore_ascii_case(parts[0].trim(), name) { return .Some(parts[1].trim().clone()) }
+    }
+    .None
+}
+
+/// The 101 response for a complete RFC 6455 upgrade request. `.None` when the request is not `GET ... HTTP/1.1`
+/// with `Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Version: 13` and a key that decodes to 16 bytes.
+pub fn ws_upgrade_response(request: str) -> Option<Vec<u8>> {
+    let lines = request.split("\r\n")
+    if lines.len() == 0 { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || parts[0] != "GET" || parts[2] != "HTTP/1.1" || !parts[1].starts_with("/") {
+        return .None
+    }
+    let .Some(connection) = http_header(request, "connection") else { return .None }
+    let wants_upgrade = false
+    for token in connection.split(",") {
+        if std.text.eq_ignore_ascii_case(token.trim(), "upgrade") { wants_upgrade = true }
+    }
+    if !wants_upgrade { return .None }
+    let .Some(upgrade) = http_header(request, "upgrade") else { return .None }
+    if !std.text.eq_ignore_ascii_case(upgrade, "websocket") { return .None }
+    let .Some(version) = http_header(request, "sec-websocket-version") else { return .None }
+    if version != "13" { return .None }
+    let .Some(key) = http_header(request, "sec-websocket-key") else { return .None }
+    let nonce: [u8; 16] = [0u8; 16]
+    let size: u64 = std.enc.base64_decode_into(key, std.enc.Base64.Standard, mut nonce) ?? return .None
+    if size != 16 { return .None }
+    let accept = ws_accept_key(key)
+    let w = writer()
+    w.raw(std.bytes.of_str(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    ))
+    .Some(w.bytes)
+}
+
+/// An unmasked frame from the server to the client.
+pub fn ws_frame(fin: bool, opcode: u8, payload: [u8]) -> Vec<u8> {
+    let w = writer()
+    let first: u8 = (if fin { 0x80u8 } else { 0u8 }) | opcode & 0x0F
+    w.u8(first)
+    let length = payload.len()
+    if length < 126 {
+        w.u8(length.to_u8())
+    } else if length <= 0xFFFF {
+        w.u8(126)
+        w.u16_be(length.to_u16())
+    } else {
+        w.u8(127)
+        w.u64_be(length)
+    }
+    w.raw(payload)
+    w.bytes
+}
+
+/// A masked frame as a client sends it. The server rejects unmasked client frames.
+pub fn ws_masked_frame(fin: bool, opcode: u8, payload: [u8], mask: [u8; 4]) -> Vec<u8> {
+    let w = writer()
+    let first: u8 = (if fin { 0x80u8 } else { 0u8 }) | opcode & 0x0F
+    w.u8(first)
+    let length = payload.len()
+    if length < 126 {
+        w.u8(0x80 | length.to_u8())
+    } else if length <= 0xFFFF {
+        w.u8(0x80 | 126)
+        w.u16_be(length.to_u16())
+    } else {
+        w.u8(0x80 | 127)
+        w.u64_be(length)
+    }
+    w.raw(mask)
+    let masked = Vec.with_capacity(length)
+    for i in 0u64..length { masked.push(payload[i] ^ mask[i % 4]) }
+    w.raw(masked)
+    w.bytes
+}
+
+pub struct Frame {
+    pub fin: bool
+    pub opcode: u8
+    pub payload: Vec<u8>
+    /// How many bytes of the input this frame took.
+    pub end: u64
+}
+
+pub enum FrameRead {
+    /// More bytes are needed before the frame is complete.
+    More
+    Frame { frame: Frame }
+    /// Reserved bits, an unknown opcode, no mask, a broken control frame or too much payload.
+    Bad
+}
+
+/// Reads one masked client frame from the front of `bytes`.
+pub fn ws_read_frame(bytes: [u8], max_payload: u64 = WS_MAX_FRAME) -> FrameRead {
+    if bytes.len() < 2 { return .More }
+    let b0 = bytes[0]
+    let b1 = bytes[1]
+    if b0 & 0x70 != 0 { return .Bad }
+    let fin = b0 & 0x80 != 0
+    let opcode = b0 & 0x0F
+    if opcode > 0x0A || (opcode >= 0x03 && opcode <= 0x07) { return .Bad }
+    if b1 & 0x80 == 0 { return .Bad }
+    let len7 = b1 & 0x7F
+    let header: u64 = if len7 < 126 {
+        2
+    } else if len7 == 126 {
+        4
+    } else {
+        10
+    }
+    if bytes.len() < header { return .More }
+    let length: u64 = if len7 < 126 {
+        len7.to_u64()
+    } else if len7 == 126 {
+        let value = std.bytes.load_u16_be(bytes, 2).to_u64()
+        if value < 126 { return .Bad }
+        value
+    } else {
+        let value = std.bytes.load_u64_be(bytes, 2)
+        if value <= 0xFFFF { return .Bad }
+        value
+    }
+    if opcode >= 0x08 && (!fin || length > 125) { return .Bad }
+    if opcode == 0x08 && length == 1 { return .Bad }
+    if length > max_payload { return .Bad }
+    let start = header + 4
+    if bytes.len() < start || length > bytes.len() - start { return .More }
+    let mask: [u8; 4] = [bytes[header], bytes[header + 1], bytes[header + 2], bytes[header + 3]]
+    let payload = Vec.with_capacity(length)
+    for i in 0u64..length { payload.push(bytes[start + i] ^ mask[i % 4]) }
+    if opcode == 0x08 && length >= 2 {
+        let code = (payload[0].to_u16() << 8) | payload[1].to_u16()
+        let code_ok = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014)
+            || (code >= 3000 && code <= 4999)
+        if !code_ok { return .Bad }
+        if length > 2 && !std.bytes.is_valid_utf8(payload.view_of()[2..length]) { return .Bad }
+    }
+    if opcode == 0x01 && fin && !std.bytes.is_valid_utf8(payload.view_of()) { return .Bad }
+    .Frame { frame: Frame { fin, opcode, payload, end: start + length } }
+}
+
+/// A close frame with a status code and a short reason.
+pub fn ws_close(code: u16, reason: str) -> Vec<u8> {
+    let w = writer()
+    w.u16_be(code)
+    w.raw(std.bytes.of_str(reason))
+    ws_frame(true, WS_CLOSE, w.bytes)
+}

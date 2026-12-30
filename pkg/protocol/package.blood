@@ -1,0 +1,10 @@
+/// `protocol`: Minecraft's network protocol as bytes in and bytes out. Decodes what clients send
+/// into typed packets and encodes what the server sends. No I/O.
+Package {
+    name: "protocol"
+    caps: []
+    deps: [
+        Dep { name: "world" }, Dep { name: "nbt" }, Dep { name: "gamedata" }, Dep { name: "items" }
+        Dep { name: "menus" }, Dep { name: "maps" }, Dep { name: "trading" }
+    ]
+}

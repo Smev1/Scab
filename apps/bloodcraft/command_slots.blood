@@ -1,0 +1,435 @@
+/// `/item`, which puts items in slots by name, and `execute if items`.
+namespace bloodcraft
+
+/// A place for items that a command named.
+@derive(Copy)
+pub enum ItemPlace {
+    Carried { who: u64, slot: u64 }
+    Ender { who: u64, slot: u64 }
+    Cursor { who: u64 }
+    Block { pos: world.BlockPos, slot: u64 }
+    Dropped { id: u32 }
+    /// What an item display or a frame shows.
+    Shown { id: u32 }
+    /// What a mob or an armor stand holds or wears, saddles and the armor of animals too.
+    Worn { id: u32, slot: gamedata.EquipmentSlot }
+    /// The chest that an animal carries, and a slot in it.
+    Chest { id: u32 }
+    Bag { id: u32, slot: u64 }
+    /// Vanilla has it, but nothing ever fits: the saddle of a player.
+    Unused
+}
+
+/// A player's slot for one of the numbers in `command.Slots`.
+priv fn Game.place_on(game: Game, who: u64, number: u32) -> Option<ItemPlace> {
+    let n = number.to_u64()
+    if n < 9 { return .Some(.Carried { who, slot: menus.HOTBAR_START + n }) }
+    if n < 36 { return .Some(.Carried { who, slot: n }) }
+    if number == command.HAND_SLOT {
+        let slot = menus.equipment_index(.Mainhand, game.players[who].slot) ?? 0
+        return .Some(.Carried { who, slot })
+    }
+    if number == command.HAND_SLOT + 1 { return .Some(.Carried { who, slot: menus.OFFHAND_SLOT }) }
+    // Vanilla counts armor from the feet up, windows from the head down.
+    if number >= command.ARMOR_SLOT && number < command.BODY_SLOT - 1 {
+        return .Some(.Carried { who, slot: menus.ARMOR_END - 1 - (number - command.ARMOR_SLOT).to_u64() })
+    }
+    if number == command.BODY_SLOT || number == command.SADDLE_SLOT { return .Some(.Unused) }
+    if number >= command.ENDER_SLOT && n < command.ENDER_SLOT.to_u64() + CHEST_SLOTS {
+        return .Some(.Ender { who, slot: (number - command.ENDER_SLOT).to_u64() })
+    }
+    if number == command.CURSOR_SLOT { return .Some(.Cursor(who)) }
+    if number >= command.GRID_SLOT && number < command.GRID_SLOT + 4 {
+        return .Some(.Carried { who, slot: menus.GRID_START + (number - command.GRID_SLOT).to_u64() })
+    }
+    .None
+}
+
+/// The part of a body that one of the numbers in `command.Slots` means.
+priv fn body_part(number: u32) -> Option<gamedata.EquipmentSlot> {
+    if number == command.HAND_SLOT { return .Some(.Mainhand) }
+    if number == command.HAND_SLOT + 1 { return .Some(.Offhand) }
+    if number == command.BODY_SLOT { return .Some(.Body) }
+    if number == command.SADDLE_SLOT { return .Some(.Saddle) }
+    if number < command.ARMOR_SLOT || number > command.ARMOR_SLOT + 3 { return .None }
+    // From the feet up.
+    let parts: [gamedata.EquipmentSlot; 4] = [.Feet, .Legs, .Chest, .Head]
+    .Some(parts[(number - command.ARMOR_SLOT).to_u64()])
+}
+
+/// A mob's slot for one of the numbers in `command.Slots`, if it has that one.
+priv fn Game.place_on_mob(game: Game, id: u32, number: u32) -> Option<ItemPlace> {
+    if body_part(number) is .Some(slot) { return .Some(.Worn { id, slot }) }
+    let there = game.entities_around(id)?
+    let entity = there.list[there.place_of(id)?]
+    let .Mob { slot: mob } = entity.what else { return .None }
+    if number == command.CURSOR_SLOT && carries_chest(entity.kind) { return .Some(.Chest(id)) }
+    let bags = there.mobs[mob].bags.len()
+    if number < command.GRID_SLOT || (number - command.GRID_SLOT).to_u64() >= bags { return .None }
+    .Some(.Bag { id, slot: (number - command.GRID_SLOT).to_u64() })
+}
+
+/// The slots of a player, a mob or an item on the ground that `slots` names, in whichever dimension.
+pub fn Game.places_of(game: Game, target: Target, slots: command.Slots) -> Vec<ItemPlace> {
+    let places: Vec<ItemPlace> = []
+    for number in slots.numbers {
+        let found: Option<ItemPlace> = match target {
+            .Player(who) => game.place_on(who, number),
+            .Thing(id) => match game.thing(id) {
+                .Some(entity) => match entity.what {
+                    .Mob { .. } => game.place_on_mob(id, number),
+                    .Stand(_) => if body_part(number) is .Some(slot) { .Some(.Worn { id, slot }) } else { .None },
+                    .Item(_) if number == 0 => .Some(.Dropped(id)),
+                    .Display(display) if number == 0 && display.shows is .Item { .. } => .Some(.Shown(id)),
+                    .Hanging(hanging) if number == 0 && hanging.picture is .Frame(_) => .Some(.Shown(id)),
+                    _ => .None,
+                },
+                .None => .None,
+            },
+        }
+        if found is .Some(place) { places.push(place) }
+    }
+    places
+}
+
+/// The slots of a block. `side` says which of the two blocks of a command it is, for the answer if it
+/// holds no items.
+pub fn Game.places_in(
+    mut game: Game, pos: world.BlockPos, slots: command.Slots, side: str,
+) -> Vec<ItemPlace> fails { Refusal } {
+    let kind = game.storage_at(pos) ?? { fail Refusal.new("commands.item.$side.not_a_container", block_words(pos)) }
+    // Whoever looks into a chest finds its loot.
+    game.unpack_loot(pos)
+    let _ = game.chunks.systems.containers.ensure(pos, kind)
+    [.Block { pos, slot: number.to_u64() } for number in slots.numbers if number.to_u64() < kind.size]
+}
+
+pub fn block_words(pos: world.BlockPos) -> Vec<protocol.Text> {
+    [protocol.Text.literal("${pos.x}"), protocol.Text.literal("${pos.y}"), protocol.Text.literal("${pos.z}")]
+}
+
+/// What is in a slot, in whichever dimension.
+pub fn Game.stack_at(mut game: Game, place: ItemPlace) -> Option<items.ItemStack> {
+    let .Worn { id, .. } | .Bag { id, .. } | .Chest(id) = place else { return game.stack_here(place) }
+    let back = game.here
+    game.visit(.Thing(id))
+    let stack = game.stack_here(place)
+    game.enter(back)
+    stack
+}
+
+/// What is in a slot. Finds those of mobs and stands only in the game's dimension.
+pub fn Game.stack_here(game: Game, place: ItemPlace) -> Option<items.ItemStack> {
+    match place {
+        .Carried { who, slot } => game.players[who].inventory[slot].clone(),
+        .Ender { who, slot } => game.players[who].ender_chest[slot].clone(),
+        .Cursor(who) => game.players[who].window.menu.carried.clone(),
+        .Block { pos, slot } => {
+            let .Some(storage) = game.chunks.systems.containers.blocks.get_view(pos) else { return .None }
+            storage.slots[slot].clone()
+        }
+        .Dropped(id) => {
+            let entity = game.thing(id)?
+            if entity.what is .Item(item) { .Some(item.stack.clone()) } else { .None }
+        }
+        .Shown(id) => match game.thing(id)?.what {
+            .Display(display) => display.item(),
+            .Hanging(hanging) => if hanging.picture is .Frame(frame) { frame.item.clone() } else { .None },
+            _ => .None,
+        }
+        .Worn { id, .. } | .Bag { id, .. } | .Chest(id) => game.stack_on_body(id, place),
+        .Unused => .None,
+    }
+}
+
+/// How many slots the bags of an animal have.
+pub fn Game.bag_count(mut game: Game, id: u32) -> u64 {
+    let back = game.here
+    game.visit(.Thing(id))
+    let count = match game.mob_of(id) { .Some(me) => game.entities.mobs[me.slot].bags.len(), .None => 0 }
+    game.enter(back)
+    count
+}
+
+priv fn Game.stack_on_body(game: Game, id: u32, place: ItemPlace) -> Option<items.ItemStack> {
+    let there = game.entities_around(id)?
+    let entity = there.list[there.place_of(id)?]
+    if entity.what is .Stand(stand) {
+        return if place is .Worn { slot, .. } { stand.wears(slot) } else { .None }
+    }
+    let .Mob { slot: mob } = entity.what else { return .None }
+    let animal: view Mob = there.mobs[mob]
+    match place {
+        .Worn { slot, .. } => animal.gear.copy_of(slot),
+        .Chest(_) if animal.pet.steed.chested => .Some(items.ItemStack.new(gamedata.item.CHEST)),
+        .Bag { slot, .. } => animal.bags[slot].clone(),
+        _ => .None,
+    }
+}
+
+/// Whether hands and heads take anything, and the other parts of a body only what is made for them.
+priv fn goes_on(slot: gamedata.EquipmentSlot, stack: Option<items.ItemStack>) -> bool {
+    if slot is .Mainhand | .Offhand | .Head { return true }
+    stack is .None || stack is .Some(new) && new.item.equipment_slot() == .Some(slot)
+}
+
+/// Whether a mob can wear something there now. Most animals take their saddle or armor only when they are
+/// grown, and some only when they are tame. As in vanilla, a few kinds of horses do not care in commands.
+priv fn Game.uses_slot(game: Game, me: Me, slot: gamedata.EquipmentSlot) -> bool {
+    let kind = game.entities.list[me.at].kind
+    let is_patient = kind == gamedata.entity.HORSE || kind == gamedata.entity.ZOMBIE_HORSE
+        || kind == gamedata.entity.SKELETON_HORSE || is_llama(kind)
+    if is_patient { return true }
+    let is_limited = match slot {
+        .Saddle => is_steed(kind) || lure_of(kind) is .Some(_) || is_nautilus(kind),
+        .Body => is_happy(kind) || is_nautilus(kind) || is_sulfur_cube(kind),
+        _ => false,
+    }
+    !is_limited || game.entities.mobs[me.slot].takes_saddle(kind)
+}
+
+/// `write_at` for what an armor stand has.
+priv fn Game.put_on_stand_at(
+    mut game: Game, at: u64, slot: gamedata.EquipmentSlot, stack: Option<items.ItemStack>, is_undo: bool,
+) -> bool {
+    if !is_undo && !goes_on(slot, stack) { return false }
+    let .Stand(stand) = game.entities.list[at].what else { return false }
+    let is_open = slot is .Mainhand | .Offhand | .Head || slot is .Feet | .Legs | .Chest && !stand.is_closed(slot)
+    if stack is .Some(_) && !is_open && !is_undo { return false }
+    if !(slot is .Body | .Saddle) { game.put_on_stand(at, slot, stack.clone()) }
+    true
+}
+
+/// `write_at` for the slots of a mob or a stand, in whichever dimension it is.
+priv fn Game.put_on_body(
+    mut game: Game, id: u32, place: ItemPlace, stack: Option<items.ItemStack>, is_undo: bool,
+) -> bool {
+    let back = game.here
+    game.visit(.Thing(id))
+    defer game.enter(back)
+    if place is .Worn { slot, .. } && game.entities.find(id) is .Some(at) && game.entities.list[at].what is .Stand(_) {
+        return game.put_on_stand_at(at, slot, stack, is_undo)
+    }
+    let .Some(me) = game.mob_of(id) else { return false }
+    match place {
+        .Worn { slot, .. } => {
+            if !is_undo && !goes_on(slot, stack) { return false }
+            let needs_use = !is_undo && stack is .Some(_) && !(slot is .Mainhand | .Offhand | .Head)
+            if needs_use && !game.uses_slot(me, slot) { return false }
+            game.wear_on_animal(me, slot, stack.clone())
+        }
+        .Chest(_) => {
+            if stack is .Some(new) && new.item != gamedata.item.CHEST { return false }
+            game.entities.mobs[me.slot].set_chest(game.entities.list[me.at].kind, stack is .Some(_))
+        }
+        .Bag { slot, .. } => {
+            // The same command may have taken the chest away.
+            if slot >= game.entities.mobs[me.slot].bags.len() { return false }
+            game.entities.mobs[me.slot].bags[slot] = stack.clone()
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Replaces what is in a slot. Answers false if the slot does not take it.
+pub fn Game.put_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemStack>) -> bool {
+    let is_done = game.write_at(place, stack)
+    if is_done && place is .Carried { who, .. } { game.notice_items(who) }
+    is_done
+}
+
+/// The same, but no advancement notices yet. Every slot takes back what it had, so `is_undo` skips the
+/// rules of mobs and stands: a locked stand gives its armor away, but takes none.
+pub fn Game.write_at(mut game: Game, place: ItemPlace, stack: Option<items.ItemStack>, is_undo: bool = false) -> bool {
+    match place {
+        .Carried { who, slot } => {
+            if !fits(slot, stack) { return false }
+            game.players[who].inventory[slot] = stack.clone()
+            if slot >= menus.GRID_START && slot < menus.GRID_END { game.update_result(who) }
+        }
+        .Ender { who, slot } => game.players[who].ender_chest[slot] = stack.clone(),
+        .Cursor(who) => game.players[who].window.menu.carried = stack.clone(),
+        .Block { pos, slot } => {
+            let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+                storage.slots[slot] = stack.clone()
+            }
+            game.slots_changed(pos)
+        }
+        .Dropped(id) => {
+            let back = game.here
+            game.visit(.Thing(id))
+            defer game.enter(back)
+            let .Some(at) = game.entities.find(id) else { return false }
+            let .Item(item) = game.entities.list[at].what.clone() else { return false }
+            let .Some(new) = stack else {
+                game.remove_entity(id)
+                return true
+            }
+            game.entities.list[at].what = .Item(DroppedItem { stack: new.clone(), ..item })
+            game.entities.list[at].changed = true
+        }
+        .Shown(id) => return game.show_item(id, stack, is_undo),
+        .Worn { id, .. } | .Bag { id, .. } | .Chest(id) => return game.put_on_body(id, place, stack, is_undo),
+        .Unused => return stack is .None,
+    }
+    true
+}
+
+/// `write_at` for item displays and frames.
+priv fn Game.show_item(mut game: Game, id: u32, stack: Option<items.ItemStack>, is_undo: bool) -> bool {
+    let back = game.here
+    game.visit(.Thing(id))
+    defer game.enter(back)
+    let .Some(at) = game.entities.find(id) else { return false }
+    if game.entities.list[at].what is .Hanging(_) { return game.fill_frame(at, stack, is_undo) }
+    let .Display(display) = game.entities.list[at].what.clone() else { return false }
+    let .Item { pose, .. } = display.shows else { return false }
+    game.entities.list[at].what = .Display(Display { shows: .Item { stack: stack.clone(), pose }, ..display })
+    game.entities.list[at].changed = true
+    true
+}
+
+/// Commands put anything on a head. The rest of the body only takes its own armor.
+priv fn fits(slot: u64, stack: Option<items.ItemStack>) -> bool {
+    if slot <= menus.ARMOR_START || slot >= menus.ARMOR_END { return true }
+    let .Some(new) = stack else { return true }
+    let place = new.item.equipment_slot() ?? return false
+    menus.equipment_index(place, 0) == .Some(slot)
+}
+
+pub fn named_slots(stage: command.Stage, name: str) -> command.Slots {
+    if stage.find(name) is .Some(value) && value is .Slots(slots) { return slots.clone() }
+    command.Slots { name: "", numbers: [] }
+}
+
+/// The slot source of a command, which has one.
+priv fn slots_of(library: drops.Library, stage: command.Stage, name: str) -> WantedSlots fails { Refusal } {
+    slots_in(library, stage, name)? ?? WantedSlots { source: .Nothing }
+}
+
+priv fn WantedSlots.missing(slots: WantedSlots, side: str) -> Refusal {
+    match slots.name {
+        .Some(name) => Refusal.new("commands.item.$side.no_such_slot", [protocol.Text.literal(name)])
+        .None => Refusal.new("commands.item.$side.no_such_slot.unnamed")
+    }
+}
+
+/// The stacks in the slots that a command looks into, empty ones too. `entities` is what its entities are called.
+priv fn Game.stacks_from(
+    mut game: Game, source: Source, stage: command.Stage, slots: drops.SlotSource, entities: str,
+) -> Vec<Option<items.ItemStack>> fails { Refusal } {
+    let event = game.event_of(source)
+    let run = game.new_run()
+    if stage.has("sourcePos") {
+        let pos = game.loaded_block(source, stage, "sourcePos")?
+        let all = command.Slots { name: "container.*", numbers: command.slots_named("container.*") ?? [] }
+        event.container = .Some(.Block([game.stack_at(place) for place in game.places_in(pos, all, "source")?]))
+        return slots.stacks(game.runs.library.loot, game, event, mut run)
+    }
+    let stacks: Vec<Option<items.ItemStack>> = []
+    let back = game.here
+    for each in game.any_targets(source, stage, entities)? {
+        event.container = .Some(.Entity(game.entity_id(each)))
+        game.visit(each)
+        stacks.append_move(slots.stacks(game.runs.library.loot, game, event, mut run))
+    }
+    game.enter(back)
+    stacks
+}
+
+/// Puts stacks in slots, in order. `replace` stops after the last stack, `fill` starts over with the
+/// first one, and `override` empties the slots that are left.
+pub fn Game.command_item(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let how = stage.words[1].clone()
+    let modifier = modifier_in(game.runs.library.loot, stage)?
+    let given: Option<items.ItemStack> = .None
+    if stage.find("item") is .Some(value) && value is .Stack(one) {
+        let count = stage.whole("count") ?? 1
+        if count > one.max_stack().to_i32() {
+            fail Refusal.new("arguments.item.overstacked", [
+                protocol.Text.literal(one.item.name()), protocol.Text.literal("${one.max_stack()}"),
+            ])
+        }
+        given = .Some(items.ItemStack { count: count.to_u8(), ..one.clone() })
+    }
+    let slots = slots_of(game.runs.library.loot, stage, "slots")?
+    let targets: Vec<Target> = []
+    let pos: Option<world.BlockPos> = .None
+    if stage.has("targetPos") {
+        let at = game.loaded_block(source, stage, "targetPos")?
+        // Whether it holds anything at all.
+        let _ = game.places_in(at, command.Slots { name: "", numbers: [] }, "target")?
+        pos = .Some(at)
+    } else {
+        targets = game.any_targets(source, stage, "targets")?
+    }
+    let run = game.command_run()
+    let stacks: Vec<Option<items.ItemStack>> = if given is .Some(one) {
+        [if one.item == gamedata.item.AIR { .None } else { .Some(one.clone()) }]
+    } else if how == "modify" {
+        []
+    } else {
+        let wanted = slots_of(game.runs.library.loot, stage, "sourceSlots")?
+        let found = game.stacks_from(source, stage, wanted.source, "source")?
+        if found.is_empty() && how != "override" { fail wanted.missing("source") }
+        if modifier is .Some(change) { [game.modified(source, change, one, mut run) for one in found] } else { found }
+    }
+    game.await_maps(run.charts)?
+    let after = match how { "fill" => AfterLast.Repeat, "override" => AfterLast.Empty, _ => AfterLast.Stop }
+    let change: Option<drops.Modifier> = if how == "modify" { modifier.clone() } else { .None }
+    let walk = SlotWalk.new(source, change, Supply.new(stacks, after), run)
+    let changed: Vec<Target> = []
+    if pos is .Some(_) { let _ = game.walk_slots(slots.source, .None, pos, mut walk)? }
+    for each in targets {
+        if game.walk_slots(slots.source, .Some(each), .None, mut walk)? > 0 { changed.push(each) }
+    }
+    if walk.run.charts.missing is .Some(_) {
+        // It starts over once the map is there, so nothing may have changed.
+        game.undo_walk(mut walk)
+        game.await_maps(walk.run.charts)?
+    }
+    game.finish_walk(walk)
+    if walk.found == 0 { fail slots.missing("target") }
+    let total = walk.changed
+    if total == 0 {
+        let .Some(one) = given else { fail Refusal.new("commands.item.target.failed") }
+        fail Refusal.new("commands.item.target.failed.known_item", [
+            protocol.Text.literal("${one.count} ${one.item.name()}"),
+        ])
+    }
+    game.counted(total)
+    let known = if given is .Some(_) { ".known_item" } else { "" }
+    let done = if how == "modify" { "modify" } else { "replace" }
+    let words: Vec<protocol.Text> = [protocol.Text.literal("$total")]
+    let what: Vec<protocol.Text> = if given is .Some(one) { [item_text(one)] } else { [] }
+    if pos is .Some(at) {
+        words.append_move(block_words(at))
+        words.append_move(what)
+        game.report(source, protocol.Text.translated("commands.item.block.$done.success$known", words))
+        return
+    }
+    // Of several entities vanilla tells the number, but not that of their slots.
+    if changed.len() > 1 { words.clear() }
+    words.push(game.target_or_count(changed))
+    words.append_move(what)
+    let key = single_or_multiple("commands.item.entity.$done.success", changed.len())
+    game.report(source, protocol.Text.translated("$key$known", words))
+}
+
+/// What is in the slots that `/execute if` names, whether something is in them or not.
+pub fn Game.asked_slots(mut game: Game, source: Source, stage: command.Stage) -> Vec<Option<items.ItemStack>> fails { Refusal } {
+    let slots = slots_of(game.runs.library.loot, stage, "slots")?
+    game.stacks_from(source, stage, slots.source, "entities")?
+}
+
+/// How many items in some slots are of a kind, for `execute if items`.
+pub fn Game.count_items(mut game: Game, source: Source, stage: command.Stage) -> u64 fails { Refusal } {
+    let count: u64 = 0
+    if stage.find("item_predicate") is .Some(value) && value is .Items(pattern) {
+        for slot in game.asked_slots(source, stage)? {
+            if slot is .Some(stack) && pattern.matches(stack) { count += stack.count.to_u64() }
+        }
+    }
+    count
+}

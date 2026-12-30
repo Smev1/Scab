@@ -1,0 +1,290 @@
+/// Commands about players.
+namespace bloodcraft
+
+/// Vanilla lets nobody carry more tags than this.
+priv const MAX_TAGS: u64 = 1024
+
+/// Changes how a player plays, and tells every client. Answers false if nothing changed.
+pub fn Game.set_mode(mut game: Game, who: u64, mode: world.GameMode) -> bool {
+    // Someone who logged in twice shares a place in the list with their newer connection.
+    if game.players[who].leaving || game.players[who].mode == mode { return false }
+    if mode is .Spectator { game.shake_off_parrots(who) }
+    game.players[who].mode = mode
+    game.players[who].vitals.traits.outdated = true
+    game.players[who].flying = match mode {
+        .Spectator => true,
+        .Creative => game.players[who].flying,
+        .Survival | .Adventure => false,
+    }
+    let flying = game.players[who].flying
+    game.players[who].out.game_mode(mode)
+    game.players[who].out.abilities(mode, flying)
+    let packets = game.packets()
+    packets.list_game_mode(game.players[who].profile.id, mode)
+    for player in mut game.players { player.out.append(packets) }
+    if !(mode is .Spectator) { game.look_through(who, .None) }
+    true
+}
+
+priv fn mode_text(mode: world.GameMode) -> protocol.Text {
+    protocol.Text.translated("gameMode.${mode.name()}")
+}
+
+priv fn asked_mode(stage: command.Stage) -> world.GameMode {
+    if stage.find("gamemode") is .Some(value) && value is .Mode(mode) { mode } else { .Survival }
+}
+
+pub fn Game.command_mode(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let mode = asked_mode(stage)
+    let changed: u64 = 0
+    for i in game.targets(source, stage, "target", true)? {
+        game.visit(.Player(i))
+        if !game.set_mode(i, mode) { continue }
+        changed += 1
+        if source.who == .Some(.Player(i)) {
+            game.report(source, protocol.Text.translated("commands.gamemode.success.self", [mode_text(mode)]))
+            continue
+        }
+        if game.rules.on(.SendCommandFeedback) {
+            game.players[i].out.message(protocol.Text.translated("gameMode.changed", [mode_text(mode)]))
+        }
+        let words: Vec<protocol.Text> = [game.name_text(.Player(i)), mode_text(mode)]
+        game.report(source, protocol.Text.translated("commands.gamemode.success.other", words))
+    }
+    game.counted(changed)
+}
+
+/// The mode of players who are new to the world.
+pub fn Game.command_default_mode(mut game: Game, source: Source, stage: command.Stage) {
+    game.level.game_mode = asked_mode(stage)
+    // Vanilla counts the players it moves to the new mode, which only a forced one does.
+    game.result = 0
+    game.report(source, protocol.Text.translated("commands.defaultgamemode.success", [mode_text(game.level.game_mode)]))
+}
+
+pub fn Game.command_teleport(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let found = game.any_targets(source, stage, "targets", true)?
+    game.counted(found.len())
+    if stage.has("destination") {
+        let to = game.any_targets(source, stage, "destination")?[0]
+        let Whereabouts { dimension, position: place, rotation, .. } = game.whereabouts(to)
+        for target in found { game.teleport(target, dimension, place, .Some(rotation))? }
+        let key = single_or_multiple("commands.teleport.success.entity", found.len())
+        let words: Vec<protocol.Text> = [game.target_or_count(found), game.name_text(to)]
+        game.report(source, protocol.Text.translated(key, words))
+        return
+    }
+    let place = source.point(stage, "location")
+    let turn = source.turn(stage, "rotation")
+    let facing = game.faced_point(source, stage)?
+    for target in found {
+        // `execute anchored eyes` turns the eyes to it instead of the feet.
+        let height = if source.from_eyes { game.whereabouts(target).eye_height } else { 0.0 }
+        let from_ = world.Vec3 { y: place.y + height, ..place }
+        let rotation: Option<world.Rotation> = match facing {
+            .Some(at) => .Some(look_at(from_, at)),
+            .None => turn,
+        }
+        game.teleport(target, source.dimension, place, rotation)?
+    }
+    let key = single_or_multiple("commands.teleport.success.location", found.len())
+    game.report(source, protocol.Text.translated(key, [
+        game.target_or_count(found)
+        protocol.Text.literal(std.text.fmt_f64_fixed(place.x, 6))
+        protocol.Text.literal(std.text.fmt_f64_fixed(place.y, 6))
+        protocol.Text.literal(std.text.fmt_f64_fixed(place.z, 6))
+    ]))
+}
+
+/// What `facing` in a command tells someone to look at.
+priv fn Game.faced_point(
+    mut game: Game,
+    source: Source,
+    stage: command.Stage,
+) -> Option<world.Vec3> fails { Refusal } {
+    if stage.has("facingLocation") { return .Some(source.point(stage, "facingLocation")) }
+    if !stage.has("facingEntity") { return .None }
+    let target = game.any_targets(source, stage, "facingEntity")?[0]
+    let Whereabouts { position: seen, eye_height, .. } = game.whereabouts(target)
+    if stage.find("facingAnchor") is .Some(value) && value is .Anchor(eyes) && eyes { seen.y += eye_height }
+    .Some(seen)
+}
+
+/// Turns someone or something without moving them.
+pub fn Game.command_rotate(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let target = game.any_targets(source, stage, "target")?[0]
+    let Whereabouts { position: place, rotation: before, eye_height, .. } = game.whereabouts(target)
+    let turn = match game.faced_point(source, stage)? {
+        .Some(at) => {
+            let height = if source.from_eyes { eye_height } else { 0.0 }
+            look_at(world.Vec3 { y: place.y + height, ..place }, at)
+        }
+        .None => source.turn(stage, "rotation") ?? before,
+    }
+    turn = turn_within_reach(turn)
+    match target {
+        .Player(who) => {
+            game.players[who].rotation = turn
+            game.players[who].out.turn_player(turn)
+        }
+        .Thing(id) => {
+            game.visit(target)
+            game.turn_entity(id, turn)
+        }
+    }
+    game.report(source, protocol.Text.translated("commands.rotate.success", [game.name_text(target)]))
+}
+
+/// Moves someone or something and turns them, if `rotation` says where to.
+pub fn Game.teleport(
+    mut game: Game,
+    target: Target,
+    dimension: world.Dimension,
+    place: world.Vec3,
+    rotation: Option<world.Rotation>,
+) fails { Refusal } {
+    if !is_spawnable(place) { fail Refusal.new("commands.teleport.invalidPosition") }
+    game.visit(target)
+    let .Player(who) = target else {
+        let id = game.entity_id(target)
+        let turn = turn_within_reach(rotation ?? game.whereabouts(target).rotation)
+        game.move_entity(id, place, turn)
+        if dimension != game.here { let _ = game.carry(id, dimension) }
+        return
+    }
+    // Otherwise a spectator would go straight back to whom they see through.
+    game.look_through(who, .None)
+    if rotation is .Some(turn) {
+        game.players[who].rotation = turn_within_reach(turn)
+    }
+    let _ = game.leave_seat(game.players[who].entity)
+    if dimension != game.here {
+        // The dead and those who watch the credits come back first.
+        if game.players[who].in_credits || game.players[who].vitals.life.is_dead() { return }
+        let look = game.players[who].rotation
+        game.travel(who, dimension, place, look, false)
+        return
+    }
+    game.players[who].teleport_to(place)
+    game.update_view(who)
+}
+
+/// The same direction in the numbers that clients use, looking no further than straight up or down.
+pub fn turn_within_reach(turn: world.Rotation) -> world.Rotation {
+    world.Rotation {
+        yaw: wrap_degrees(turn.yaw.to_f64()).to_f32()
+        pitch: std.num.clamp(wrap_degrees(turn.pitch.to_f64()), -90.0, 90.0).to_f32()
+    }
+}
+
+/// How someone at `from_` turns to look at `to`.
+pub fn look_at(from_: world.Vec3, to: world.Vec3) -> world.Rotation {
+    let x = to.x - from_.x
+    let y = to.y - from_.y
+    let z = to.z - from_.z
+    let degrees = 180.0 / std.f64.PI
+    world.Rotation {
+        yaw: wrap_degrees(std.f64.atan2(z, x) * degrees - 90.0).to_f32()
+        pitch: (-(std.f64.atan2(y, std.f64.hypot(x, z)) * degrees)).to_f32()
+    }
+}
+
+pub fn Game.command_kick(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let who = game.targets(source, stage, "targets")?
+    let reason = if stage.has("reason") { game.said_text(source, stage, "reason")? } else {
+        protocol.Text.translated("multiplayer.disconnect.kicked")
+    }
+    game.counted(who.len())
+    for i in who {
+        game.report(source, protocol.Text.translated("commands.kick.success", [
+            game.name_text(.Player(i)), reason.clone(),
+        ]))
+        game.kick(i, reason)
+    }
+}
+
+pub fn Game.command_list(mut game: Game, source: Source, stage: command.Stage) {
+    let names: Vec<protocol.Text> = []
+    for i in 0..game.players.len() {
+        let player = game.players[i]
+        if player.leaving { continue }
+        names.push(if stage.said("uuids") {
+            protocol.Text.translated("commands.list.nameAndId", [
+                protocol.Text.literal(player.profile.name), protocol.Text.literal("${player.profile.id}"),
+            ])
+        } else {
+            game.name_text(.Player(i))
+        })
+    }
+    game.counted(names.len())
+    game.answer(source, protocol.Text.translated("commands.list.players", [
+        protocol.Text.literal("${names.len()}")
+        protocol.Text.literal("${game.config.max_players}")
+        with_commas(names)
+    ]))
+}
+
+pub fn Game.command_tag(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let found = game.any_targets(source, stage, "targets")?
+    if stage.said("list") {
+        game.list_tags(source, found)
+        return
+    }
+    let name = typed_text(stage, "name")
+    let adds = stage.said("add")
+    let changed: Vec<Target> = []
+    for target in found {
+        let done = match target {
+            .Player(who) => change_tag(mut game.players[who].tags, name, adds),
+            .Thing(id) => {
+                game.visit(target)
+                game.entities.find(id) is .Some(at) && change_tag(mut game.entities.list[at].tags, name, adds)
+            }
+        }
+        if done { changed.push(target) }
+    }
+    let action = if adds { "add" } else { "remove" }
+    if changed.is_empty() { fail Refusal.new("commands.tag.$action.failed") }
+    game.counted(changed.len())
+    let key = single_or_multiple("commands.tag.$action.success", changed.len())
+    game.report(source, protocol.Text.translated(key, [protocol.Text.literal(name), game.target_or_count(changed)]))
+}
+
+/// Answers whether that made a difference.
+priv fn change_tag(mut tags: Set<str>, name: str, adds: bool) -> bool {
+    if adds { tags.len() < MAX_TAGS && tags.insert(name.clone()) } else { tags.remove(name) }
+}
+
+priv fn Game.tags_of(game: Game, target: Target) -> Vec<str> {
+    match target {
+        .Player(who) => game.players[who].tags.items(),
+        .Thing(id) => match game.thing(id) {
+            .Some(entity) => entity.tags.items(),
+            .None => [],
+        },
+    }
+}
+
+/// Vanilla only counts those who have tags.
+priv fn Game.list_tags(mut game: Game, source: Source, found: [Target]) {
+    let tagged: Vec<Target> = []
+    let tags: Vec<str> = []
+    for target in found {
+        let own = game.tags_of(target)
+        if own.is_empty() { continue }
+        tagged.push(target)
+        for tag in move own { if !tags.contains(tag) { tags.push(tag) } }
+    }
+    tags.sort()
+    game.counted(tags.len())
+    let kind = if tagged.len() == 1 { "single" } else { "multiple" }
+    let words: Vec<protocol.Text> = [game.target_or_count(tagged)]
+    if tags.is_empty() {
+        game.answer(source, protocol.Text.translated("commands.tag.list.$kind.empty", words))
+        return
+    }
+    words.push(protocol.Text.literal("${tags.len()}"))
+    let shown = [protocol.Text.literal(tag).with_color(.Green) for tag in tags]
+    words.push(with_commas(shown))
+    game.answer(source, protocol.Text.translated("commands.tag.list.$kind.success", words))
+}

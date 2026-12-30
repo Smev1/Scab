@@ -1,0 +1,283 @@
+/// Hoppers, which carry items between blocks and pick them up from the ground.
+namespace bloodcraft
+
+/// How high above its floor the funnel of a hopper starts. It takes what lies from there to the top
+/// of the next block.
+priv const FUNNEL_BOTTOM: f64 = 0.6875
+priv const FUNNEL_TOP: f64 = 2.0
+
+/// Has a hopper work from now on. Unlike other blocks, it does so before anyone looks into it.
+pub fn Containers.add_hopper(mut all: Containers, pos: world.BlockPos) {
+    let .Some(kind) = storage_kind(gamedata.block.HOPPER) else { return }
+    let _ = all.ensure(pos, kind)
+    all.wake(pos)
+}
+
+/// The same for a jukebox that a chest gives discs to.
+pub fn Containers.add_jukebox(mut all: Containers, pos: world.BlockPos) {
+    let .Some(kind) = storage_kind(gamedata.block.JUKEBOX) else { return }
+    let _ = all.ensure(pos, kind)
+    all.wake(pos)
+}
+
+/// A turn of the hopper at `pos`: first it gives one item away, then it takes one.
+pub fn Game.tick_hopper(mut game: Game, pos: world.BlockPos, state: world.BlockState) {
+    let now = game.age
+    let may_move = false
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Hopper(hopper) {
+            may_move = hopper.begin(now)
+            storage.machine = .Hopper(hopper)
+        }
+    }
+    if !may_move || gamedata.property(state, "enabled") == .Some("false") { return }
+    game.unpack_loot(pos)
+    if game.is_digging(.Block(pos)) { return }
+
+    // Its slots are ours for the turn, because the blocks around are in the same map.
+    let slots: Vec<Option<items.ItemStack>> = []
+    game.swap_hopper(pos, mut slots)
+    let moved = slots.any({ slot => slot is .Some(_) }) && game.push_out(pos, state, mut slots)
+    let held = count_items(slots)
+    if machines.has_space(slots) && game.pull_in(pos, mut slots) { moved = true }
+    let caught = count_items(slots) != held
+    game.swap_hopper(pos, mut slots)
+    if !moved {
+        // Part of a stack from the ground is no turn, but it is something to save.
+        if caught { game.slots_changed(pos) }
+        return
+    }
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        if storage.machine is .Hopper(hopper) {
+            hopper.cooldown = machines.HOPPER_PAUSE
+            storage.machine = .Hopper(hopper)
+        }
+    }
+    game.slots_changed(pos)
+}
+
+priv fn count_items(slots: Vec<Option<items.ItemStack>>) -> u32 {
+    let count: u32 = 0
+    for slot in slots {
+        if slot is .Some(stack) { count += stack.count.to_u32() }
+    }
+    count
+}
+
+priv fn Game.swap_hopper(mut game: Game, pos: world.BlockPos, mut slots: Vec<Option<items.ItemStack>>) {
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        std.mem.swap(mut storage.slots, mut slots)
+    }
+}
+
+/// The blocks whose slots hoppers use as one, in order: both halves of a double chest, or one block.
+/// Empty if there is nothing that holds items. A composter does, though it has no slots.
+pub fn Game.joined_blocks(game: Game, pos: world.BlockPos) -> Vec<world.BlockPos> {
+    if game.composter_at(pos) is .Some(_) { return [pos] }
+    let .Some(kind) = game.storage_at(pos) else { return [] }
+    // Only players put something there.
+    if kind.works_as is .Lectern | .Campfire { return [] }
+    let .Some(state) = game.chunks.block(pos) else { return [] }
+    let .Some(other) = game.other_half(pos, state) else { return [pos] }
+    if gamedata.property(state, "type") == .Some("right") { [pos, other] } else { [other, pos] }
+}
+
+pub fn shape_of(works: Works) -> machines.Shape {
+    match works {
+        .Store | .Hopper | .Crafter | .Shelf | .Pot | .Lectern | .Campfire | .Command(_) | .Vault | .TrialSpawner => .Plain,
+        .Jukebox => .Disc,
+        .Bookshelf => .Books,
+        .ShulkerBox => .ShulkerBox,
+        .Furnace(_) => .Furnace,
+        .BrewingStand => .BrewingStand,
+    }
+}
+
+/// Puts one of the items into the block that the hopper points at.
+priv fn Game.push_out(
+    mut game: Game, pos: world.BlockPos, state: world.BlockState, mut slots: Vec<Option<items.ItemStack>>,
+) -> bool {
+    let face = blocks.facing_of(state)
+    let side: machines.Side = if face is .Down { .Above } else { .Beside }
+    let targets = game.joined_blocks(pos.neighbor(face))
+    for target in targets { game.unpack_loot(target) }
+    let vehicle: Option<u64> = if targets.is_empty() { game.cargo_around(center_of(pos.neighbor(face))) } else { .None }
+    for i in 0..slots.len() {
+        let .Some(stack) = slots[i] else { continue }
+        let one = items.ItemStack { count: 1, ..stack.clone() }
+        if vehicle is .Some(at) && game.load_onto(at, one) {
+            let _ = items.take_from(mut slots[i], 1)
+            return true
+        }
+        for target in targets {
+            if !game.accept(target, one, side, game.age) { continue }
+            let _ = items.take_from(mut slots[i], 1)
+            return true
+        }
+    }
+    false
+}
+
+/// Has a dropper at `pos` put an item into the container in front of it. Answers whether it fits, or
+/// `.None` if there is no container.
+pub fn Game.fill_front(mut game: Game, pos: world.BlockPos, face: world.Face, one: items.ItemStack) -> Option<bool> {
+    let targets = game.joined_blocks(pos.neighbor(face))
+    if targets.is_empty() {
+        let at = game.cargo_around(center_of(pos.neighbor(face)))?
+        return .Some(game.load_onto(at, one))
+    }
+    let side: machines.Side = match face {
+        .Down => .Above,
+        .Up => .Below,
+        _ => .Beside,
+    }
+    for target in targets {
+        game.unpack_loot(target)
+        // Droppers have no turns to fall in step with.
+        if game.accept(target, one, side, std.u64.MAX) { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// Puts a single item into the block at `pos`, if it fits. It comes from a hopper that has its turn in
+/// the tick `now`.
+priv fn Game.accept(
+    mut game: Game, pos: world.BlockPos, one: items.ItemStack, side: machines.Side, now: u64,
+) -> bool {
+    if game.composter_at(pos) is .Some(state) { return side is .Above && game.fill_composter(pos, state, one.item) }
+    let .Some(kind) = game.storage_at(pos) else { return false }
+    // The slots belong to the loot that is on its way.
+    if game.is_digging(.Block(pos)) { return false }
+    let _ = game.chunks.systems.containers.ensure(pos, kind)
+    let accepted = false
+    let _ = game.chunks.systems.containers.blocks.modify(pos) { mut storage =>
+        let shape: machines.Shape = match storage.machine {
+            .Crafter(crafter) => .Crafter(crafter.shut),
+            _ => shape_of(kind.works_as),
+        }
+        let was_empty = storage.is_empty()
+        accepted = shape.insert(mut storage.slots, one.clone(), side) is .None
+        if accepted && was_empty && storage.machine is .Hopper(hopper) {
+            hopper.fed(now)
+            storage.machine = .Hopper(hopper)
+        }
+    }
+    if accepted { game.slots_changed(pos) }
+    accepted
+}
+
+priv fn Game.composter_at(game: Game, pos: world.BlockPos) -> Option<world.BlockState> {
+    let .Some(state) = game.chunks.block(pos) else { return .None }
+    if gamedata.block_of(state) == gamedata.block.COMPOSTER { .Some(state) } else { .None }
+}
+
+/// Uses up an item for a composter. Answers `false` if it is full or the item does not compost.
+priv fn Game.fill_composter(
+    mut game: Game, pos: world.BlockPos, state: world.BlockState, item: gamedata.Item,
+) -> bool {
+    let percent = item.compost_percent()
+    if percent == 0 || gamedata.property(state, "level") is .Some("7" | "8") { return false }
+    let rules = game.chunks.lend_rules()
+    rules.compost(mut game, pos, state, percent)
+    game.finish_rules(rules)
+    true
+}
+
+/// Moves the bone meal of a composter that is ready into a hopper's slots.
+priv fn Game.empty_composter(
+    mut game: Game, pos: world.BlockPos, state: world.BlockState, mut slots: Vec<Option<items.ItemStack>>,
+) -> bool {
+    if gamedata.property(state, "level") != .Some("8") { return false }
+    let plain: machines.Shape = .Plain
+    if plain.insert(mut slots, items.ItemStack.new(gamedata.item.BONE_MEAL), .Above) is .Some(_) { return false }
+    let _ = game.change_block(pos, gamedata.state.COMPOSTER)
+    true
+}
+
+/// Takes one item from the block above, or a stack that lies there.
+priv fn Game.pull_in(mut game: Game, pos: world.BlockPos, mut slots: Vec<Option<items.ItemStack>>) -> bool {
+    let above = pos.neighbor(.Up)
+    if game.pull_from(center_of(above), mut slots) is .Some(moved) { return moved }
+    !game.is_lid(above) && game.catch_items(funnel_at(physics.corner(pos)), mut slots)
+}
+
+/// Takes one item from the container around `middle`: a block, or else a vehicle. Answers whether there
+/// was one that fits, or `.None` if there is no container.
+pub fn Game.pull_from(mut game: Game, middle: world.Vec3, mut slots: Vec<Option<items.ItemStack>>) -> Option<bool> {
+    let pos = middle.block()
+    let sources = game.joined_blocks(pos)
+    if sources.is_empty() {
+        let at = game.cargo_around(middle)?
+        return .Some(game.unload_one(at, mut slots))
+    }
+    if game.composter_at(pos) is .Some(state) { return .Some(game.empty_composter(pos, state, mut slots)) }
+    for source in sources {
+        game.unpack_loot(source)
+        let .Some(kind) = game.storage_at(source) else { continue }
+        let shape = shape_of(kind.works_as)
+        let taken = false
+        let _ = game.chunks.systems.containers.blocks.modify(source) { mut storage =>
+            taken = take_one(shape, mut storage.slots, mut slots)
+        }
+        if taken {
+            game.slots_changed(source)
+            return .Some(true)
+        }
+    }
+    .Some(false)
+}
+
+/// Moves the first item that the hopper below can take.
+pub fn take_one(
+    shape: machines.Shape, mut from_: Vec<Option<items.ItemStack>>, mut to: Vec<Option<items.ItemStack>>,
+) -> bool {
+    for slot in shape.reach(from_.len(), .Below) {
+        let .Some(stack) = from_[slot] else { continue }
+        if !shape.gives(slot, stack) { continue }
+        let one = items.ItemStack { count: 1, ..stack.clone() }
+        let plain: machines.Shape = .Plain
+        if plain.insert(mut to, one, .Above) is .Some(_) { continue }
+        let _ = items.take_from(mut from_[slot], 1)
+        return true
+    }
+    false
+}
+
+/// Whether the block above a hopper keeps items from falling in. Those that lie on it are out of
+/// reach. Beehives are full blocks that do not count.
+priv fn Game.is_lid(game: Game, pos: world.BlockPos) -> bool {
+    let .Some(state) = game.chunks.block(pos) else { return true }
+    gamedata.facts(state).has(.FullCube)
+        && !gamedata.block_tag.DOES_NOT_BLOCK_HOPPERS.contains(gamedata.block_of(state).id)
+}
+
+/// Where a hopper takes items from the ground, if `corner` is the lowest one of its block.
+pub fn funnel_at(corner: world.Vec3) -> gamedata.Box {
+    physics.shifted(
+        gamedata.Box {
+            min: world.Vec3 { x: 0.0, y: FUNNEL_BOTTOM, z: 0.0 }
+            max: world.Vec3 { x: 1.0, y: FUNNEL_TOP, z: 1.0 }
+        }
+        corner
+    )
+}
+
+/// Picks up the first stack in the funnel that fits in whole. Of others, it takes what fits.
+pub fn Game.catch_items(mut game: Game, funnel: gamedata.Box, mut slots: Vec<Option<items.ItemStack>>) -> bool {
+    let plain: machines.Shape = .Plain
+    for at in game.entities.touching(funnel) {
+        if game.entities.list[at].gone { continue }
+        let .Item(item) = game.entities.list[at].what else { continue }
+        let count = item.stack.count
+        let left: u8 = match plain.insert(mut slots, item.stack.clone(), .Above) {
+            .Some(rest) => rest.count,
+            .None => 0,
+        }
+        if left == 0 {
+            game.entities.list[at].gone = true
+            return true
+        }
+        if left != count { game.leave_items(at, left) }
+    }
+    false
+}

@@ -1,0 +1,110 @@
+/// Whether something solid is in the way of a straight line.
+namespace physics
+
+/// Where a line meets a block.
+@derive(Copy)
+pub struct Hit {
+    pub pos: world.BlockPos
+    /// The side that it meets.
+    pub face: world.Face
+    pub at: world.Vec3
+}
+
+/// Whether nothing with a collision shape lies between two points.
+pub fn is_clear<B: Blocks>(blocks: B, from_: world.Vec3, to: world.Vec3) -> bool { cast(blocks, from_, to) is .None }
+
+/// The first block with a collision shape on the line between two points. A `look` goes through glass,
+/// grates and bars.
+pub fn cast<B: Blocks>(blocks: B, from_: world.Vec3, to: world.Vec3, look: bool = false) -> Option<Hit> {
+    let way = subtract(to, from_)
+    let pos = from_.block()
+    let end = to.block()
+    let x = Course.new(from_.x, way.x, pos.x)
+    let y = Course.new(from_.y, way.y, pos.y)
+    let z = Course.new(from_.z, way.z, pos.z)
+    // A line passes one more side of a block for each block that it goes along an axis.
+    let sides = (end.x - pos.x).abs() + (end.y - pos.y).abs() + (end.z - pos.z).abs()
+    for _ in 0..sides + 1 {
+        if blocks.state_at(pos) is .Some(state) {
+            if hits(state, subtract(from_, corner(pos)), way) is .Some((part, face)) && !(look && is_see_through(state)) {
+                return .Some(Hit { pos, face, at: add(from_, scale(way, part)) })
+            }
+        }
+        if x.next <= y.next && x.next <= z.next {
+            pos.x += x.pass()
+        } else if y.next <= z.next {
+            pos.y += y.pass()
+        } else {
+            pos.z += z.pass()
+        }
+    }
+    .None
+}
+
+/// Vanilla's `TransparentBlock` and `IronBarsBlock`.
+priv fn is_see_through(state: world.BlockState) -> bool {
+    let name = gamedata.block_of(state).name()
+    name.ends_with("glass") || name.ends_with("glass_pane") || name.ends_with("_bars") || name.ends_with("copper_grate")
+}
+
+/// How much of `way` it takes from `from_` to a box, from 0 to 1. `.None` if the line misses the box or
+/// starts inside it.
+pub fn way_to_box(box: gamedata.Box, from_: world.Vec3, way: world.Vec3) -> Option<f64> {
+    let .Some((part, _)) = entry(box, from_, way) else { return .None }
+    if part > 0.0 { .Some(part) } else { .None }
+}
+
+/// How a line gets from block to block along one axis. Places on the line go from 0 to 1.
+priv struct Course { step: i32, next: f64, every: f64 }
+
+priv fn Course.new(from_: f64, way: f64, block: i32) -> Course {
+    if way == 0.0 { return Course { step: 0, next: std.f64.MAX, every: 0.0 } }
+    let side = block.to_f64() + (if way > 0.0 { 1.0 } else { 0.0 })
+    Course { step: if way > 0.0 { 1 } else { -1 }, next: (side - from_) / way, every: 1.0 / way.abs() }
+}
+
+priv fn Course.pass(mut axis: Course) -> i32 {
+    axis.next += axis.every
+    axis.step
+}
+
+/// Where the line from `from_`, seen from the corner of the block, along `way` first meets its shape.
+priv fn hits(state: world.BlockState, from_: world.Vec3, way: world.Vec3) -> Option<(f64, world.Face)> {
+    let first: Option<(f64, world.Face)> = .None
+    if state == world.AIR { return first }
+    let shape = gamedata.facts(state).collision
+    for i in 0..shape.len() {
+        let .Some((part, face)) = entry(shape.box_at(i), from_, way) else { continue }
+        if first is .Some((nearest, _)) && nearest <= part { continue }
+        first = .Some((part, face))
+    }
+    first
+}
+
+/// Where a line enters a box and through which side. From inside, it does so at once.
+priv fn entry(box: gamedata.Box, from_: world.Vec3, way: world.Vec3) -> Option<(f64, world.Face)> {
+    let (x0, x1) = inside(from_.x, way.x, box.min.x, box.max.x)
+    let (y0, y1) = inside(from_.y, way.y, box.min.y, box.max.y)
+    let (z0, z1) = inside(from_.z, way.z, box.min.z, box.max.z)
+    let enters = std.f64.max(std.f64.max(x0, y0), std.f64.max(z0, 0.0))
+    let leaves = std.f64.min(std.f64.min(x1, y1), std.f64.min(z1, 1.0))
+    if enters > leaves { return .None }
+    let face: world.Face = if x0 >= y0 && x0 >= z0 {
+        if way.x > 0.0 { .West } else { .East }
+    } else if y0 >= z0 {
+        if way.y > 0.0 { .Down } else { .Up }
+    } else {
+        if way.z > 0.0 { .North } else { .South }
+    }
+    .Some((enters, face))
+}
+
+/// The part of the line that is between `low` and `high` on one axis.
+priv fn inside(from_: f64, way: f64, low: f64, high: f64) -> (f64, f64) {
+    if way == 0.0 {
+        return if from_ >= low && from_ <= high { (-std.f64.MAX, std.f64.MAX) } else { (std.f64.MAX, -std.f64.MAX) }
+    }
+    let a = (low - from_) / way
+    let b = (high - from_) / way
+    (std.f64.min(a, b), std.f64.max(a, b))
+}

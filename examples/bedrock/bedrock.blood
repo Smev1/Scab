@@ -1,0 +1,48 @@
+/// Answers Bedrock RakNet pings from the packet-filter half of the plugin. The game half only starts that half.
+namespace bedrock
+
+/// Nothing is kept in the game half.
+@derive(Copy)
+priv struct Gate {}
+
+priv fn start() -> Gate needs { plugin.Server } {
+    plugin.filter_packets() catch { plugin.Refused { why } => plugin.log("bedrock: cannot start: $why") }
+    Gate {}
+}
+
+priv fn Gate.react(mut _gate: Gate, _event: plugin_wire.Event) -> plugin_wire.Verdict needs { plugin.Server } { .Allow }
+
+/// The filter half remembers nothing either; it answers each ping by itself.
+@derive(Copy)
+pub struct Beacon {}
+
+pub fn open_beacon() -> Beacon needs { plugin.Server } {
+    let address = "0.0.0.0:${editions.SCAB_BEDROCK_PORT}"
+    plugin.listen_at(address) catch { plugin.Refused { why } => plugin.log_beside("bedrock: $why") }
+    Beacon {}
+}
+
+pub fn Beacon.react(mut _beacon: Beacon, event: plugin_wire.PacketEvent) -> plugin_wire.PacketVerdict needs { plugin.Server } {
+    if event is .Datagram { from_, bytes } {
+        if editions.raknet_is_ping(bytes) {
+            let time = editions.raknet_ping_time(bytes) ?? 0
+            let motd = editions.raknet_motd(
+                editions.SCAB_NAME, editions.SCAB_BEDROCK_PROTOCOL, editions.SCAB_BEDROCK_VERSION, 0,
+                editions.SCAB_MAX_PLAYERS, editions.SCAB_SERVER_ID.to_i64(), editions.SCAB_MOTD_LINE2,
+                editions.SCAB_BEDROCK_PORT,
+            )
+            plugin.send_datagram(from_, editions.raknet_pong(time, editions.SCAB_SERVER_ID, motd))
+        }
+    }
+    .Pass
+}
+
+@export("bloodcraft_handle")
+pub fn handle(len: u32) -> u32 {
+    provide { plugin.Server } { plugin.run<Gate>(len, start, Gate.react) }
+}
+
+@export("bloodcraft_packet")
+pub fn handle_packet(len: u32) -> u32 {
+    provide { plugin.Server } { plugin.filter<Beacon>(len, open_beacon, Beacon.react) }
+}

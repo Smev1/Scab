@@ -1,0 +1,457 @@
+/// Monsters that attack in ways of their own.
+namespace players
+
+/// Puts the operator on a path above the trees, in survival mode, and answers where they stand.
+/// The path goes 7 blocks to the south. It is of smooth stone, which silverfish can't hide in.
+pub fn Stage.mount_path(mut stage: Stage, who: u64) -> world.BlockPos needs { Outside } fails { Trouble } {
+    stage.players[who].command("gamemode survival")
+    stage.wait(who, "survival mode") { player => player.mode == 0 }?
+    let feet = stage.players[who].at.block()
+    let (x, y, z) = (feet.x, feet.y + 30, feet.z)
+    stage.players[who].command("fill ${x - 1} ${y - 1} ${z - 1} ${x + 1} ${y - 1} ${z + 7} smooth_stone")
+    stage.players[who].command("tp @s $x $y $z")
+    stage.wait(who, "the path") { player => player.at.block().y == y }?
+    // Earlier scenarios may have hurt the operator, and whoever dies here fails the following ones, too.
+    stage.players[who].command("effect give @s instant_health 1 5")
+    stage.settle(700)?
+    world.BlockPos { x, y, z }
+}
+
+/// The operator is back on the ground after it.
+pub fn Stage.remove_path(mut stage: Stage, who: u64, path: world.BlockPos) needs { Outside } fails { Trouble } {
+    let world.BlockPos { x, y, z } = path
+    stage.land(who, above(path, -30))?
+    stage.players[who].command("fill ${x - 1} ${y - 1} ${z - 1} ${x + 1} ${y + 1} ${z + 7} air")
+    stage.settle(300)?
+}
+
+/// Whether a fireball has hurt this player.
+priv fn Player.is_burnt(player: Player) -> bool {
+    let me = player.entity
+    player.hits.any { hit => hit.victim == me && (hit.kind == "fireball" || hit.kind == "on_fire") }
+}
+
+/// A blaze shoots three fireballs at a time, which hurt and burn.
+priv fn blaze_volley(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let path = stage.mount_path(who)?
+    stage.players[who].command("gamerule mob_griefing false")
+    let known = stage.players[who].entity_ids()
+    stage.players[who].command("summon blaze ${path.x} ${path.y + 2} ${path.z + 6}")
+    let _ = stage.find(who, "the blaze") { player => player.newcomer(gamedata.entity.BLAZE, known) }?
+    for nth in ["a fireball", "a second one", "a third one"] {
+        let ball = stage.find(who, nth, { player => player.newcomer(gamedata.entity.SMALL_FIREBALL, known) }, 30)?
+        known.push(ball.id)
+    }
+    stage.wait(who, "a fireball to hit", { player => player.is_burnt() }, 30)?
+    stage.players[who].command("kill @e[type=blaze,distance=0..40]")
+    stage.players[who].command("gamerule mob_griefing true")
+    stage.remove_path(who, path)?
+}
+
+/// A shulker opens and shoots bullets, whose victims float. Broken stone lets a silverfish out.
+priv fn shulker_bullets(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    // Whoever comes hurt from another scenario may die of the first bullet, and then never floats.
+    stage.players[who].command("effect give @s instant_health 1 10")
+    let path = stage.mount_path(who)?
+    let known = stage.players[who].entity_ids()
+    stage.players[who].command("summon shulker ${path.x} ${path.y} ${path.z + 6}")
+    let _ = stage.find(who, "the shulker") { player => player.newcomer(gamedata.entity.SHULKER, known) }?
+    let _ = stage.find(who, "a bullet", { player => player.newcomer(gamedata.entity.SHULKER_BULLET, known) }, 30)?
+    let floats = gamedata.effect.LEVITATION.to_i32()
+    let effect = stage.find(who, "a bullet to hit", { player => player.effects.lookup(floats) }, 40)?
+    expect(effect.amplifier == 0 && effect.ticks == 200, "the bullet lets float at level ${effect.amplifier} for ${effect.ticks} ticks")?
+    stage.players[who].command("kill @e[type=shulker,distance=0..60]")
+
+    let stone = "${path.x} ${path.y} ${path.z + 5}"
+    stage.players[who].command("setblock $stone infested_stone")
+    stage.players[who].command("setblock $stone air destroy")
+    let _ = stage.find(who, "the silverfish") { player => player.newcomer(gamedata.entity.SILVERFISH, known) }?
+    stage.remove_path(who, path)?
+}
+
+/// A blow turns a ghast's fireball around, to where the player looks.
+priv fn turned_fireball(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    // High up, it breaks nothing. One that nobody shot waits for the blow.
+    stage.fly_to(who, over(ground, 12.0))?
+    let uuid = stage.summon(who, gamedata.entity.FIREBALL, "~ ~1 ~2")?
+    let ball = stage.find(who, "the fireball") { player => player.entity_of(uuid) }?
+    stage.settle(300)?
+    stage.players[who].look(0.0, -30.0)
+    let start = ball.first
+    // The first blow may come before the server knows where the player looks or stands.
+    for _ in 0..3 {
+        stage.players[who].attack(ball.id)
+        stage.settle(1000)?
+        if stage.players[who].entity(ball.id) is .Some(it) && it.at.z - start.z > 0.5 { break }
+    }
+    let now = stage.find(who, "the fireball to fly off") { player =>
+        if player.entity(ball.id) is .Some(it) && it.at.z - start.z > 8.0 { .Some(it.at) } else { .None }
+    }?
+    expect(now.y - start.y > 3.0 && (now.x - start.x).abs() < 1.0, "the fireball went from $start to $now")?
+}
+
+/// Phantoms circle overhead, swoop down and bite. One alone may bump into the lookout each time for a minute.
+priv fn phantoms(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    stage.players[who].command("gamemode survival")
+    stage.wait(who, "survival mode") { player => player.mode == 0 }?
+    // Up where no tree is in its way.
+    let feet = stage.players[who].at.block()
+    let (x, y, z) = (feet.x, feet.y + 30, feet.z)
+    stage.players[who].command("setblock $x $y $z stone")
+    stage.players[who].command("tp @s $x ${y + 1} $z")
+    stage.wait(who, "the lookout") { player => player.at.block().y == y + 1 }?
+    let known = stage.players[who].entity_ids()
+    for _ in 0..3 { stage.players[who].command("summon phantom ~ ~14 ~") }
+    stage.wait(who, "the phantoms") { player => player.newcomer(gamedata.entity.PHANTOM, known) is .Some(_) }?
+    // By day they would burn.
+    stage.players[who].command("effect give @e[type=phantom] fire_resistance 90")
+    let me = stage.players[who].entity
+    stage.wait(who, "a bite", { player => is_bitten(player, me) }, 60)?
+    stage.players[who].command("kill @e[type=phantom]")
+    stage.land(who, feet)?
+    stage.players[who].command("setblock $x $y $z air")
+    stage.settle(300)?
+}
+
+priv fn is_bitten(player: Player, me: i32) -> bool {
+    player.entities.any { it => it.kind == gamedata.entity.PHANTOM && player.hits_on(me, "mob_attack", it.id) > 0 }
+}
+
+/// A guardian's beam holds a player and hurts at last.
+priv fn guardians(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    stage.players[who].command("gamemode survival")
+    stage.wait(who, "survival mode") { player => player.mode == 0 }?
+    // A pool above the trees, with the player at its edge.
+    let feet = stage.players[who].at.block()
+    let (x, y, z) = (feet.x, feet.y + 30, feet.z)
+    stage.players[who].command("fill ${x - 1} ${y - 1} ${z - 4} ${x + 9} ${y + 3} ${z + 4} stone")
+    stage.players[who].command("fill ${x + 1} $y ${z - 3} ${x + 8} ${y + 3} ${z + 3} water")
+    stage.players[who].command("fill $x ${y + 3} $z $x ${y + 4} $z air")
+    stage.players[who].command("tp @s $x ${y + 3} $z")
+    stage.wait(who, "the edge of the pool") { player => player.at.block().y == y + 3 }?
+    let known = stage.players[who].entity_ids()
+    stage.players[who].command("summon guardian ${x + 6} ${y + 2} $z")
+    let guardian = stage.find(who, "the guardian") { player => player.newcomer(gamedata.entity.GUARDIAN, known) }?
+    let me = stage.players[who].entity
+    stage.wait(who, "the beam", { player => player.entity(guardian.id) is .Some(it) && it.look(GUARDIAN_AIMS_AT) == .Some(me) }, 40)?
+    stage.wait(who, "the harm that it does", { player => player.hits_on(me, "indirect_magic", guardian.id) > 0 }, 40)?
+    stage.land(who, feet)?
+    stage.players[who].command("fill ${x - 1} ${y - 1} ${z - 4} ${x + 9} ${y + 4} ${z + 4} air")
+    stage.settle(300)?
+}
+
+/// A drowned throws its trident at whoever is in the water, by day too, and more than one.
+priv fn drowned(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    stage.players[who].command("gamemode survival")
+    stage.wait(who, "survival mode") { player => player.mode == 0 }?
+    let feet = stage.players[who].at.block()
+    let (x, y, z) = (feet.x, feet.y + 40, feet.z)
+    stage.players[who].command("fill ${x - 1} ${y - 1} ${z - 2} ${x + 9} ${y + 2} ${z + 2} stone")
+    stage.players[who].command("fill $x $y ${z - 1} ${x + 8} ${y + 1} ${z + 1} water")
+    stage.players[who].command("fill $x ${y + 2} ${z - 1} ${x + 8} ${y + 2} ${z + 1} air")
+    stage.players[who].command("effect give @s water_breathing 60")
+    stage.players[who].command("tp @s $x $y $z")
+    stage.wait(who, "the pool") { player => player.at.block().y == y }?
+    let armed = "equipment:{mainhand:{id:\"trident\",count:1}}"
+    let uuid = stage.summon(who, gamedata.entity.DROWNED, "${x + 5} $y $z", armed)?
+    let thrower = stage.find(who, "the drowned") { player => player.entity_of(uuid) }?
+    let me = stage.players[who].entity
+    stage.wait(who, "the trident", { player => player.hits_on(me, "trident", thrower.id) > 0 }, 40)?
+    stage.land(who, feet)?
+    stage.players[who].command("fill ${x - 1} ${y - 1} ${z - 2} ${x + 9} ${y + 2} ${z + 2} air")
+    stage.settle(300)?
+}
+
+/// Puts the operator into a pit above the trees, in survival mode and hard to hurt, and answers where they stand.
+/// The pit goes 12 blocks to the east.
+priv fn Stage.pit(mut stage: Stage, who: u64) -> world.BlockPos needs { Outside } fails { Trouble } {
+    stage.players[who].command("gamemode survival")
+    stage.wait(who, "survival mode") { player => player.mode == 0 }?
+    let feet = stage.players[who].at.block()
+    let (x, y, z) = (feet.x, feet.y + 30, feet.z)
+    stage.players[who].command("fill ${x - 2} ${y - 1} ${z - 4} ${x + 14} ${y + 2} ${z + 4} stone")
+    stage.players[who].command("fill ${x - 1} $y ${z - 3} ${x + 13} ${y + 2} ${z + 3} air")
+    stage.players[who].command("effect give @s resistance 90 3")
+    stage.players[who].command("tp @s $x $y $z")
+    stage.wait(who, "the pit") { player => player.at.block().y == y }?
+    world.BlockPos { x, y, z }
+}
+
+/// The operator is back on the ground after it.
+priv fn Stage.remove_pit(mut stage: Stage, who: u64, pit: world.BlockPos) needs { Outside } fails { Trouble } {
+    let world.BlockPos { x, y, z } = pit
+    stage.land(who, above(pit, -30))?
+    stage.players[who].command("effect clear @s resistance")
+    stage.players[who].command("fill ${x - 2} ${y - 1} ${z - 4} ${x + 14} ${y + 2} ${z + 4} air")
+    stage.settle(300)?
+}
+
+/// An evoker calls fangs and vexes, a pillager loads its crossbow and shoots, and a vindicator swings its axe.
+priv fn illagers(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let pit = stage.pit(who)?
+    let outcome = try stage.meet_illagers(who, pit)
+    // Whatever happened, the scenarios after it want none of this.
+    for kind in ["evoker", "vex", "pillager", "vindicator"] { stage.players[who].command("kill @e[type=$kind,distance=..24]") }
+    stage.remove_pit(who, pit)?
+    outcome?
+}
+
+priv fn Stage.meet_illagers(mut stage: Stage, who: u64, pit: world.BlockPos) needs { Outside } fails { Trouble } {
+    let far = "${pit.x + 8} ${pit.y} ${pit.z}"
+    let me = stage.players[who].entity
+    let known = stage.players[who].entity_ids()
+    let evoker = stage.summon(who, gamedata.entity.EVOKER, far)?
+    let caster = stage.find(who, "the evoker") { player => player.entity_of(evoker) }?.id
+    let _ = stage.find(who, "a vex", { player => player.newcomer(gamedata.entity.VEX, known) }, 30)?
+    let _ = stage.find(who, "fangs", { player => player.newcomer(gamedata.entity.EVOKER_FANGS, known) }, 30)?
+    // Vexes hit harder, and nobody feels the fangs right after that. It calls new ones, too.
+    let bitten: Result<(), Trouble> = .Err(.Broken { why: "nobody waited for the fangs" })
+    for _ in 0..6 {
+        stage.players[who].command("kill @e[type=vex,distance=..24]")
+        bitten = try stage.wait(who, "the fangs to bite", { player => player.hits_on(me, "indirect_magic", caster) > 0 }, 6)
+        if bitten is .Ok(_) { break }
+    }
+    bitten?
+    stage.players[who].command("kill @e[type=evoker,distance=..24]")
+    stage.players[who].command("kill @e[type=vex,distance=..24]")
+
+    let pillager = stage.summon(who, gamedata.entity.PILLAGER, far, "equipment:{mainhand:{id:\"crossbow\",count:1}}")?
+    let archer = stage.find(who, "the pillager") { player => player.entity_of(pillager) }?.id
+    stage.wait(who, "the pillager to load", { player => player.entity(archer) is .Some(it) && it.look(LOADS) == .Some(1) }, 20)?
+    stage.wait(who, "the pillager to be done with it", { player =>
+        player.entity(archer) is .Some(it) && it.look(LOADS) != .Some(1)
+    }, 20)?
+    stage.wait(who, "the pillager to hit", { player => player.hits_on(me, "arrow", archer) > 0 }, 40)?
+    stage.players[who].command("kill @e[type=pillager,distance=..24]")
+
+    let vindicator = stage.summon(who, gamedata.entity.VINDICATOR, far, "equipment:{mainhand:{id:\"iron_axe\",count:1}}")?
+    let fighter = stage.find(who, "the vindicator") { player => player.entity_of(vindicator) }?.id
+    stage.wait(who, "the vindicator to hit", { player => player.hits_on(me, "mob_attack", fighter) > 0 }, 30)?
+}
+
+/// A pillager loads the rockets of its other hand into its crossbow, until it has none left.
+priv fn rocketeers(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let pit = stage.pit(who)?
+    let rockets = "{id:\"firework_rocket\",count:64,components:{fireworks:{explosions:[{shape:\"small_ball\",colors:[I;255]}]}}}"
+    let hands = "equipment:{mainhand:{id:\"crossbow\",count:1},offhand:$rockets}"
+    let known = stage.players[who].entity_ids()
+    let uuid = stage.summon(who, gamedata.entity.PILLAGER, "${pit.x + 8} ${pit.y} ${pit.z}", hands)?
+    let archer = stage.find(who, "the pillager") { player => player.entity_of(uuid) }?.id
+    let outcome = try stage.watch_rockets(who, archer, known)
+    stage.players[who].command("kill @e[type=pillager,distance=..24]")
+    stage.remove_pit(who, pit)?
+    outcome?
+}
+
+priv fn Stage.watch_rockets(mut stage: Stage, who: u64, archer: i32, known: Vec<i32>) needs { Outside } fails { Trouble } {
+    let _ = stage.find(who, "a rocket", { player => player.newcomer(gamedata.entity.FIREWORK_ROCKET, known) }, 40)?
+    let me = stage.players[who].entity
+    // Some miss.
+    stage.wait(who, "the stars to hurt", { player => player.hits_on(me, "fireworks", archer) > 0 }, 60)?
+    // Once it has shot this one, it loads what every crossbow has.
+    stage.players[who].command("item replace entity @e[type=pillager,distance=..24,limit=1] weapon.offhand with firework_rocket 1")
+    let seen = stage.players[who].entity_ids()
+    let _ = stage.find(who, "another rocket", { player => player.newcomer(gamedata.entity.FIREWORK_ROCKET, seen) }, 40)?
+    let _ = stage.find(who, "an arrow", { player => player.newcomer(gamedata.entity.ARROW, seen) }, 40)?
+}
+
+/// The field of a pillager's looks that says whether it loads its crossbow.
+priv const LOADS: u8 = 17
+
+/// A bad omen brings a raid upon the smallest village there is: a villager with a bed.
+priv fn raids(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let pit = stage.pit(who)?
+    let before = stage.find(who, "the difficulty") { player => player.difficulty }?
+    let outcome = try stage.start_raid(who, pit)
+    stage.players[who].command("gamerule raids true")
+    stage.players[who].command("kill @e[type=#raiders]")
+    stage.players[who].command("kill @e[type=villager,distance=..24]")
+    stage.players[who].command("setblock ${pit.x + 4} ${pit.y} ${pit.z} air")
+    let restored = try stage.set_difficulty(who, before)
+    stage.remove_pit(who, pit)?
+    outcome?
+    restored?
+}
+
+priv fn Stage.start_raid(mut stage: Stage, who: u64, pit: world.BlockPos) needs { Outside } fails { Trouble } {
+    let (x, y, z) = (pit.x + 4, pit.y, pit.z)
+    stage.players[who].command("difficulty normal")
+    stage.players[who].command("time set 1000")
+    stage.players[who].command("setblock $x $y ${z + 1} red_bed[part=foot,facing=north]")
+    stage.players[who].command("setblock $x $y $z red_bed[part=head,facing=north]")
+    let uuid = stage.summon(who, gamedata.entity.VILLAGER, "${x + 2} $y $z")?
+    let villager = stage.find(who, "the villager") { player => player.entity_of(uuid) }?.id
+    stage.wait(who, "the villager to like the bed", { player => player.happened.contains((villager, PLEASED)) }, 30)?
+
+    let omen = gamedata.effect.RAID_OMEN.to_i32()
+    stage.players[who].command("effect give @s bad_omen 1000 1")
+    stage.wait(who, "the omen of a raid") { player => player.effects.contains(omen) }?
+    stage.wait(who, "the bar of the raid", { player => player.bars.any { bar => bar.name.contains("event.minecraft.raid") } }, 45)?
+    stage.wait(who, "the first wave's horn", { player => player.times_heard(gamedata.sound.EVENT_RAID_HORN) == 1 }, 30)?
+    stage.wait(who, "the bar to be full") { player => player.bars.any { bar => bar.filled == 1.0 } }?
+    stage.wait(who, "the villager to sweat", { player => player.happened.contains((villager, SWEATS)) }, 60)?
+    // Too many, or it would tell how many are left.
+    stage.players[who].command("execute as @e[type=pillager,limit=1] run say raider")
+    stage.wait(who, "a pillager") { player => player.heard("raider") > 0 }?
+    stage.players[who].command("kill @e[type=#raiders]")
+    stage.wait(who, "the wave to be beaten") { player => player.bars.any { bar => bar.filled < 0.1 } }?
+
+    stage.players[who].command("gamerule raids false")
+    stage.wait(who, "the raid to stop") { player => player.bars.is_empty() }?
+}
+
+/// What a villager does while raiders are around.
+priv const SWEATS: i8 = 42
+
+/// A village in the End can be raided too, though nobody finds a way to it from here.
+priv fn end_raids(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let home = stage.players[who].at
+    let before = stage.find(who, "the difficulty") { player => player.difficulty }?
+    stage.players[who].command("gamemode creative")
+    stage.players[who].fly()
+    stage.players[who].command("execute in the_end run tp @s 400 90 0")
+    stage.wait(who, "the End", { player => player.dimension == "the_end" && player.block(player.at.block()) is .Some(_) }, 30)?
+    let pit = stage.pit(who)?
+    let outcome = try stage.raid_the_end(who, pit)
+    stage.players[who].command("gamerule raids true")
+    stage.players[who].command("kill @e[type=villager,distance=..24]")
+    let world.BlockPos { x, y, z } = pit
+    stage.players[who].command("fill ${x - 2} ${y - 1} ${z - 4} ${x + 14} ${y + 2} ${z + 4} air")
+    stage.players[who].command("execute in overworld run tp @s ${exactly(home)}")
+    let back = try stage.wait(who, "the overworld", { player => player.dimension == "overworld" }, 30)
+    stage.players[who].command("effect clear @s")
+    stage.set_difficulty(who, before)?
+    outcome?
+    back?
+}
+
+priv fn Stage.raid_the_end(mut stage: Stage, who: u64, pit: world.BlockPos) needs { Outside } fails { Trouble } {
+    let (x, y, z) = (pit.x + 4, pit.y, pit.z)
+    stage.players[who].command("difficulty normal")
+    stage.players[who].command("setblock $x $y ${z + 1} red_bed[part=foot,facing=north]")
+    stage.players[who].command("setblock $x $y $z red_bed[part=head,facing=north]")
+    let uuid = stage.summon(who, gamedata.entity.VILLAGER, "${x + 2} $y $z")?
+    let villager = stage.find(who, "the villager") { player => player.entity_of(uuid) }?.id
+    stage.wait(who, "the villager to like the bed", { player => player.happened.contains((villager, PLEASED)) }, 30)?
+    stage.players[who].command("effect give @s bad_omen 1000 0")
+    stage.wait(who, "the bar of the raid", { player => player.bars.any { bar => bar.name.contains("event.minecraft.raid") } }, 45)?
+    stage.players[who].command("gamerule raids false")
+    stage.wait(who, "the raid to stop") { player => player.bars.is_empty() }?
+}
+
+/// Some zombies break a door in their way when the game is hard.
+priv fn broken_doors(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let pit = stage.pit(who)?
+    let before = stage.find(who, "the difficulty") { player => player.difficulty }?
+    stage.set_difficulty(who, HARD)?
+    let (x, y, z) = (pit.x + 5, pit.y, pit.z)
+    let door = world.BlockPos { x, y, z }
+    // Once it saw a villager, it comes even if a wall is in its way. It would give up on a player.
+    stage.players[who].command("gamemode creative")
+    stage.players[who].command("summon villager ${x - 3} $y $z {NoAI:true}")
+    let helmet = "equipment:{head:{id:\"leather_helmet\",count:1}}"
+    let uuid = stage.summon(who, gamedata.entity.ZOMBIE, "${x + 7} $y $z", "CanBreakDoors:1b,$helmet")?
+    let zombie = stage.find(who, "the zombie") { player => player.entity_of(uuid) }?.id
+    stage.wait(who, "the zombie to come") { player => player.entity(zombie) is .Some(it) && it.at.x < x.to_f64() + 2.5 }?
+    stage.players[who].command("fill $x $y ${z - 3} $x ${y + 2} ${z + 3} stone")
+    stage.players[who].command("setblock $x $y $z oak_door[facing=east,half=lower]")
+    stage.players[who].command("setblock $x ${y + 1} $z oak_door[facing=east,half=upper]")
+    stage.wait(who, "the door") { player => player.property(door, "half") == "lower" }?
+    let outcome = try stage.wait(who, "the door to break", { player => player.sees_air(door) && player.sees_air(above(door)) }, 40)
+    stage.players[who].command("kill @e[type=zombie,distance=..24]")
+    stage.players[who].command("kill @e[type=villager,distance=..24]")
+    stage.players[who].command("gamemode survival")
+    stage.set_difficulty(who, before)?
+    stage.remove_pit(who, pit)?
+    outcome?
+}
+
+/// A husk with a spear lowers it, runs into its victim with it, and turns aside for another run.
+priv fn lancers(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let pit = stage.pit(who)?
+    let uuid = stage.summon(who, gamedata.entity.HUSK, "${pit.x + 12} ${pit.y} ${pit.z}", "equipment:{mainhand:{id:\"iron_spear\",count:1}}")?
+    let husk = stage.find(who, "the husk") { player => player.entity_of(uuid) }?.id
+    let me = stage.players[who].entity
+    stage.wait(who, "the spear to come down", { player => player.uses_item(husk) }, 20)?
+    stage.wait(who, "the charge to hit", { player => player.hits_on(me, "spear", husk) > 0 }, 20)?
+    // If the first run missed, its arm may just tire now, and it rests before it comes again.
+    stage.wait(who, "the husk to take another run", { player =>
+        player.uses_item(husk) && player.entity(husk) is .Some(it)
+            && (it.at.x - player.at.x).abs() + (it.at.z - player.at.z).abs() > 4.0
+    }, 40)?
+    stage.remove_pit(who, pit)?
+}
+
+/// Powder snow turns a skeleton into a stray and a zombie into a frostbite, which throws ice, and it hurts the player.
+priv fn freezing(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let pit = stage.pit(who)?
+    let world.BlockPos { x, y, z } = pit
+    let me = stage.players[who].entity
+    let known = stage.players[who].entity_ids()
+    let far = "${x + 9} $y $z"
+    stage.players[who].command("fill ${x + 8} $y ${z - 1} ${x + 10} ${y + 2} ${z + 1} powder_snow")
+    let helmet = "equipment:{head:{id:\"iron_helmet\",count:1}"
+    for (kind, name) in [(gamedata.entity.SKELETON, "Stray"), (gamedata.entity.ZOMBIE, "Frostbite")] {
+        let uuid = stage.summon(who, kind, far, "$helmet}")?
+        let _ = stage.find(who, "a mob in the snow") { player => player.entity_of(uuid) }?
+        stage.settle(300)?
+        // Without that it takes 22 seconds. It has to feel the snow first, or it forgets.
+        let short = kind.name()
+        stage.players[who].command("data merge entity @e[type=$short,distance=..24,limit=1] {${name}ConversionTime:40}")
+    }
+    let _ = stage.find(who, "a stray") { player => player.newcomer(gamedata.entity.STRAY, known) }?
+    let _ = stage.find(who, "a frostbite") { player => player.newcomer(gamedata.entity.FROSTBITE, known) }?
+    for kind in ["stray", "frostbite"] { stage.players[who].command("kill @e[type=$kind,distance=..24]") }
+    stage.players[who].command("fill ${x + 8} $y ${z - 1} ${x + 10} ${y + 2} ${z + 1} air")
+
+    // It would come nearer and use its hands, but this one cannot walk.
+    let stuck = "attributes:[{id:\"movement_speed\",base:0.0}]"
+    let ice = "$stuck,$helmet,mainhand:{id:\"ice_ball\",count:1}}"
+    let uuid = stage.summon(who, gamedata.entity.FROSTBITE, "${x + 6} $y $z", ice)?
+    let thrower = stage.find(who, "the frostbite with ice") { player => player.entity_of(uuid) }?.id
+    stage.wait(who, "a ball of ice to hit", { player => player.hits_on(me, "thrown", thrower) > 0 }, 40)?
+    stage.players[who].command("kill @e[type=frostbite,distance=..24]")
+
+    stage.players[who].command("setblock $x $y $z powder_snow")
+    stage.wait(who, "the cold to hurt", { player => player.is_frostbitten() }, 20)?
+    // The pillar of snow is as wide as a few steps to and fro.
+    stage.players[who].particles.clear()
+    let middle = stage.players[who].at
+    for nth in 0..40 {
+        let aside: f64 = if nth % 2 == 0 { 0.1 } else { -0.1 }
+        let _ = stage.try_walk(who, world.Vec3 { x: middle.x + aside, ..stage.players[who].at }, 10.0)?
+        stage.settle(50)?
+        if stage.players[who].particles.contains(gamedata.particle.SNOWFLAKE.to_u32()) { break }
+    }
+    stage.wait(who, "snowflakes") { player => player.particles.contains(gamedata.particle.SNOWFLAKE.to_u32()) }?
+    stage.players[who].command("setblock $x $y $z air")
+    stage.remove_pit(who, pit)?
+}
+
+priv fn Player.is_frostbitten(player: Player) -> bool {
+    player.hits.any { hit => hit.victim == player.entity && hit.kind == "freeze" }
+}
+
+/// Whether a mob is using what it holds.
+priv fn Player.uses_item(player: Player, id: i32) -> bool {
+    player.entity(id) is .Some(it) && (it.look(USES_ITEM) ?? 0) & 1 == 1
+}
+
+priv const USES_ITEM: u8 = 8
+
+/// The field of a guardian's looks that names whom its beam holds.
+priv const GUARDIAN_AIMS_AT: u8 = 17

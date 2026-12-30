@@ -1,0 +1,377 @@
+/// Data components: what a stack carries beyond its kind and count.
+namespace items
+
+/// A component with its value. Rich text stays in its NBT form, which files and packets share.
+@derive(Eq)
+pub enum Component {
+    MaxStackSize { size: u8 }
+    MaxDamage { limit: u32 }
+    Damage { points: u32 }
+    Unbreakable
+    CustomName { text: nbt.Tag }
+    ItemName { text: nbt.Tag }
+    Lore { lines: Vec<nbt.Tag> }
+    Rarity { rarity: gamedata.Rarity }
+    Tooltip { tooltip: Tooltip }
+    /// By id, without repeats.
+    Enchantments { list: Vec<Enchantment> }
+    /// What an enchanted book holds.
+    StoredEnchantments { list: Vec<Enchantment> }
+    /// Levels that earlier work on an anvil adds to the next.
+    RepairCost { levels: u32 }
+    GlintOverride { shines: bool }
+    /// As 0xRRGGBB.
+    DyedColor { rgb: u32 }
+    MapId { map: u32 }
+    /// Marks on a map besides those that the map itself has, such as the cross on a treasure map.
+    MapMarks { marks: Vec<MapMark> }
+    /// What becomes of the map when a player takes it out of a window. No map in the world has this.
+    MapWork { work: MapWork }
+    ChargedProjectiles { stacks: Vec<ItemStack> }
+    BundleContents { stacks: Vec<ItemStack> }
+    Potion { contents: PotionContents }
+    StewEffects { effects: Vec<StewEffect> }
+    WritableBook { pages: Vec<str> }
+    WrittenBook { book: WrittenBook }
+    Trim { trim: Trim }
+    /// The id in `minecraft:instrument`.
+    Instrument { instrument: u16 }
+    OminousBottle { amplifier: u8 }
+    FireworkStar { explosion: Explosion }
+    Fireworks { rocket: Fireworks }
+    BannerLayers { layers: Vec<BannerLayer> }
+    /// The color of a shield.
+    BaseColor { dye: Dye }
+    PotDecorations { sides: PotDecorations }
+    SignFront { side: SignText }
+    SignBack { side: SignText }
+    /// The sign that it becomes cannot be written on.
+    Waxed
+    Profile { player: Profile }
+    /// The name of the sound that a note block makes under the head.
+    NoteBlockSound { sound: str }
+    /// The slots of a shulker box or the like, up to the last one that is not empty.
+    Container { slots: Vec<Option<ItemStack>> }
+    /// Block properties to set when the item is placed, as name and value.
+    BlockState { properties: Vec<(str, str)> }
+    /// The id in `minecraft:painting_variant`.
+    Painting { variant: u16 }
+    /// What to change about the entity that the item puts in the world, in the form of saves, without its
+    /// `id`. `kind` is the id of that in `minecraft:entity_type`.
+    EntityData { kind: u16, data: nbt.Compound }
+    /// The same for the block that it places, with a kind from `minecraft:block_entity_type`.
+    BlockEntityData { kind: u16, data: nbt.Compound }
+    /// The bees in a hive.
+    Bees(Vec<Lodger>)
+    /// What sets the animal in a bucket apart, in the form of saves.
+    BucketAnimal { data: nbt.Compound }
+    SalmonSize { size: SalmonSize }
+    /// What a sulfur cube has swallowed, on the bucket or egg that it comes from.
+    Swallowed { stack: ItemStack }
+    AxolotlVariant { variant: AxolotlVariant }
+    /// How the mob of a spawn egg looks or sounds. `component` is one for which `is_look` holds, and `look` the
+    /// number of one of its choices.
+    Look { component: u16, look: u16 }
+    FishPattern { pattern: FishPattern }
+    FishColor { dye: Dye }
+    FishPatternColor { dye: Dye }
+    /// Where a compass points instead of to the start of the world.
+    Lodestone { tie: Lodestone }
+    /// The property that a debug stick changes, by the name of the block.
+    StickChoices { choices: nbt.Compound }
+    /// The recipes that a knowledge book teaches, by name.
+    Recipes { names: Vec<str> }
+    /// A component that the server does not understand, as it was saved. Clients are not told of it.
+    Other { component: u16, value: nbt.Tag }
+}
+
+/// A creature that lives in a block, or in the item of one.
+@derive(Eq)
+pub struct Lodger {
+    /// Its id in `minecraft:entity_type`.
+    kind: u16
+    /// The rest of what a save has of it.
+    data: nbt.Compound
+    /// How long it has been inside, in ticks, and how long it stays at least.
+    ticks: i32
+    least: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Enchantment {
+    /// The id in `minecraft:enchantment`.
+    pub id: u16
+    /// From 1 to 255.
+    pub level: u8
+}
+
+@derive(Copy, Eq)
+pub struct Lodestone {
+    /// `.None` once the lodestone is gone. The needle spins then.
+    pub target: Option<(world.Dimension, world.BlockPos)>
+    /// Whether the compass notices when the lodestone goes.
+    pub tracked: bool = true
+}
+
+/// What shows when a player points at the item.
+@derive(Eq)
+pub struct Tooltip {
+    /// Whether long lines go on in the next.
+    pub splits_lines: bool = true
+    pub is_hidden: bool = false
+    /// Ids of components that it says nothing about.
+    pub without: Vec<u16> = []
+}
+
+@derive(Eq)
+pub struct PotionContents {
+    /// The id in `minecraft:potion`.
+    pub potion: Option<u16> = Option.None
+    /// As 0xRRGGBB, instead of the color that the effects mix to.
+    pub color: Option<u32> = Option.None
+    /// On top of the potion's own.
+    pub effects: Vec<Effect> = []
+    pub name: Option<str> = Option.None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Effect {
+    /// The id in `minecraft:mob_effect`.
+    pub id: u16
+    /// One less than the level that players see.
+    pub amplifier: u8
+    /// -1 lasts forever.
+    pub ticks: i32
+    pub ambient: bool = false
+    pub particles: bool = true
+    pub icon: bool = true
+}
+
+@derive(Eq)
+pub struct MapMark {
+    /// Names the mark. A map has only one of each name.
+    pub key: str
+    /// The id in `minecraft:map_decoration_type`.
+    pub kind: u16
+    /// The block that it stands for.
+    pub x: f64
+    pub z: f64
+    /// In degrees.
+    pub turn: f32
+}
+
+/// Numbered as in packets.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum MapWork { Lock, Enlarge }
+
+@derive(Copy, Eq, Show)
+pub struct StewEffect {
+    /// The id in `minecraft:mob_effect`.
+    pub id: u16
+    pub ticks: u32
+}
+
+@derive(Eq)
+pub struct WrittenBook {
+    pub title: str
+    pub author: str
+    /// 0 is an original, 1 a copy of it, 2 a copy of a copy, 3 tattered.
+    pub generation: u8
+    pub pages: Vec<nbt.Tag>
+    /// Whether the selectors and scores on its pages have been filled in.
+    pub resolved: bool
+}
+
+/// The ids in `minecraft:trim_material` and `minecraft:trim_pattern`.
+@derive(Copy, Eq, Show)
+pub struct Trim { pub material: u16, pub pattern: u16 }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum ExplosionShape { SmallBall, LargeBall, Star, Creeper, Burst }
+
+/// What one firework star does. Colors are 0xRRGGBB.
+@derive(Eq, Show)
+pub struct Explosion {
+    pub shape: ExplosionShape = ExplosionShape.SmallBall
+    pub colors: Vec<u32> = []
+    pub fade: Vec<u32> = []
+    pub trail: bool = false
+    pub twinkle: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Fireworks { pub flight: u8, pub explosions: Vec<Explosion> }
+
+@derive(Copy, Eq, Show)
+pub struct BannerLayer {
+    /// The id in `minecraft:banner_pattern`.
+    pub pattern: u16
+    pub dye: Dye
+}
+
+/// What each side of a decorated pot is made of. `.None` looks like brick, but nothing falls out of it.
+@derive(Eq)
+pub struct PotDecorations {
+    pub back: Option<ItemStack> = Option.None
+    pub left: Option<ItemStack> = Option.None
+    pub right: Option<ItemStack> = Option.None
+    pub front: Option<ItemStack> = Option.None
+}
+
+/// One of the sixteen dyes, in Minecraft's order.
+@derive(Copy, Eq, Ord, Show, std.arena.Ordinal)
+pub enum Dye {
+    White
+    Orange
+    Magenta
+    LightBlue
+    Yellow
+    Lime
+    Pink
+    Gray
+    LightGray
+    Cyan
+    Purple
+    Blue
+    Brown
+    Green
+    Red
+    Black
+}
+
+pub const DYE_COUNT: u32 = 16
+
+priv const DYE_NAMES: [str; 16] = [
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan",
+    "purple", "blue", "brown", "green", "red", "black",
+]
+
+/// Its name in files and in the names of dyed blocks, such as `light_blue`.
+pub fn Dye.name(dye: Dye) -> str { DYE_NAMES[std.arena.Ordinal.index(dye)].clone() }
+
+pub fn Dye.from_name(name: str) -> Option<Dye> {
+    for i in 0..DYE_NAMES.len() {
+        if DYE_NAMES[i] == name { return .Some(std.arena.Ordinal.of(i)) }
+    }
+    .None
+}
+
+/// The component's id in `minecraft:data_component_type`.
+pub fn Component.id(component: Component) -> u16 {
+    match component {
+        .MaxStackSize(_) => gamedata.component.MAX_STACK_SIZE,
+        .MaxDamage(_) => gamedata.component.MAX_DAMAGE,
+        .Damage(_) => gamedata.component.DAMAGE,
+        .Unbreakable => gamedata.component.UNBREAKABLE,
+        .CustomName(_) => gamedata.component.CUSTOM_NAME,
+        .ItemName(_) => gamedata.component.ITEM_NAME,
+        .Lore(_) => gamedata.component.LORE,
+        .Rarity(_) => gamedata.component.RARITY,
+        .Tooltip(_) => gamedata.component.TOOLTIP_DISPLAY,
+        .Enchantments(_) => gamedata.component.ENCHANTMENTS,
+        .StoredEnchantments(_) => gamedata.component.STORED_ENCHANTMENTS,
+        .RepairCost(_) => gamedata.component.REPAIR_COST,
+        .GlintOverride(_) => gamedata.component.ENCHANTMENT_GLINT_OVERRIDE,
+        .DyedColor(_) => gamedata.component.DYED_COLOR,
+        .MapId(_) => gamedata.component.MAP_ID,
+        .MapMarks(_) => gamedata.component.MAP_DECORATIONS,
+        .MapWork(_) => gamedata.component.MAP_POST_PROCESSING,
+        .ChargedProjectiles(_) => gamedata.component.CHARGED_PROJECTILES,
+        .BundleContents(_) => gamedata.component.BUNDLE_CONTENTS,
+        .Potion(_) => gamedata.component.POTION_CONTENTS,
+        .StewEffects(_) => gamedata.component.SUSPICIOUS_STEW_EFFECTS,
+        .WritableBook(_) => gamedata.component.WRITABLE_BOOK_CONTENT,
+        .WrittenBook(_) => gamedata.component.WRITTEN_BOOK_CONTENT,
+        .Trim(_) => gamedata.component.TRIM,
+        .Instrument(_) => gamedata.component.INSTRUMENT,
+        .OminousBottle(_) => gamedata.component.OMINOUS_BOTTLE_AMPLIFIER,
+        .FireworkStar(_) => gamedata.component.FIREWORK_EXPLOSION,
+        .Fireworks(_) => gamedata.component.FIREWORKS,
+        .BannerLayers(_) => gamedata.component.BANNER_PATTERNS,
+        .BaseColor(_) => gamedata.component.BASE_COLOR,
+        .PotDecorations(_) => gamedata.component.POT_DECORATIONS,
+        .SignFront(_) => gamedata.component.SIGN_TEXT_FRONT,
+        .SignBack(_) => gamedata.component.SIGN_TEXT_BACK,
+        .Waxed => gamedata.component.WAXED,
+        .Profile(_) => gamedata.component.PROFILE,
+        .NoteBlockSound(_) => gamedata.component.NOTE_BLOCK_SOUND,
+        .Container(_) => gamedata.component.CONTAINER,
+        .BlockState(_) => gamedata.component.BLOCK_STATE,
+        .Painting(_) => gamedata.component.PAINTING_VARIANT,
+        .EntityData { .. } => gamedata.component.ENTITY_DATA,
+        .BlockEntityData { .. } => gamedata.component.BLOCK_ENTITY_DATA,
+        .Bees(_) => gamedata.component.BEES,
+        .BucketAnimal(_) => gamedata.component.BUCKET_ENTITY_DATA,
+        .SalmonSize(_) => gamedata.component.SALMON_SIZE,
+        .Swallowed(_) => gamedata.component.SULFUR_CUBE_CONTENT,
+        .AxolotlVariant(_) => gamedata.component.AXOLOTL_VARIANT,
+        .FishPattern(_) => gamedata.component.TROPICAL_FISH_PATTERN,
+        .FishColor(_) => gamedata.component.TROPICAL_FISH_BASE_COLOR,
+        .FishPatternColor(_) => gamedata.component.TROPICAL_FISH_PATTERN_COLOR,
+        .Lodestone(_) => gamedata.component.LODESTONE_TRACKER,
+        .StickChoices(_) => gamedata.component.DEBUG_STICK_STATE,
+        .Recipes(_) => gamedata.component.RECIPES,
+        .Look { component: id, .. } => id,
+        .Other { component: id, .. } => id,
+    }
+}
+
+/// How a stack's components differ from the defaults of its item.
+@derive(Eq)
+pub struct Components {
+    /// By id, without repeats, so that `==` ignores the order in which they were set.
+    priv changed: Vec<Component>
+    /// The ids of defaults that the stack does not have, in order.
+    priv removed: Vec<u16>
+}
+
+pub fn Components.new() -> Components { Components { changed: [], removed: [] } }
+
+/// Whether the stack is a plain one.
+pub fn Components.is_empty(components: Components) -> bool {
+    components.changed.is_empty() && components.removed.is_empty()
+}
+
+/// The components that differ from the defaults, by id.
+pub fn Components.changed_view(components: Components) -> [Component] from { components } {
+    components.changed.view_of()
+}
+
+/// The ids of the defaults that the stack lacks.
+pub fn Components.removed_view(components: Components) -> [u16] from { components } {
+    components.removed.view_of()
+}
+
+/// The component with this id if it differs from the default.
+pub fn Components.get_view(components: Components, id: u16) -> Option<view Component> from { components } {
+    // Few stacks have more than a handful.
+    for i in 0..components.changed.len() {
+        if components.changed[i].id() == id { return .Some(components.changed[i]) }
+    }
+    .None
+}
+
+/// Sets a component. Setting one to its default instead of calling `reset` leaves a stack that
+/// does not stack with plain ones.
+pub fn Components.set(mut components: Components, move component: Component) {
+    let id = component.id()
+    components.reset(id)
+    let at = components.changed.find_index({ other => other.id() > id }) ?? components.changed.len()
+    components.changed.insert(at, move component) catch { std.NotFound { .. } => assert false }
+}
+
+/// Goes back to the item's default.
+pub fn Components.reset(mut components: Components, id: u16) {
+    components.changed.retain { component => component.id() != id }
+    components.removed.retain { other => other != id }
+}
+
+/// Takes a component away, even if the item has it by default.
+pub fn Components.remove(mut components: Components, id: u16) {
+    components.reset(id)
+    components.removed.push(id)
+    components.removed.sort()
+}
+
+/// Whether the stack lacks a default of its item.
+pub fn Components.is_removed(components: Components, id: u16) -> bool { components.removed.contains(id) }

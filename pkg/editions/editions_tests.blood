@@ -1,0 +1,174 @@
+namespace editions
+
+priv fn hex(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(text.len() / 2, 0)
+    let _ = std.enc.hex_decode(text, mut bytes) catch { std.Malformed { .. } => return [] }
+    bytes
+}
+
+test "websocket accept key matches RFC 6455" {
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let request = "GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let response = ws_upgrade_response(request) ?? []
+    let text = std.text.from_utf8(response) ?? ""
+    assert text.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+    assert text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    assert (http_header(request, "UPGRADE") ?? "") == "websocket"
+    assert http_header(request, "missing") is .None
+    assert ws_upgrade_response("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n") is .None
+    // Wrong method, missing Connection, old version and a bad key must not upgrade.
+    let wrong_method = "POST / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    assert ws_upgrade_response(wrong_method) is .None
+    let no_connection = "GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    assert ws_upgrade_response(no_connection) is .None
+    let old_version = "GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    assert ws_upgrade_response(old_version) is .None
+    let bad_key = "GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: eA==\r\n\r\n"
+    assert ws_upgrade_response(bad_key) is .None
+    let fake_connection = "GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: notupgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    assert ws_upgrade_response(fake_connection) is .None
+    let extra_token = "GET / HTTP/1.1 extra HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    assert ws_upgrade_response(extra_token) is .None
+}
+
+test "websocket frames decode masked client messages" {
+    let frame = ws_masked_frame(true, WS_BINARY, [1, 2, 3, 4, 5], [0xA1, 0xB2, 0xC3, 0xD4])
+    match ws_read_frame(frame) {
+        .Frame { frame: got } => {
+            assert got.fin && got.opcode == WS_BINARY && got.payload == [1, 2, 3, 4, 5] && got.end == frame.len()
+        }
+        _ => assert false
+    }
+    assert ws_read_frame(frame[0..frame.len() - 1]) is .More
+    // A client frame must be masked.
+    assert ws_read_frame(ws_frame(true, WS_PING, [7])) is .Bad
+    // Payloads over 125 bytes use the 16-bit length.
+    let big = Vec.filled(300, 65)
+    let masked = ws_masked_frame(true, WS_BINARY, big.view_of(), [0, 1, 2, 3])
+    match ws_read_frame(masked) {
+        .Frame { frame: got } => assert got.payload.len() == 300 && got.payload[0] == 65 && got.payload[299] == 65
+        _ => assert false
+    }
+    // A server frame is not masked and has no mask key.
+    let server = ws_frame(true, WS_TEXT, std.bytes.of_str("hello"))
+    assert server[0] == 0x81 && server[1] == 5 && server[2] == 'h' && server.len() == 7
+    assert ws_close(1000, "bye")[0] == 0x88
+    // Control-frame rules: no one-byte Close, no reserved Close code, no bad UTF-8 in text.
+    assert ws_read_frame(ws_masked_frame(true, 0x8, [1], [1, 2, 3, 4])) is .Bad
+    assert ws_read_frame(ws_masked_frame(true, 0x8, [0x03, 0xED], [1, 2, 3, 4])) is .Bad
+    assert ws_read_frame(ws_masked_frame(true, 0x1, [0xFF, 0xFE], [1, 2, 3, 4])) is .Bad
+}
+
+test "eagler handshake bytes" {
+    let login = eagler_login(hex("0102000100030001002f0c4561676c6572637261667458037533310004416c6578")) ?? EaglerLogin {
+        network_version: 0, game_version: 0, brand: "", version: "", username: ""
+    }
+    assert login.network_version == 3 && login.game_version == 47
+    assert login.brand == "EaglercraftX" && login.version == "u31" && login.username == "Alex"
+    assert eagler_identify() == hex("020003002f045363616205302e312e30000000")
+    assert (eagler_username(hex("0404416c65780764656661756c7400")) ?? "") == "Alex"
+    let id = eagler_offline_uuid("Notch")
+    assert id == std.Uuid { hi: 0xB50AD385829D3141, lo: 0xA2167E7D7539BA7F }
+    assert id.text() == "b50ad385-829d-3141-a216-7e7d7539ba7f"
+    let sync = eagler_sync_uuid("Notch", id)
+    assert sync[0] == EAGLER_SC_SYNC_UUID && sync[1] == 5 && sync[2] == 'N'
+    assert sync.len() == 1 + 1 + 5 + 16
+    assert eagler_sc_ready() == [EAGLER_SC_READY]
+    let kick = eagler_disconnect("no")
+    assert kick[0] == 0xFF && kick[1] == 8 && kick[2] == 4 && kick[3] == ' ' && kick[4] == 'n' && kick[5] == 'o'
+    assert eagler_is_motd_request(std.bytes.of_str("Accept: MOTD"))
+    assert !eagler_is_motd_request(std.bytes.of_str("hello"))
+    assert eagler_name_ok("Alex_1") && !eagler_name_ok("bad name") && !eagler_name_ok("")
+}
+
+test "eagler motd json escapes text" {
+    let motd = eagler_motd_json(Motd {
+        name: "Scab \"server\" Grüße 日本", line1: "Line\tone", line2: "Line two", online: 3, max: 100
+        time_ms: 1700000000000, uuid: "11111111-2222-4333-8444-555555555555", brand: "Scab", version: "0.1.0"
+    })
+    assert motd.contains("\"type\":\"motd\"")
+    assert motd.contains("\"name\":\"Scab \\\"server\\\" Grüße 日本\"")
+    assert motd.contains("\"motd\":[\"Line\\tone\",\"Line two\"]")
+    assert motd.contains("\"online\":3,\"players\":[]")
+    assert motd.contains("\"vers\":\"Scab/0.1.0\"")
+}
+
+test "raknet ping and pong" {
+    let ping = raknet_ping(0x0102030405060708, 0x1112131415161718)
+    assert ping.len() == 33 && ping[0] == RAKNET_UNCONNECTED_PING
+    assert raknet_is_ping(ping)
+    assert (raknet_ping_time(ping) ?? 0) == 0x0102030405060708
+    let motd = raknet_motd("Scab", 2259, "1.26.70", 3, 100, 123, "A Bloodcraft server", 19132)
+    assert motd == "MCPE;Scab;2259;1.26.70;3;100;123;A Bloodcraft server;Survival;1;19132;19133;"
+    let pong = raknet_pong(0x0102030405060708, 0xAAAABBBBCCCCDDDD, motd)
+    assert pong[0] == RAKNET_UNCONNECTED_PONG && pong.len() > 35
+    assert (raknet_pong_motd(pong) ?? "") == motd
+    assert !raknet_is_ping(pong) && raknet_ping_time(pong) is .None
+    assert raknet_pong_motd(ping) is .None
+    // The highest port must not overflow the IPv6 port field.
+    assert raknet_motd("Scab", 0, "0.1.0-status", 0, 100, 1, "", 65535) == "MCPE;Scab;0;0.1.0-status;0;100;1;;Survival;1;65535;65535;"
+}
+
+test "bridge codecs: login success, core frames and chunk translation" {
+    let uuid = std.Uuid { hi: 0x1111111122224333, lo: 0x8444555555555555 }
+    let login = mc_login_success("Alex", uuid)
+    match mc_unpack(login) {
+        .Some((id, body)) => {
+            assert id == 0x02
+            let r = reader(body)
+            let text = r.var_string() ?? ""
+            assert text == "{\"id\":\"11111111-2222-4333-8444-555555555555\",\"name\":\"Alex\"}"
+        }
+        _ => assert false
+    }
+    // A small compressed frame has a zero uncompressed length and the packet inline.
+    let frames = core_frames()
+    frames.enable_compression()
+    frames.feed(core_play_tick_end())
+    match frames.next() {
+        .Packet { packet } => assert packet == [13]
+        _ => assert false
+    }
+    // A large frame is deflated and inflated again to the same packet.
+    let text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    frames.feed(core_play_chat(text))
+    match frames.next() {
+        .Packet { packet } => assert packet.len() > 300 && packet[0] == CORE_PLAY_CHAT_SEND
+        _ => assert false
+    }
+    // A synthetic core chunk: 24 sections of single stone blocks and plains biome, chunk (3, -2).
+    let cells = writer()
+    for _ in 0..24 {
+        cells.u16_be(0)
+        cells.u16_be(0)
+        cells.u8(0)
+        cells.var_int(1)
+        cells.u8(0)
+        cells.var_int(1)
+    }
+    let w = writer()
+    w.u32_be(3)
+    w.u32_be(0xFFFF_FFFE)
+    w.var_int(0) // No heightmaps.
+    w.var_int(cells.bytes.len().to_u32())
+    w.raw(cells.bytes)
+    let chunk = core_chunk_188(w.bytes) ?? []
+    assert chunk.len() > 0
+    match mc_unpack(chunk) {
+        .Some((id, body)) => {
+            assert id == 0x21
+            let r = reader(body)
+            assert (r.u32_be() ?? 0u32) == 3u32
+            assert (r.u32_be() ?? 0u32) == 0xFFFF_FFFE
+            assert (r.u8() ?? 0u8) == 1u8
+            assert (r.u16_be() ?? 0u16) == 0xFFFF
+            let size = r.var_int() ?? 0u32
+            assert size == 196_864 && body.len() == 14 + 196_864
+            assert body[14] == 0x10 && body[15] == 0x00 // stone (1) with meta 0.
+        }
+        _ => assert false
+    }
+    let coords: (i32, i32) = core_chunk_coords(w.bytes) ?? (0i32, 0i32)
+    assert coords == (3i32, -2i32)
+    assert chunk_near(0, 1) && !chunk_near(0, 2)
+}

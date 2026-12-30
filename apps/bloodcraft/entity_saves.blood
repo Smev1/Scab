@@ -1,0 +1,754 @@
+/// Entities in Minecraft's save format, and which chunk they are saved with.
+namespace bloodcraft
+
+/// What `Entities` remembers about the save.
+pub struct EntityArchive {
+    /// Saved entities of kinds that this server does not know, such as villagers. They go back into the
+    /// save as they were.
+    priv strangers: Map<world.ChunkPos, Vec<nbt.Compound>>
+    /// Chunks whose list of entities on the disk is not empty, so that they are saved without entities too.
+    priv recorded: Set<world.ChunkPos>
+    /// Entities of chunks that are not loaded any more and that the disk refused.
+    priv refused: Map<world.ChunkPos, Vec<nbt.Compound>>
+    /// Loaded chunks that lost their last entity.
+    priv emptied: Vec<world.ChunkPos>
+}
+
+pub fn EntityArchive.new() -> EntityArchive {
+    EntityArchive { strangers: [], recorded: [], refused: [], emptied: [] }
+}
+
+pub fn EntityArchive.note_empty(mut archive: EntityArchive, chunk: world.ChunkPos) {
+    if archive.recorded.contains(chunk) { archive.emptied.push(chunk) }
+}
+
+/// Ticks between saves of chunks in which only entities changed, as in vanilla.
+priv const SAVE_ENTITIES_EVERY: u64 = 300 * TICKS_PER_SECOND
+/// Vanilla drops a faster movement.
+priv const FASTEST: f64 = 10.0
+
+/// Puts the entities of newly loaded chunks in the world.
+pub fn Game.wake_entities(mut game: Game) {
+    for (chunk, saved) in move game.chunks.take_arrivals() {
+        game.entities.archive.recorded.insert(chunk)
+        let _ = game.entities.archive.strangers.remove(chunk)
+        for tag in move saved {
+            if game.wake_entity(tag) is .None { game.entities.archive.strangers.push_entry(chunk, tag) }
+        }
+    }
+}
+
+/// Makes sure that the chunks whose entities changed are saved, when `all` or when their turn comes.
+pub fn Game.mark_entities_unsaved(mut game: Game, all: bool) {
+    for chunk in move std.mem.replace(mut game.entities.archive.emptied, []) { game.chunks.mark_unsaved(chunk) }
+    let is_time = all || game.time() % SAVE_ENTITIES_EVERY.to_i64() == 0
+    for chunk in game.entities.chunks() {
+        if is_time || !game.chunks.is_needed(chunk) { game.chunks.mark_unsaved(chunk) }
+    }
+    for chunk in game.entities.archive.strangers.keys() {
+        if !game.chunks.is_needed(chunk) { game.chunks.mark_unsaved(chunk) }
+    }
+}
+
+/// What to save with the chunk, or `.None` if it has no entities and never had any. Entities leave the
+/// world with their chunk, so if that `is_leaving` they are gone after this.
+pub fn Entities.to_save(mut entities: Entities, chunk: world.ChunkPos, is_leaving: bool) -> Option<Vec<nbt.Compound>> {
+    if is_leaving && entities.archive.refused.remove(chunk) is .Some(waiting) { return .Some(waiting) }
+    let saved: Vec<nbt.Compound> = []
+    for id in entities.in_chunk(chunk) {
+        let .Some(at) = entities.find(id) else { continue }
+        // Riders are saved with what they ride, wherever that is, and what carries one player with them.
+        if entities.list[at].vehicle is .Some(_) || entities.players_on(at) == 1 { continue }
+        // Animals bring their knots back themselves.
+        if !entities.list[at].kind.has(.Saved) {
+            if is_leaving { entities.take_along(at) }
+            continue
+        }
+        saved.push(entities.saved(at))
+        if is_leaving { entities.take_along(at) }
+    }
+    if entities.archive.strangers.get_cloned(chunk) is .Some(strangers) {
+        for stranger in move strangers { saved.push(stranger) }
+    }
+    let was_recorded = entities.archive.recorded.contains(chunk)
+    // Once there it stays, since the disk may still refuse an empty list.
+    if !saved.is_empty() { entities.archive.recorded.insert(chunk) }
+    if is_leaving {
+        let _ = entities.archive.strangers.remove(chunk)
+        let _ = entities.archive.recorded.remove(chunk)
+    }
+    if saved.is_empty() && !was_recorded { .None } else { .Some(saved) }
+}
+
+/// The disk refused these, and their chunk is not loaded any more. `to_save` gives them out again.
+pub fn Entities.keep_refused(mut entities: Entities, chunk: world.ChunkPos, move saved: Vec<nbt.Compound>) {
+    entities.archive.refused.insert(chunk, saved)
+}
+
+/// How many players ride an entity, directly or not.
+pub fn Entities.players_on(entities: Entities, at: u64) -> u64 {
+    let found: u64 = 0
+    for rider in entities.list[at].riders {
+        found += if entities.place_of(rider) is .Some(mob) { entities.players_on(mob) } else { 1 }
+    }
+    found
+}
+
+/// Has an entity leave the world with everyone who rides it.
+pub fn Entities.take_along(mut entities: Entities, at: u64) {
+    entities.list[at].gone = true
+    for rider in entities.list[at].riders.clone() {
+        if entities.place_of(rider) is .Some(mob) { entities.take_along(mob) }
+    }
+}
+
+/// An entity in the form in which it is saved.
+pub fn Entities.saved(entities: Entities, at: u64) -> nbt.Compound {
+    let entity = entities.list[at]
+    let out = entity.rest.clone()
+    let body = entity.body
+    out.insert("id", .String(entity.kind.name()))
+    out.insert("UUID", anvil.uuid_tag(entity.uuid))
+    out.insert("Pos", doubles(body.position))
+    out.insert("Motion", doubles(body.velocity))
+    out.insert("Rotation", .List([.Float(entity.rotation.yaw), .Float(entity.rotation.pitch)]))
+    out.insert("OnGround", nbt.Tag.from_bool(body.on_ground))
+    // Whoever still waits for the other end has not gone yet, and may try again when they are back.
+    let rest = if entity.passage.is_leaving { 0i32 } else { entity.passage.cooldown.to_i32() }
+    out.insert("PortalCooldown", .Int(rest))
+    if entity.name is .Some(name) { out.insert("CustomName", name.clone()) }
+    if !entity.cargo.is_empty() { out.insert("Items", save_slots(entity.cargo)) }
+    if !entity.tags.is_empty() { out.insert("Tags", .List([.String(tag.clone()) for tag in entity.tags.items()])) }
+    // Those that this server does not know wait in `rest`.
+    let riders: Vec<nbt.Tag> = []
+    if out.get_list_view("Passengers") is .Some(strangers) {
+        for i in 0..strangers.len { riders.push(strangers[i].clone()) }
+    }
+    for id in entity.riders {
+        if entities.find(id) is .Some(rider) { riders.push(.Compound(entities.saved(rider))) }
+    }
+    if !riders.is_empty() { out.insert("Passengers", .List(riders)) }
+    match entity.what {
+        .Item(item) => {
+            out.insert("Health", short(entity.health.to_i64()))
+            out.insert("Age", short(item.age.to_i64()))
+            out.insert("PickupDelay", short(item.pickup_delay.to_i64()))
+            out.insert("Item", .Compound(item.stack.to_nbt()))
+            let _ = out.remove("invulnerable_time")
+            if item.spared_until > entity.ticks { out.insert("invulnerable_time", .Int((item.spared_until - entity.ticks).to_i32())) }
+            if item.owner is .Some(owner) { out.insert("Owner", anvil.uuid_tag(owner)) }
+            if item.thrower is .Some(thrower) { out.insert("Thrower", anvil.uuid_tag(thrower)) }
+        }
+        .Experience(orb) => {
+            out.insert("Health", short(entity.health.to_i64()))
+            out.insert("Age", short(orb.age.to_i64()))
+            out.insert("Value", short(orb.value.to_i64()))
+            out.insert("Count", .Int(orb.count.to_i32()))
+        }
+        .Falling(block) => block.add_fields(mut out),
+        .Tnt(tnt) => {
+            out.insert("fuse", short(tnt.fuse.to_i64()))
+            if tnt.owner is .Some(owner) { out.insert("owner", anvil.uuid_tag(owner)) }
+        }
+        .Arrow(arrow) => arrow.add_fields(mut out),
+        .Thrown(thrown) => {
+            out.insert("Item", .Compound(thrown.stack.to_nbt()))
+            add_shooter_fields(mut out)
+        }
+        .Fireball(ball) => ball.add_fields(entity.kind, mut out),
+        .Rocket(rocket) => rocket.add_fields(mut out),
+        .Bullet(bullet) => bullet.add_fields(mut out),
+        .Spit(_) => add_shooter_fields(mut out),
+        .Cloud(cloud) => cloud.add_fields(mut out),
+        .ItemSpawner(spawner) => spawner.add_fields(mut out),
+        .Marker => (),
+        .Interaction(box) => box.add_fields(mut out),
+        .Display(display) => display.add_fields(mut out),
+        .Eye(eye) => out.insert("Item", .Compound(eye.stack.to_nbt())),
+        .Crystal(crystal) => crystal.add_fields(mut out),
+        .Boat(_) => (),
+        .Cart(cart) => cart.add_fields(entity.kind, mut out),
+        // Never saved.
+        .Bolt(_) | .Bobber(_) => (),
+        .Hanging(hanging) => hanging.add_fields(mut out),
+        .Stand(stand) => stand.add_fields(mut out),
+        .Knot(_) => (),
+        .Cushion(cushion) => cushion.add_fields(body.position, mut out),
+        .Fangs(fangs) => fangs.add_fields(mut out),
+        .Mob { slot } => {
+            entity.add_leash(mut out)
+            entities.mobs[slot].add_fields(entity.kind, mut out)
+            entities.mobs[slot].gear.add_fields(mut out)
+            if entities.dragon(entity.id) is .Some(nth) { entities.dragons[nth].add_fields(mut out) }
+            // They live, but are no mobs.
+            if is_mannequin(entity.kind) { for name in ["PersistenceRequired", "CanPickUpLoot", "drop_chances"] { let _ = out.remove(name) } }
+        }
+    }
+    out
+}
+
+priv fn Mob.add_fields(mob: Mob, kind: gamedata.EntityType, mut out: nbt.Compound) {
+    add_life_fields(mob.life, mut out)
+    out.insert("active_effects", effects_to_nbt(mob.effects))
+    out.insert("attributes", attributes_to_nbt(mob.attributes, kind))
+    add_icon(mob.icon, mut out)
+    out.insert("PersistenceRequired", nbt.Tag.from_bool(mob.persistent))
+    mob.add_pet_fields(kind, mut out)
+    if is_fox(kind) { mob.fox.add_fields(mut out) }
+    if is_bee(kind) { mob.bee.add_fields(mut out) }
+    if is_goat(kind) { mob.goat.add_fields(mut out) }
+    if is_rabbit(kind) { mob.rabbit.add_fields(mut out) }
+    if is_turtle(kind) { mob.turtle.add_fields(mut out) }
+    if is_armadillo(kind) { mob.curl.add_fields(mut out) }
+    if is_panda(kind) { mob.panda.add_fields(mut out) }
+    if is_sniffer(kind) { mob.nose.add_fields(mut out) }
+    if is_glow_squid(kind) { out.insert("DarkTicksRemaining", .Int(mob.dark.to_i32())) }
+    if is_mannequin(kind) { mob.mannequin.add_fields(mob.is_still, mut out) }
+    if is_frog(kind) { mob.frog.add_fields(mut out) }
+    if kind == gamedata.entity.TADPOLE { mob.tadpole.add_fields(mut out) }
+    if is_allay(kind) {
+        mob.allay.add_fields(mut out)
+        out.insert("listener", .Compound(mob.ear.to_nbt()))
+    }
+    if kind == gamedata.entity.WARDEN { mob.wrath.add_fields(mut out) }
+    if kind == gamedata.entity.WITHER { out.insert("Invul", .Int(mob.storm.growing.to_i32())) }
+    if is_dolphin(kind) { mob.fins.add_fields(mut out) }
+    if is_axolotl(kind) { mob.gills.add_fields(mut out) }
+    if is_nautilus(kind) { mob.add_nautilus_fields(kind, mut out) }
+    if fits_in_bucket(kind) { mob.fish.add_fields(kind, mut out) }
+    if is_pufferfish(kind) { out.insert("PuffState", .Int(mob.puff.state.to_i32())) }
+    if is_villager(kind) { mob.trade.add_fields(mut out) }
+    if kind == gamedata.entity.ZOMBIE_VILLAGER {
+        mob.shop.add_fields(mut out)
+        mob.cure.add_fields(mut out)
+    }
+    if kind == gamedata.entity.VILLAGER {
+        mob.shop.add_fields(mut out)
+        mob.routine.add_fields(mut out)
+        out.insert("FoodLevel", .Byte(std.num.clamp(mob.company.food, -128, 127).to_i8()))
+    }
+    if kind == gamedata.entity.WANDERING_TRADER { mob.shop.add_offers_field(mut out) }
+    mob.visit.add_fields(kind, mut out)
+    if is_led(kind) { mob.boost.add_fields(mut out) }
+    if stays_young(kind) {
+        out.insert("IsBaby", nbt.Tag.from_bool(mob.youth > 0))
+    } else if kind.category() is .Creature || is_dolphin(kind) || is_amphibian(kind) || is_squid(kind) || kind == gamedata.entity.HOGLIN || is_trader(kind) || is_sulfur_cube(kind) {
+        // There are no young frogs, so vanilla does not say how old they are. Tadpoles count the other way.
+        if !is_frog(kind) && kind != gamedata.entity.TADPOLE {
+            out.insert("Age", .Int(mob.parent_rest.to_i32() - mob.youth.to_i32()))
+            out.insert("ForcedAge", .Int(mob.fed.to_i32()))
+        }
+        out.insert("InLove", .Int(mob.love.to_i32()))
+        if mob.fed_by is .Some(player) { out.insert("LoveCause", anvil.uuid_tag(player)) }
+    }
+    if freezes_into(kind) is .Some(_) {
+        out.insert("FreezingTime", .Int(mob.cold.chill.under))
+        out.insert(changing_tag(kind), .Int(mob.cold.chill.left ?? -1))
+    }
+    if soaks_into(kind) is .Some(_) {
+        out.insert("InWaterTime", .Int(mob.soak.under))
+        out.insert("DrownedConversionTime", .Int(mob.soak.left ?? -1))
+    }
+    if is_tribal(kind) && kind != gamedata.entity.ZOGLIN {
+        out.insert("IsImmuneToZombification", nbt.Tag.from_bool(mob.mood.immune))
+        out.insert("TimeInOverworld", .Int(mob.mood.away.to_i32()))
+        if kind == gamedata.entity.HOGLIN { out.insert("CannotBeHunted", nbt.Tag.from_bool(mob.mood.spared)) }
+    }
+    if kind == gamedata.entity.PIGLIN {
+        out.insert("CannotHunt", nbt.Tag.from_bool(mob.mood.spared))
+    }
+    if kind == gamedata.entity.PIGLIN || is_trader(kind) || is_allay(kind) {
+        out.insert("Inventory", .List([.Compound(stack.to_nbt()) for stack in mob.pouch]))
+    }
+    if bears_grudges(kind) {
+        out.insert("anger_end_time", .Long(mob.grudge.until))
+        if mob.grudge.against is .Some(whom) { out.insert("angry_at", anvil.uuid_tag(whom)) }
+    }
+    if is_zombie(kind) { out.insert("CanBreakDoors", nbt.Tag.from_bool(mob.breach.breaks_doors)) }
+    if is_raider_kind(kind) {
+        mob.band.add_fields(mut out)
+        mob.muster.add_fields(mut out)
+    }
+    if casts_spells(kind) { out.insert("SpellTicks", .Int(mob.magic.left.to_i32())) }
+    if kind == gamedata.entity.VEX { mob.spirit.add_fields(mut out) }
+    if kind == gamedata.entity.RAVAGER { mob.rampage.add_fields(mut out) }
+    if mob.hates_all { out.insert("Johnny", nbt.Tag.from_bool(true)) }
+    if kind == gamedata.entity.CREEPER {
+        out.insert("powered", nbt.Tag.from_bool(mob.fuse.charged))
+        out.insert("ignited", nbt.Tag.from_bool(mob.fuse.lit))
+    }
+    if kind == gamedata.entity.CHICKEN && mob.laying > 0 { out.insert("EggLayTime", .Int(mob.laying.to_i32())) }
+    if kind == gamedata.entity.CHICKEN { out.insert("IsChickenJockey", nbt.Tag.from_bool(mob.bears_jockey)) }
+    if mob.haunt.carried is .Some(state) { out.insert("carriedBlockState", anvil.block_state_tag(state.id)) }
+    if mob.creak.home is .Some(home) { out.insert("home_pos", .IntArray([home.x, home.y, home.z])) }
+    if is_sulfur_cube(kind) { mob.cube.add_fields(mut out) }
+    if is_slime(kind) || is_sulfur_cube(kind) { out.insert("Size", .Int(mob.gait.size.to_i32() - 1)) }
+    if kind == gamedata.entity.BAT { out.insert("BatFlags", .Byte(if mob.gait.resting { 1 } else { 0 })) }
+    if kind == gamedata.entity.IRON_GOLEM { out.insert("PlayerCreated", nbt.Tag.from_bool(mob.built)) }
+    if kind == gamedata.entity.SNOW_GOLEM { out.insert("Pumpkin", nbt.Tag.from_bool(!mob.shorn)) }
+    if is_porter(kind) {
+        out.insert("weather_state", .String(RUST[mob.rust.to_u64()].clone()))
+        mob.porter.add_fields(mut out)
+    }
+    if kind == gamedata.entity.SHULKER {
+        out.insert("AttachFace", .Byte(mob.shell.face.index().to_i8()))
+        out.insert("Peek", .Byte(mob.shell.gape.to_i8()))
+        out.insert("Color", .Byte(mob.shell.color.to_i8()))
+    }
+    if kind == gamedata.entity.PHANTOM {
+        out.insert("size", .Int(mob.flight.size.to_i32()))
+        if mob.flight.anchor is .Some(at) { out.insert("anchor_pos", .IntArray([at.x, at.y, at.z])) }
+    }
+    if kind == gamedata.entity.ENDERMITE { out.insert("Lifetime", .Int(mob.vermin.lived.to_i32())) }
+    if kind == gamedata.entity.MOOSHROOM { mob.add_mooshroom_fields(mut out) }
+    if kind == gamedata.entity.BOGGED { out.insert("sheared", nbt.Tag.from_bool(mob.shorn)) }
+    if kind == gamedata.entity.SHEEP {
+        out.insert("Color", .Byte(mob.color.to_i8()))
+        out.insert("Sheared", nbt.Tag.from_bool(mob.shorn))
+    }
+}
+
+/// Adds health, breath, fire and fall, which players and mobs save alike.
+pub fn add_life_fields(life: combat.Life, mut out: nbt.Compound) {
+    out.insert("Health", .Float(life.health))
+    out.insert("AbsorptionAmount", .Float(life.absorption))
+    out.insert("DeathTime", short(life.dead_for.to_i64()))
+    out.insert("Air", short(life.air.to_i64()))
+    out.insert("Fire", short(life.burning.to_i64()))
+    out.insert("fall_distance", .Double(life.fallen))
+    // It may have been frozen in the save that this one starts from.
+    if life.frost > 0 { out.insert("TicksFrozen", .Int(life.frost)) } else { let _ = out.remove("TicksFrozen") }
+}
+
+/// Reads what `add_life_fields` wrote. Leaves alone what is missing or makes no sense.
+pub fn restore_life(mut life: combat.Life, saved: nbt.Compound) {
+    if saved_number(saved, "Health", 0.0, life.most_health.to_f64()) is .Some(health) { life.health = health.to_f32() }
+    if saved_number(saved, "AbsorptionAmount", 0.0, 2048.0) is .Some(extra) { life.absorption = extra.to_f32() }
+    if saved_number(saved, "DeathTime", 0.0, DYING_TIME.to_f64()) is .Some(ticks) { life.dead_for = ticks.to_u32() }
+    if saved_number(saved, "Air", -20.0, combat.FULL_AIR.to_f64()) is .Some(air) { life.air = air.to_i32() }
+    if saved_number(saved, "Fire", -32768.0, 32767.0) is .Some(ticks) { life.burning = ticks.to_i32() }
+    if saved_number(saved, "fall_distance", 0.0, 1.0e6) is .Some(blocks) { life.fallen = blocks }
+    if saved_number(saved, "TicksFrozen", 0.0, combat.FROZEN.to_f64()) is .Some(ticks) { life.frost = ticks.to_i32() }
+}
+
+/// A saved number, moved into the range if it lies outside, or `.None` if it is none at all.
+pub fn saved_number(saved: nbt.Compound, name: str, least: f64, most: f64) -> Option<f64> {
+    let .Some(value) = saved.get_f64(name) else { return .None }
+    if value.is_nan() { return .None }
+    .Some(value.clamp(least, most))
+}
+
+priv fn short(value: i64) -> nbt.Tag { .Short(std.num.clamp(value, -0x8000, 0x7FFF).to_i16()) }
+
+pub fn doubles(v: world.Vec3) -> nbt.Tag { .List([.Double(v.x), .Double(v.y), .Double(v.z)]) }
+
+/// How many may sit on top of each other in a save.
+priv const TALLEST_TOWER: u32 = 16
+
+/// Puts a saved entity in the world with everyone who rides it, unless this server does not know its
+/// kind or the save makes no sense. Answers its id. `below` counts what it rides itself.
+pub fn Game.wake_entity(mut game: Game, saved: nbt.Compound, below: u32 = 0) -> Option<u32> {
+    let id = game.wake_alone(saved)?
+    let .Some(tags) = saved.get_list_view("Passengers") else { return .Some(id) }
+    // Those that this server does not know go back into the save as they were.
+    let strangers: Vec<nbt.Tag> = []
+    for i in 0..tags.len {
+        let rider: Option<u32> = if tags[i] is .Compound(fields) && below < TALLEST_TOWER {
+            // Commands leave out where they are, which is in their seat.
+            let whole = fields.clone()
+            if whole.get_view("Pos") is .None && saved.get_view("Pos") is .Some(pos) { whole.insert("Pos", pos.to_owned()) }
+            game.wake_entity(whole, below + 1)
+        } else {
+            .None
+        }
+        if rider is .Some(known) { game.mount(known, id) } else { strangers.push(tags[i].clone()) }
+    }
+    let .Some(at) = game.entities.find(id) else { return .Some(id) }
+    let _ = game.entities.list[at].rest.remove("Passengers")
+    if !strangers.is_empty() { game.entities.list[at].rest.insert("Passengers", .List(strangers)) }
+    .Some(id)
+}
+
+priv fn Game.wake_alone(mut game: Game, saved: nbt.Compound) -> Option<u32> {
+    let kind = gamedata.EntityType.from_name(command.full_name(saved.get_str_view("id")?.to_owned()))?
+    let position = vector(saved, "Pos")?
+    let far = 3.0e7
+    if position.x.abs() > far || position.z.abs() > far || position.y.abs() > far { return .None }
+    let id = if thing_from(kind, saved) is .Some(thing) {
+        game.add_entity(kind, position, physics.ZERO, thing)
+    } else if is_hanging(kind) {
+        game.hang(kind, Hanging.from_nbt(kind, position, saved)?)
+    } else if kind == gamedata.entity.LEASH_KNOT {
+        game.add_knot(position.block())
+    } else if kind == gamedata.entity.LIGHTNING_BOLT {
+        game.spawn_bolt(position)
+    } else if kind == gamedata.entity.ARMOR_STAND {
+        game.add_stand(position, 0.0, Stand.from_nbt(saved))
+    } else {
+        if kind == gamedata.entity.ITEM || kind == gamedata.entity.FALLING_BLOCK { return .None }
+        game.spawn_mob(kind, position, childhood_left(kind, saved) > 0)?
+    }
+    let at = game.entities.find(id)?
+    game.entities.list[at].restore(saved)
+    game.entities.straighten(at)
+    if game.entities.list[at].what is .Mob { slot } {
+        if is_slime(kind) || is_sulfur_cube(kind) { game.entities.mobs[slot].resize(kind, saved_size(saved)) }
+        game.entities.list[at].leash = Leash.from_nbt(saved)
+        game.entities.mobs[slot].restore(kind, saved)
+        game.entities.list[at].body.step_height = game.entities.mobs[slot].traits.step_height
+        game.fit_body(Me { at, slot })
+        // Camels that lie are lower.
+        if is_camel(kind) { game.fit_body(Me { at, slot }) }
+    }
+    if game.entities.dragon(id) is .Some(nth) { game.entities.dragons[nth].restore(saved) }
+    game.resolve_display(id, saved, position)
+    .Some(id)
+}
+
+priv fn is_for_operators(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.FALLING_BLOCK || kind == gamedata.entity.COMMAND_BLOCK_MINECART
+        || kind == gamedata.entity.SPAWNER_MINECART
+}
+
+/// Changes an entity that an item just put in the world as the item's `entity_data` says. Answers the
+/// entity's id, which is a new one if anything changed. `who` used the item, if a player did: only
+/// operators may shape what can run commands or make any block or mob.
+pub fn Game.shape_entity(mut game: Game, id: u32, stack: items.ItemStack, who: Option<u64> = .None) -> u32 {
+    let .Some(.EntityData { kind, data }) = stack.components.get_view(gamedata.component.ENTITY_DATA) else { return id }
+    let .Some(at) = game.entities.find(id) else { return id }
+    if game.entities.list[at].kind.id != kind { return id }
+    if is_for_operators(game.entities.list[at].kind) {
+        let .Some(who) = who else { return id }
+        if !game.access.is_operator(game.players[who].profile.id) { return id }
+    }
+    let saved = game.entities.saved(at)
+    saved.merge(data)
+    // An item brings nobody along to ride its entity.
+    let _ = saved.remove("Passengers")
+    // Two entities from one item must not pass for the same.
+    saved.insert("UUID", anvil.uuid_tag(game.entities.list[at].uuid))
+    // What came along with the entity, such as the chicken of a small zombie, stays with it.
+    let vehicle = game.entities.list[at].vehicle
+    let riders = game.entities.list[at].riders.clone()
+    let .Some(shaped) = game.wake_entity(saved) else { return id }
+    game.remove_entity(id)
+    if vehicle is .Some(below) { game.mount(shaped, below) }
+    for rider in riders { game.mount(rider, shaped) }
+    shaped
+}
+
+/// An item in the save of an entity that shows it. The save may come from an item of a player, so this
+/// leaves out what has text that clients could not read.
+pub fn shown_stack(saved: nbt.Compound) -> Option<items.ItemStack> {
+    let .Some(stack) = items.ItemStack.from_nbt(saved) else { return .None }
+    protocol.clean_stack(stack)
+}
+
+/// What a saved entity is, unless it is a mob or makes no sense.
+pub fn thing_from(kind: gamedata.EntityType, saved: nbt.Compound) -> Option<What> {
+    if kind == gamedata.entity.ITEM {
+        return .Some(.Item(DroppedItem {
+            stack: items.ItemStack.from_nbt(saved.get_compound_view("Item")?)?
+            pickup_delay: (saved_number(saved, "PickupDelay", 0.0, 32767.0) ?? 0.0).to_u32()
+            age: (saved_number(saved, "Age", -32768.0, 32767.0) ?? 0.0).to_i32()
+            owner: saved_uuid(saved, "Owner")
+            thrower: saved_uuid(saved, "Thrower")
+            spared_until: (saved_number(saved, "invulnerable_time", 0.0, 1.0e9) ?? 0.0).to_u32()
+        }))
+    }
+    if kind == gamedata.entity.EXPERIENCE_ORB {
+        return .Some(.Experience(Orb {
+            value: (saved_number(saved, "Value", 0.0, 32767.0) ?? 0.0).to_u32()
+            count: (saved_number(saved, "Count", 1.0, 1.0e6) ?? 1.0).to_u32()
+            age: (saved_number(saved, "Age", 0.0, 32767.0) ?? 0.0).to_u32()
+        }))
+    }
+    if kind == gamedata.entity.FALLING_BLOCK { return .Some(.Falling(FallingBlock.from_nbt(saved))) }
+    if kind == gamedata.entity.TNT {
+        let fuse = (saved_number(saved, "fuse", 0.0, 32767.0) ?? TNT_FUSE.to_f64()).to_i32()
+        return .Some(.Tnt(PrimedTnt { fuse, owner: saved_uuid(saved, "owner") }))
+    }
+    if kind == gamedata.entity.ARROW || kind == gamedata.entity.SPECTRAL_ARROW || kind == gamedata.entity.TRIDENT {
+        return .Some(.Arrow(Arrow.from_nbt(saved, kind)))
+    }
+    if kind == gamedata.entity.AREA_EFFECT_CLOUD { return .Some(.Cloud(Cloud.from_nbt(saved))) }
+    if is_fireball(kind) { return .Some(.Fireball(Fireball.from_nbt(saved))) }
+    if kind == gamedata.entity.FIREWORK_ROCKET { return .Some(.Rocket(Rocket.from_nbt(saved))) }
+    if kind == gamedata.entity.SHULKER_BULLET { return .Some(.Bullet(Bullet.from_nbt(saved))) }
+    if kind == gamedata.entity.EVOKER_FANGS { return .Some(.Fangs(Fangs.from_nbt(saved))) }
+    if kind == gamedata.entity.EYE_OF_ENDER { return .Some(.Eye(Eye.from_nbt(saved))) }
+    if kind == gamedata.entity.OMINOUS_ITEM_SPAWNER { return .Some(.ItemSpawner(ItemSpawner.from_nbt(saved))) }
+    if kind == gamedata.entity.MARKER { return .Some(.Marker) }
+    if kind == gamedata.entity.INTERACTION { return .Some(.Interaction(Interaction.from_nbt(saved))) }
+    if is_display(kind) { return .Some(.Display(Display.from_nbt(kind, saved))) }
+    if kind == gamedata.entity.END_CRYSTAL { return .Some(.Crystal(Crystal.from_nbt(saved))) }
+    if is_cart(kind) { return .Some(.Cart(Cart.from_nbt(saved))) }
+    if is_boat(kind) { return .Some(.Boat(Boat {})) }
+    if kind == gamedata.entity.CUSHION { return .Some(.Cushion(Cushion.from_nbt(saved))) }
+    if kind == gamedata.entity.LLAMA_SPIT {
+        return .Some(.Spit(Spit { shooter: Shooter { id: .None, is_past: true } }))
+    }
+    .Some(.Thrown(Thrown.from_nbt(kind, saved)?))
+}
+
+/// For how many ticks a saved mob stays young. 0 if it is grown, as fish, mannequins and zombie nautiluses always are.
+priv fn childhood_left(kind: gamedata.EntityType, saved: nbt.Compound) -> u32 {
+    if is_fish(kind) || is_mannequin(kind) || kind == gamedata.entity.ZOMBIE_NAUTILUS { return 0 }
+    let age = saved_number(saved, "Age", -1.0e6, 0.0) ?? 0.0
+    if age < 0.0 { (-age).to_u32() } else if saved.get_bool("IsBaby") ?? false { childhood_of(kind) } else { 0 }
+}
+
+/// Gives an entity other data, as if it had been saved with it. It stays who and what it is. Fields
+/// that are missing go back to what a new one has.
+pub fn Game.reload_entity(mut game: Game, id: u32, saved: nbt.Compound) {
+    let .Some(at) = game.entities.find(id) else { return }
+    let Entity { kind, uuid, rotation, .. } = game.entities.list[at]
+    let thing = thing_from(kind, saved)
+    // An item on the ground that is no item any more is gone.
+    if kind == gamedata.entity.ITEM && thing is .None {
+        game.remove_entity(id)
+        return
+    }
+    if vector(saved, "Pos") is .Some(to) {
+        let place = in_bounds(to)
+        if place != game.entities.list[at].body.position { game.move_entity(id, place, rotation) }
+    }
+    if thing is .Some(it) {
+        // Saves do not name the player who shot it.
+        let shooter = game.shooter_of(at)
+        game.entities.list[at].what = it.edited(saved, game.entities.list[at].what)
+        game.entities.list[at].health = THING_HEALTH
+        if shooter is .Some(who) { game.entities.list[at].remember(who) }
+    }
+    if is_hanging(kind) && Hanging.from_nbt(kind, game.entities.list[at].body.position, saved) is .Some(hanging) {
+        game.entities.list[at].what = .Hanging(hanging)
+    }
+    if kind == gamedata.entity.ARMOR_STAND {
+        let stand = Stand.from_nbt(saved)
+        let scale = stand.scale()
+        game.entities.list[at].what = .Stand(stand)
+        game.entities.list[at].fit_stand()
+        game.show_size(game.entities.list[at].id, scale)
+    }
+    game.entities.list[at].name = .None
+    game.entities.list[at].tags = Set.new()
+    game.entities.list[at].body.velocity = physics.ZERO
+    // Those who ride it stay, whatever the data says. The rest are the ones that this server does not know.
+    let strangers = game.entities.list[at].rest.remove("Passengers")
+    game.entities.list[at].restore(saved)
+    let _ = game.entities.list[at].rest.remove("Passengers")
+    if strangers is .Some(them) { game.entities.list[at].rest.insert("Passengers", them) }
+    game.entities.list[at].uuid = uuid
+    game.entities.straighten(at)
+    game.entities.list[at].needs_sync = true
+    game.entities.list[at].changed = true
+    game.entities.list[at].is_edited = true
+    game.resolve_display(id, saved, game.entities.list[at].body.position)
+    if game.mob_at(at) is .Some(me) {
+        let life = game.entities.mobs[me.slot].life
+        // What its attributes made of it starts over too.
+        if game.entities.species[kind.id.to_u64()].traits is .Some(usual) { game.entities.mobs[me.slot].traits = usual }
+        if is_slime(kind) || is_sulfur_cube(kind) { game.entities.mobs[me.slot].resize(kind, saved_size(saved)) }
+        game.entities.mobs[me.slot].life = combat.Life {
+            protection: life.protection, last_hit: life.last_hit
+            ..combat.Life.new(game.entities.mobs[me.slot].life.most_health)
+        }
+        game.entities.mobs[me.slot].youth = childhood_left(kind, saved)
+        game.entities.mobs[me.slot].parent_rest = 0
+        game.entities.mobs[me.slot].restore(kind, saved)
+        game.entities.list[at].body.step_height = game.traits(me).step_height
+        if saved.get_f64("Health") is .None {
+            game.entities.mobs[me.slot].life.health = game.entities.mobs[me.slot].life.most_health
+        }
+        game.fit_body(me)
+    }
+}
+
+priv fn Entity.restore(mut entity: Entity, saved: nbt.Compound) {
+    if vector(saved, "Motion") is .Some(motion) {
+        entity.body.velocity = world.Vec3 {
+            x: if motion.x.abs() > FASTEST { 0.0 } else { motion.x }
+            y: if motion.y.abs() > FASTEST { 0.0 } else { motion.y }
+            z: if motion.z.abs() > FASTEST { 0.0 } else { motion.z }
+        }
+    }
+    if saved.get_list_view("Rotation") is .Some(turn) && turn.len == 2 {
+        let yaw = turn[0].as_f64() ?? 0.0
+        let pitch = turn[1].as_f64() ?? 0.0
+        if yaw.is_finite() && pitch.is_finite() {
+            entity.rotation = world.Rotation { yaw: yaw.to_f32(), pitch: pitch.clamp(-90.0, 90.0).to_f32() }
+            entity.head_yaw = entity.rotation.yaw
+        }
+    }
+    if saved_uuid(saved, "UUID") is .Some(uuid) { entity.uuid = uuid }
+    entity.is_weightless = saved.get_bool("NoGravity") ?? false
+    entity.is_silent = saved.get_bool("Silent") ?? false
+    entity.body.on_ground = saved.get_bool("OnGround") ?? false
+    entity.passage.cooldown = (saved_number(saved, "PortalCooldown", 0.0, 300.0) ?? 0.0).to_u32()
+    if !(entity.what is .Mob { .. }) && saved_number(saved, "Health", 0.0, 5.0) is .Some(health) { entity.health = health.to_f32() }
+    // It may come from an item of a player, and clients leave over text that they cannot read.
+    if saved.get_view("CustomName") is .Some(name) { entity.name = protocol.read_markup(name, { _ => false }) }
+    for tag in saved.get_list_view("Tags") ?? [] {
+        if tag is .String(word) { entity.tags.insert(word.clone()) }
+    }
+    entity.rest = saved.clone()
+    entity.keep_own_data(saved)
+    entity.load_cargo()
+    entity.fit_interaction()
+}
+
+/// Any entity may carry data of a map's maker, which can also come as text.
+priv fn Entity.keep_own_data(mut entity: Entity, saved: nbt.Compound) {
+    let .Some(given) = saved.get_view("data") else { return }
+    if given is .Compound(fields) && !fields.is_empty() { return }
+    let _ = entity.rest.remove("data")
+    let .String(text) = given else { return }
+    let read = nbt.read_snbt(text) catch { nbt.SyntaxError { .. } => return }
+    if read.1 == text.len() && read.0 is .Compound(fields) && !fields.is_empty() { entity.rest.insert("data", read.0) }
+}
+
+priv fn Mob.restore(mut mob: Mob, kind: gamedata.EntityType, saved: nbt.Compound) {
+    mob.effects = effects_from_nbt(saved)
+    mob.gear = Gear.from_nbt(saved)
+    if saved_face(saved, "AttachFace") is .Some(face) { mob.shell.face = face }
+    mob.shell.gape = (saved_number(saved, "Peek", 0.0, 100.0) ?? 0.0).to_u8()
+    mob.shell.color = (saved_number(saved, "Color", 0.0, 16.0) ?? 16.0).to_u8()
+    if kind == gamedata.entity.PHANTOM {
+        mob.grow_phantom((saved_number(saved, "size", 0.0, 64.0) ?? 0.0).to_u8())
+        mob.flight.anchor = if saved.get_ints_view("anchor_pos") is .Some(at) && at.len == 3 {
+            .Some(world.BlockPos { x: at[0], y: at[1], z: at[2] })
+        } else {
+            .None
+        }
+    }
+    mob.vermin.lived = (saved_number(saved, "Lifetime", 0.0, 2400.0) ?? 0.0).to_u32()
+    mob.restore_pet(kind, saved)
+    if is_fox(kind) { mob.fox.restore(saved) }
+    if is_bee(kind) { mob.bee.restore(saved) }
+    if is_goat(kind) { mob.goat = Goat.from_nbt(saved) }
+    if is_rabbit(kind) { mob.rabbit = Rabbit.from_nbt(saved) }
+    if is_turtle(kind) { mob.turtle = Turtle.from_nbt(saved, mob.turtle.home) }
+    if is_armadillo(kind) { mob.curl = Curl.from_nbt(saved, mob.curl) }
+    if is_panda(kind) { mob.panda = Panda.from_nbt(saved) }
+    if is_sniffer(kind) { mob.nose = Nose.from_nbt(saved) }
+    mob.dark = (saved_number(saved, "DarkTicksRemaining", 0.0, 1.0e6) ?? 0.0).to_u32()
+    if is_frog(kind) { mob.frog = Frog.from_nbt(saved) }
+    if kind == gamedata.entity.TADPOLE { mob.tadpole = Tadpole.from_nbt(saved) }
+    if is_allay(kind) {
+        mob.allay = Allay.from_nbt(saved)
+        if saved.get_compound_view("listener") is .Some(listener) { mob.ear = vibrations.Ear.from_nbt(listener) }
+    }
+    if kind == gamedata.entity.WARDEN { mob.wrath = Wrath.from_nbt(saved, mob.wrath.now) }
+    mob.storm.growing = (saved_number(saved, "Invul", 0.0, 1.0e6) ?? 0.0).to_u32()
+    if Trade.from_nbt(saved) is .Some(trade) { mob.trade = trade }
+    if kind == gamedata.entity.ZOMBIE_VILLAGER {
+        mob.shop = Shop.from_nbt(saved)
+        mob.cure = Cure.from_nbt(saved)
+    }
+    if kind == gamedata.entity.VILLAGER {
+        mob.shop = Shop.from_nbt(saved)
+        mob.routine = Routine.from_nbt(saved)
+        mob.company.food = (saved_number(saved, "FoodLevel", -128.0, 127.0) ?? 0.0).to_i32()
+    }
+    if kind == gamedata.entity.WANDERING_TRADER { mob.shop = Shop.from_nbt(saved) }
+    mob.visit = Visit.from_nbt(saved, kind)
+    if is_led(kind) { mob.boost = Boost.from_nbt(saved) }
+    mob.attributes = attributes_from_nbt(saved, kind)
+    mob.icon = icon_from_nbt(saved)
+    let usual = mob.traits
+    mob.arm_rabbit()
+    mob.retune(kind, usual)
+    mob.life.most_health = mob.attribute(gamedata.attribute.MAX_HEALTH, mob.traits.most_health).to_f32()
+    restore_life(mut mob.life, saved)
+    if is_dolphin(kind) { mob.restore_dolphin(saved) }
+    if is_axolotl(kind) { mob.restore_axolotl(saved) }
+    if is_nautilus(kind) { mob.restore_nautilus(kind, saved) }
+    if fits_in_bucket(kind) { mob.fish = Fish.from_nbt(kind, saved) }
+    if is_sulfur_cube(kind) { mob.cube = SulfurCube.from_nbt(saved) }
+    if is_pufferfish(kind) { mob.puff = Puff.from_nbt(saved) }
+    mob.persistent = saved.get_bool("PersistenceRequired") ?? false
+    mob.is_still = saved.get_bool(if is_mannequin(kind) { "immovable" } else { "NoAI" }) ?? false
+    if is_mannequin(kind) {
+        mob.mannequin.restore(saved)
+        mob.gear.takes = false
+    }
+    mob.soak = Soak.from_nbt(saved, "InWaterTime", "DrownedConversionTime")
+    mob.cold.chill = Soak.from_nbt(saved, "FreezingTime", changing_tag(kind))
+    mob.breach.breaks_doors = is_zombie(kind) && kind != gamedata.entity.DROWNED && (saved.get_bool("CanBreakDoors") ?? false)
+    if is_raider_kind(kind) {
+        mob.band = Band.from_nbt(saved)
+        mob.muster = Muster.from_nbt(saved)
+    }
+    mob.magic.left = (saved_number(saved, "SpellTicks", 0.0, 1.0e6) ?? 0.0).to_u32()
+    if kind == gamedata.entity.VEX { mob.spirit = Spirit.from_nbt(saved) }
+    if kind == gamedata.entity.RAVAGER { mob.rampage = Rampage.from_nbt(saved) }
+    mob.hates_all = saved.get_bool("Johnny") ?? false
+    mob.fuse.charged = saved.get_bool("powered") ?? false
+    mob.fuse.lit = saved.get_bool("ignited") ?? false
+    if kind != gamedata.entity.TADPOLE && !is_frog(kind) && saved_number(saved, "Age", -1.0e6, 1.0e6) is .Some(age) {
+        if age < 0.0 && mob.youth > 0 { mob.youth = (-age).to_u32() }
+        if age > 0.0 && mob.youth == 0 { mob.parent_rest = age.to_u32() }
+    }
+    mob.fed = (saved_number(saved, "ForcedAge", 0.0, 1.0e6) ?? 0.0).to_u32()
+    mob.love = (saved_number(saved, "InLove", 0.0, 1.0e6) ?? 0.0).to_u32()
+    mob.fed_by = saved_uuid(saved, "LoveCause")
+    mob.laying = (saved_number(saved, "EggLayTime", 0.0, 1.0e6) ?? 0.0).to_u32()
+    mob.bears_jockey = kind == gamedata.entity.CHICKEN && (saved.get_bool("IsChickenJockey") ?? false)
+    mob.shorn = saved.get_bool("Sheared") ?? !(saved.get_bool("Pumpkin") ?? true)
+    mob.gait.resting = (saved_number(saved, "BatFlags", 0.0, 255.0) ?? 0.0) == 1.0
+    mob.mood.immune = saved.get_bool("IsImmuneToZombification") ?? false
+    mob.mood.away = (saved_number(saved, "TimeInOverworld", 0.0, 1.0e6) ?? 0.0).to_u32()
+    mob.mood.spared = (saved.get_bool("CannotHunt") ?? false) || (saved.get_bool("CannotBeHunted") ?? false)
+    mob.pouch.clear()
+    for tag in saved.get_list_view("Inventory") ?? [] {
+        if tag is .Compound(fields) && mob.pouch.len() < POUCH_SLOTS && items.ItemStack.from_nbt(fields) is .Some(stack) { mob.pouch.push(stack) }
+    }
+    mob.grudge.against = saved_uuid(saved, "angry_at")
+    mob.grudge.until = saved.get_i64("anger_end_time") ?? 0
+    mob.built = saved.get_bool("PlayerCreated") ?? false
+    if saved.get_view("carriedBlockState") is .Some(tag) {
+        let known: Option<u16> = try anvil.block_state_from_tag(tag)
+        if known is .Some(id) && id != world.AIR.id { mob.haunt.carried = .Some(world.BlockState { id }) }
+    }
+    // Others call the middle of where they stay that.
+    if kind == gamedata.entity.CREAKING { mob.creak.home = block_in(saved, "home_pos") }
+    if saved.get_str_view("weather_state") is .Some(stage) {
+        for i in 0..RUST.len { if RUST[i] == stage { mob.set_rust(i.to_u8()) } }
+    }
+    if is_porter(kind) { mob.porter.restore(saved) }
+    // Without a color it is white, not one that this server drew.
+    mob.color = (saved_number(saved, "Color", 0.0, 15.0) ?? 0.0).to_u8()
+    // These have names of their own for their colors and for what shears took.
+    if kind == gamedata.entity.MOOSHROOM { mob.restore_mooshroom(saved) }
+    if kind == gamedata.entity.BOGGED { mob.shorn = saved.get_bool("sheared") ?? false }
+}
+
+pub fn saved_uuid(saved: nbt.Compound, name: str) -> Option<std.Uuid> {
+    uuid_in(saved.get_view(name)?)
+}
+
+pub fn uuid_in(tag: nbt.Tag) -> Option<std.Uuid> {
+    let parts = tag.as_ints_view()?
+    if parts.len != 4 { return .None }
+    .Some(std.Uuid { hi: join_ints(parts[0], parts[1]), lo: join_ints(parts[2], parts[3]) })
+}
+
+/// A saved block position, unless no world reaches that far.
+pub fn block_in(saved: nbt.Compound, name: str) -> Option<world.BlockPos> {
+    let parts = saved.get_ints_view(name)?
+    if parts.len != 3 { return .None }
+    let pos = world.BlockPos { x: parts[0], y: parts[1], z: parts[2] }
+    let most: i32 = 30_000_000
+    if pos.x.abs() > most || pos.z.abs() > most || pos.y.abs() > 20_000_000 { .None } else { .Some(pos) }
+}
+
+priv fn join_ints(high: i32, low: i32) -> u64 { high.to_u32().to_u64() << 32 | low.to_u32().to_u64() }
+
+pub fn vector(saved: nbt.Compound, name: str) -> Option<world.Vec3> {
+    let .Some(tags) = saved.get_list_view(name) else { return .None }
+    if tags.len != 3 { return .None }
+    let x = tags[0].as_f64() ?? std.f64.NAN
+    let y = tags[1].as_f64() ?? std.f64.NAN
+    let z = tags[2].as_f64() ?? std.f64.NAN
+    if x.is_finite() && y.is_finite() && z.is_finite() { .Some(world.Vec3 { x, y, z }) } else { .None }
+}

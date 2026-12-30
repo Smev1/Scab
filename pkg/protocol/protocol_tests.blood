@@ -1,0 +1,391 @@
+/// Expected bytes marked "captured" are what Mojang's 26.4.1 server sent, or accepted from a client.
+namespace protocol
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(text) catch { _ => assert false }
+    out
+}
+
+/// The packets in `out`, one hex string each, without their lengths.
+priv fn bodies(out: Packets, compressed: bool = false) -> Vec<str> fails { Error } {
+    let frames = FrameDecoder.new(MAX_FRAME)
+    if compressed { frames.enable_compression() }
+    frames.feed(out.wire_view())
+    let packet: Vec<u8> = []
+    let found: Vec<str> = []
+    while frames.next(mut packet)? {
+        let text: Vec<u8> = []
+        for b in packet { text.push_hex(b.to_u64(), 2, .Lower) }
+        let digits = text.to_str() catch { _ => assert false }
+        found.push(digits)
+    }
+    found
+}
+
+test "handshake names the protocol, address and intent" {
+    let intention = decode_handshake(hex("008b06096c6f63616c686f737463dd02"))?
+    assert intention.protocol == VERSION
+    assert intention.host == "localhost"
+    assert intention.port == 25565
+    assert intention.next is .Login
+}
+
+test "login hello checks the name" {
+    // Captured: the server accepted this one.
+    let packet = decode_login(hex("0005416c69636510920508d5d83eed93d292f193afe7d7"))?
+    assert packet is .Hello { name, .. } && name == "Alice"
+    let space = catch_error(hex("000341204200000000000000000000000000000000"))
+    assert space is .Some(.BadValue)
+    let long = catch_error(hex("00114141414141414141414141414141414141"))
+    assert long is .Some(.TooLong { len: 17, max: 16 })
+}
+
+priv fn catch_error(packet: [u8]) -> Option<Error> {
+    let _ = decode_login(packet) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn play_error(packet: [u8]) -> Option<Error> {
+    let _ = decode_play(packet) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn next_error(mut frames: FrameDecoder) -> Option<Error> {
+    let packet: Vec<u8> = []
+    let _ = frames.next(mut packet) catch { e => return .Some(e) }
+    .None
+}
+
+test "offline ids match vanilla" {
+    // Captured.
+    assert offline_id("Alice") == std.Uuid { hi: 0x10920508d5d83eed, lo: 0x93d292f193afe7d7 }
+}
+
+test "login_finished matches the official server" {
+    let out = Packets.new()
+    let profile = Profile { id: offline_id("Alice"), name: "Alice", properties: [] }
+    let session = std.Uuid { hi: 0x38d8895af97b4aec, lo: 0xbf82fea6dc6fcd83 }
+    out.setup_compression(256)
+    out.login_finished(profile, session, encrypted: false, compressed: true)
+    out.brand("vanilla")
+    out.enable_vanilla_features()
+    out.offer_core_pack()
+    out.finish_configuration()
+    // Captured.
+    assert bodies(out)? == [
+        "038002"
+        "0210920508d5d83eed93d292f193afe7d705416c6963650038d8895af97b4aecbf82fea6dc6fcd8302"
+        "010f6d696e6563726166743a6272616e640776616e696c6c61"
+        "0d01116d696e6563726166743a76616e696c6c61"
+        "0f01096d696e65637261667404636f72650632362e342e31"
+        "03"
+    ]
+}
+
+test "frames arrive whole however the network splits them" {
+    let out = Packets.new()
+    out.status_pong(7)
+    out.status_pong(8)
+    let frames = FrameDecoder.new(100)
+    let packet: Vec<u8> = []
+    let seen: Vec<StatusPacket> = []
+    for byte in out.wire_view() {
+        frames.feed([byte])
+        while frames.next(mut packet)? { seen.push(decode_status(packet)?) }
+    }
+    assert seen == [.Ping(7), .Ping(8)]
+}
+
+test "compressed frames hold small packets as they are and shrink large ones" {
+    let out = Packets.new(.Some(64))
+    let long = "a".repeat(5000)
+    out.brand("x")
+    out.brand(long)
+    assert out.len() < 200
+    let found = bodies(out, true)?
+    assert found.len() == 2
+    assert found[1].len() == 2 * (1 + 16 + 2 + 5000)
+}
+
+test "frames refuse sizes that would cost the server memory" {
+    let frames = FrameDecoder.new(100)
+    frames.feed([101])
+    assert next_error(mut frames) is .Some(.TooLong { len: 101, max: 100 })
+
+    // A frame that claims to inflate to 100 bytes and holds 1,000.
+    let bomb: Vec<u8> = [100]
+    let _ = std.compress.deflate.deflate_zlib_into(Vec.filled(1000, 0u8), mut bomb)
+    let inflating = FrameDecoder.new(100)
+    inflating.enable_compression()
+    inflating.feed([bomb.len().to_u8()])
+    inflating.feed(bomb)
+    assert next_error(mut inflating) is .Some(.BadCompression)
+}
+
+/// Whether a place is what it was before it was squeezed into six bytes.
+priv fn is_near(at: world.Vec3, x: f64, y: f64, z: f64) -> bool {
+    (at.x - x).abs() < 0.001 && (at.y - y).abs() < 0.001 && (at.z - z).abs() < 0.001
+}
+
+test "a right click on an entity is read whatever scale its place has" {
+    // From Mojang's encoder, with a place near the entity's feet, one farther off, and none.
+    assert decode_play(hex("1aac0201fa3f6ccd8cca01"))? is .Interact { entity, hand, at } && entity == 300 && hand is .Off
+        && is_near(at, 0.25, 1.1, -0.3)
+    assert decode_play(hex("1a07008ed97c291c270200"))? is .Interact { entity, hand, at } && entity == 7 && hand is .Main
+        && is_near(at, 9.25, 1.1, -0.3)
+    assert decode_play(hex("1a07000000"))? is .Interact { entity, hand, at } && entity == 7 && hand is .Main
+        && is_near(at, 0.0, 0.0, 0.0)
+}
+
+test "the screens of command blocks decode" {
+    // set_command_block at 4, -60, 6: "hi", repeating, tracked and automatic. Then one with a kind that does not exist.
+    let block = decode_play(hex("370000010000006fc40268690105"))?
+    let .SetCommandBlock { pos, settings } = block else { assert false }
+    assert pos == world.BlockPos { x: 4, y: -60, z: 6 } && settings.line == "hi" && settings.kind == .Repeating
+    assert settings.tracks && !settings.conditional && settings.automatic
+    assert play_error(hex("370000010000006fc40268690305")) is .Some(_)
+    let cart = decode_play(hex("38ac0202686900"))?
+    assert cart is .SetCommandCart { entity, line, tracks } && entity == 300 && line == "hi" && !tracks
+}
+
+test "the screen of a structure block" {
+    // set_structure_block at 4, -60, 6: load "a:b", 1, -2 and 100 away, 3 by 4 by -5, mirrored, turned 5 times.
+    let load = decode_play(hex("3c0000010000006fc4020103613a6201fe640304fb0105026d643f000000ffffffffffffffffff0109"))?
+    let .SetStructureBlock { pos, settings, wants } = load else { assert false }
+    assert pos == world.BlockPos { x: 4, y: -60, z: 6 } && wants == .Load && settings.mode == .Load
+    assert settings.name == "a:b" && settings.offset == world.BlockPos { x: 1, y: -2, z: 48 }
+    assert settings.size == world.BlockPos { x: 3, y: 4, z: 0 } && settings.mirror == 1 && settings.turns == 1
+    assert settings.metadata == "md" && settings.integrity == 0.5 && settings.seed == -1
+    assert settings.ignores_entities && settings.strict && !settings.shows_air && !settings.shows_box
+    // The same with a mode that does not exist.
+    assert play_error(hex("3c0000010000006fc4020403613a6201fe640304fb0105026d643f000000ffffffffffffffffff0109")) is .Some(_)
+}
+
+test "the screen of a jigsaw block" {
+    // set_jigsaw_block at 4, -60, 6: "a:b" to "a:c", from "a:p", then air, rollable, chosen at 2 and placed at -1.
+    let set = decode_play(hex("3b0000010000006fc403613a6203613a6303613a700361697208726f6c6c61626c6502ffffffff0f"))?
+    let .SetJigsaw { pos, settings } = set else { assert false }
+    assert pos == world.BlockPos { x: 4, y: -60, z: 6 } && settings.rolls && settings.choice_order == 2 && settings.place_order == -1
+    assert settings.name == "a:b" && settings.target == "a:c" && settings.pool == "a:p" && settings.final_state == "air"
+    // jigsaw_generate at the same place, 7 levels, keeping the jigsaw blocks.
+    let build = decode_play(hex("1b0000010000006fc40701"))?
+    assert build is .BuildFromJigsaw { pos: at, levels, keeps_joints } && at == pos && levels == 7 && keeps_joints
+}
+
+test "play packets decode" {
+    // move_player_pos_rot to 1.5, -60, -2.5 looking 90, 10, on the ground.
+    let move_ = decode_play(hex("1f3ff8000000000000c04e000000000000c00400000000000042b400004120000001"))?
+    assert move_ is .Move(m)
+        && m.position == .Some(world.Vec3 { x: 1.5, y: -60.0, z: -2.5 })
+        && m.rotation == .Some(world.Rotation { yaw: 90.0, pitch: 10.0 })
+        && m.on_ground
+    // player_action: start breaking -1, -61, 2 from above, sequence 5.
+    let dig = decode_play(hex("2900ffffffc000002fc30105"))?
+    assert dig is .BlockAction { action, pos, face, sequence }
+        && action == .StartBreaking
+        && pos == world.BlockPos { x: -1, y: -61, z: 2 }
+        && face == .Up
+        && sequence == 5
+    // The same block, now from the north, sequence 6.
+    let turned = decode_play(hex("2901ffffffc000002fc30206"))?
+    assert turned is .BlockAction { action, face, sequence, .. }
+        && action == .ChangeFace
+        && face == .North
+        && sequence == 6
+    // set_creative_mode_slot: one stone in slot 36.
+    let slot = decode_play(hex("39002401010000"))?
+    assert slot is .SetCreativeSlot { slot, item }
+        && slot == 36
+        && item == .Some(items.ItemStack.new(gamedata.item.STONE))
+}
+
+test "play packets from a hostile client fail without a trap" {
+    assert play_error([]) is .Some(.Truncated)
+    assert play_error(hex("7f")) is .Some(.UnknownPacket { id: 127 })
+    assert play_error(hex("ffffffffff")) is .Some(.VarIntTooLong)
+    // A NaN position.
+    assert play_error(hex("1e7ff80000000000000000000000000000000000000000000001")) is .Some(.BadValue)
+    // Hotbar slot -1.
+    assert play_error(hex("36ffff")) is .Some(.BadValue)
+    // A swing with a byte too many.
+    assert play_error(hex("2e00")) is .Some(.TrailingBytes { count: 1 })
+    // Chat that claims 2 GiB.
+    assert play_error(hex("09ffffffff07")) is .Some(.TooLong { .. })
+    // Chat that is not UTF-8.
+    assert play_error(hex("0901ff")) is .Some(.BadUtf8)
+}
+
+test "text becomes JSON and NBT" {
+    let text = Text.translated("multiplayer.player.joined", [Text.literal("Al\"ice")])
+        .with_color(.Yellow)
+    let json = std.bytes.Bytes.new()
+    text.push_json(mut json)
+    assert json.to_str()? ==
+        "{\"translate\":\"multiplayer.player.joined\",\"with\":[{\"text\":\"Al\\\"ice\"}],\"color\":\"yellow\"}"
+    let tag = Text.literal("oracle").to_nbt()
+    assert tag.as_str_view() is .Some(plain) && plain == "oracle"
+}
+
+test "window clicks decode" {
+    // container_click in window 3, state 300: slot 36, key 2, swap. The client thinks that slot 36
+    // is now empty and slot 9 holds two dirt, and that the cursor holds a stone with a component.
+    let bytes = "1203ac0200240102020024000009014302000001010101031234567800"
+    let packet = decode_play(hex(bytes))?
+    let dirt = SeenItem { item: gamedata.item.DIRT, count: 2, plain: true }
+    let stone = SeenItem { item: gamedata.item.STONE, count: 1, plain: false }
+    assert packet is .WindowClick { click }
+        && click.window == 3
+        && click.state == 300
+        && click.click == menus.Click { slot: 36, button: 1, kind: .Swap }
+        && click.changed == [(36i16, Option<SeenItem>.None), (9i16, .Some(dirt))]
+        && click.carried == .Some(stone)
+
+    // An eighth kind of click, 129 changed slots, and an end in the middle.
+    assert play_error(hex("120300002400070000")) is .Some(.BadValue)
+    assert play_error(hex("12030000240000810100")) is .Some(.TooLong { .. })
+    assert play_error(hex("1203ac0200240102020024")) is .Some(.Truncated)
+}
+
+test "a client is right about a slot, wrong, or impossible to check" {
+    let dirt = Option<items.ItemStack>.Some(items.ItemStack.new(gamedata.item.DIRT))
+    let seen = SeenItem { item: gamedata.item.DIRT, count: 1, plain: true }
+    assert is_seen_as(dirt, .Some(seen)) == .Some(true)
+    assert is_seen_as(dirt, .None) == .Some(false)
+    assert is_seen_as(.None, .Some(seen)) == .Some(false)
+    assert is_seen_as(.None, .None) == .Some(true)
+    assert is_seen_as(dirt, .Some(SeenItem { item: seen.item, count: 2, plain: true })) == .Some(false)
+    let worn = items.ItemStack.new(gamedata.item.IRON_PICKAXE)
+    worn.set_damage(5)
+    let pickaxe = SeenItem { item: gamedata.item.IRON_PICKAXE, count: 1, plain: false }
+    assert is_seen_as(.Some(worn), .Some(pickaxe)) == .None
+}
+
+test "cracks and breaking tools encode" {
+    let out = Packets.new()
+    out.block_cracks(300, world.BlockPos { x: -1, y: -61, z: 2 }, .Some(9))
+    out.block_cracks(300, world.BlockPos { x: -1, y: -61, z: 2 }, .None)
+    out.item_breaks(300, .Mainhand)
+    out.item_breaks(300, .Feet)
+    assert bodies(out)? == [
+        "06ac02ffffffc000002fc309", "06ac02ffffffc000002fc3ff", "230000012c2f", "230000012c34",
+    ]
+}
+
+test "chunks list their block entities" {
+    let chunk = world.Chunk.empty(world.ChunkPos { x: 0, z: 0 }, world.OVERWORLD_HEIGHT, world.Biome { id: 0 })
+    let _ = chunk.set_block(3, -61, 5, gamedata.state.CHEST)
+    let _ = chunk.set_block(15, 100, 0, gamedata.state.BARREL)
+    let out = Packets.new()
+    out.chunk(chunk, world.Heightmaps.from_chunk(chunk, { _, _ => false }), world.ChunkLight.dark(world.OVERWORLD_HEIGHT), [])
+    let shown = bodies(out)?[0].clone()
+    // Two of them: x and z in a byte, y in two, the kind, and no data.
+    assert shown.contains("0235ffc30100f000641a00")
+}
+
+test "chunks say what a sign says" {
+    let chunk = world.Chunk.empty(world.ChunkPos { x: -1, z: 2 }, world.OVERWORLD_HEIGHT, world.Biome { id: 0 })
+    let _ = chunk.set_block(3, -61, 5, gamedata.block.OAK_SIGN.default_state())
+    let data = nbt.Compound.new()
+    data.insert("is_waxed", .Byte(1))
+    let block_data: Map<world.BlockPos, nbt.Tag> = []
+    block_data.insert(world.BlockPos { x: -13, y: -61, z: 37 }, .Compound(data.clone()))
+    let out = Packets.new()
+    out.chunk(
+        chunk, world.Heightmaps.from_chunk(chunk, { _, _ => false }), world.ChunkLight.dark(world.OVERWORLD_HEIGHT),
+        block_data,
+    )
+    out.block_data(world.BlockPos { x: -1, y: -61, z: 2 }, gamedata.block_entity.SIGN, data)
+    out.open_sign_editor(world.BlockPos { x: -1, y: -61, z: 2 }, true)
+    let sent = bodies(out)?
+    assert sent[0].contains("0135ffc3070a01000869735f77617865640100")
+    assert sent[1].ends_with("ffffffc000002fc3070a01000869735f77617865640100")
+    assert sent[2].ends_with("ffffffc000002fc301")
+}
+
+test "lids and sounds encode" {
+    let out = Packets.new()
+    out.block_event(world.BlockPos { x: -1, y: -61, z: 2 }, 1, 2, gamedata.block.CHEST)
+    out.sound(Sound {
+        sound: gamedata.sound.BLOCK_CHEST_OPEN
+        source: .Blocks
+        at: world.Vec3 { x: 0.5, y: -60.5, z: 1.0 }
+        volume: 0.5
+        seed: 7
+    })
+    assert bodies(out)? == [
+        "08ffffffc000002fc30102f501"
+        "78f9010400000004fffffe1c000000083f0000003f8000000000000000000007"
+    ]
+}
+
+test "biomes of a chunk look as Mojang's server sends them" {
+    let chunk = world.Chunk.empty(world.ChunkPos { x: 0, z: 0 }, world.OVERWORLD_HEIGHT, gamedata.biome.PLAINS)
+    for y in -60i32..-56 {
+        for z in 0i32..4 { for x in 0i32..4 { chunk.set_biome(x, y, z, gamedata.biome.DESERT) } }
+    }
+    let out = Packets.new(.None)
+    out.chunk_biomes(chunk)
+    let row = "000f000f000f000f"
+    let gap = "0".repeat(3 * 16)
+    let bottom = "01022a0f${"0".repeat(16 * 16)}$row$gap$row$gap$row$gap$row$gap${"0".repeat(32 * 16)}"
+    assert bodies(out)? == ["0e010000000000000000b204$bottom${"002a".repeat(23)}"]
+}
+
+test "packets can be told apart and taken out of what waits for the wire" {
+    let chat = id.PlayClientbound.SystemChat.index().to_u32()
+    for threshold in [Option<u32>.None, .Some(64)] {
+        let out = Packets.new(threshold)
+        out.keep_alive(7)
+        // Long enough to be compressed.
+        out.message(Text.literal("a".repeat(500)))
+        let added = try out.raw([200, 1, 5])
+        assert added is .Ok(_)
+        let sent = out.take_wire()
+        let ids: Vec<Option<u32>> = []
+        let packets: Vec<Vec<u8>> = []
+        let at: u64 = 0
+        while frame_at(sent, at) is .Some(frame) {
+            ids.push(frame.id(sent, threshold is .Some(_)))
+            let packet: Vec<u8> = []
+            frame.unpack(sent, threshold is .Some(_), mut packet)?
+            packets.push(packet)
+            at = frame.end
+        }
+        assert ids == [.Some(id.PlayClientbound.KeepAlive.index().to_u32()), .Some(chat), .Some(200)]
+        assert packets[1].len() > 500 && packets[2] == [200, 1, 5]
+        let again = Packets.new(threshold)
+        for packet in packets {
+            let added = try again.raw(packet)
+            assert added is .Ok(_)
+        }
+        assert again.take_wire() == sent
+    }
+}
+
+test "a packet that gets too long when it is compressed is refused" {
+    let packet: Vec<u8> = Vec.with_capacity(MAX_FRAME - 1)
+    let noise: u64 = 1
+    while packet.len() < MAX_FRAME - 1 {
+        noise = (noise * 48_271) % 0x7FFF_FFFF
+        packet.push((noise >> 8 & 0xFF).to_u8())
+    }
+    let out = Packets.new(.Some(256))
+    out.keep_alive(7)
+    let before = out.len()
+    assert (try out.raw(packet)) is .Err(.TooLong { .. })
+    assert out.len() == before
+}
+
+test "an id with more bytes than it needs is still that id" {
+    assert packet_id([0x80, 0]) == .Some(0)
+    assert packet_id([0xAC, 0x80, 0, 9]) == .Some(0x2C)
+    assert packet_id([0x80, 2]) == .None
+    assert packet_id([0x80]) == .None
+}
+
+test "a name has 1 to 16 characters" {
+    assert is_player_name("A".repeat(16))
+    assert !is_player_name("A".repeat(17))
+    assert !is_player_name("")
+}

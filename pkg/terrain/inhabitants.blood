@@ -1,0 +1,194 @@
+/// Who lives in structures, and what else moves: minecarts, item frames, crystals. In Minecraft's save format.
+namespace terrain
+
+/// An entity that comes with a building, as its file has it.
+pub struct TemplateEntity {
+    /// Seen from the building's corner. The block decides which chunk places it.
+    block: world.BlockPos
+    x: f64
+    y: f64
+    z: f64
+    data: nbt.Compound
+}
+
+/// An entity that decoration put into the world.
+pub struct Inhabitant { at: world.BlockPos, data: nbt.Compound }
+
+/// Fields in the game's files that a new entity gets for itself, or that no version since reads.
+const FIELDS_OF_ONE: [str; 5] = ["UUID", "Pos", "Dimension", "HandItems", "ArmorItems"]
+
+/// Puts an entity into the world. `data` needs neither its kind nor its place.
+pub fn Region.add_entity(mut g: Region, kind: str, x: f64, y: f64, z: f64, move data: nbt.Compound) {
+    data.insert("id", .String(kind.clone()))
+    data.insert("Pos", .List([.Double(x), .Double(y), .Double(z)]))
+    let at = world.BlockPos { x: x.floor().to_i32(), y: y.floor().to_i32(), z: z.floor().to_i32() }
+    g.inhabitants.push(Inhabitant { at, data })
+}
+
+/// Puts a mob on the middle of a block, for good.
+pub fn Region.settle_mob(mut g: Region, kind: str, at: world.BlockPos) { g.settle_armed(kind, "", at) }
+
+/// Like `settle_mob`, with something in its hand.
+pub fn Region.settle_armed(mut g: Region, kind: str, weapon: str, at: world.BlockPos) {
+    let data = nbt.Compound.new()
+    data.insert("PersistenceRequired", .from_bool(true))
+    if !weapon.is_empty() { hold_item(mut data, weapon) }
+    g.add_entity(kind, at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5, data)
+}
+
+/// How often the drowned of ruins hold something, tridents 10 times of 16, or a shell in the other hand, and how
+/// often those with a trident ride.
+priv const DROWNED_ARMED: f32 = 0.1
+priv const DROWNED_WITH_SHELLS: f32 = 0.03
+priv const DROWNED_RIDING: f32 = 0.5
+
+/// Puts a drowned into a ruin.
+pub fn Region.settle_drowned(mut g: Region, at: world.BlockPos) {
+    // Several may stand on one block.
+    let own = place_random(world.BlockPos { y: at.y + g.inhabitants.len().to_i32() * 512, ..at })
+    let (kind, data) = new_drowned(mut own, g.biome(at) ?? 0)
+    g.add_entity(kind, at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5, data)
+}
+
+/// A drowned with what it holds, or the zombie nautilus on which it sits. Vanilla draws that from the level's own
+/// numbers.
+priv fn new_drowned(mut own: Random, biome: u16) -> (str, nbt.Compound) {
+    let data = nbt.Compound.new()
+    data.insert("PersistenceRequired", .from_bool(true))
+    let worn = nbt.Compound.new()
+    let has_trident = false
+    if own.next_f32() < DROWNED_ARMED {
+        has_trident = own.next_below(16) < 10
+        worn.insert("mainhand", .Compound(one_item(if has_trident { "minecraft:trident" } else { "minecraft:fishing_rod" })))
+    }
+    if own.next_f32() < DROWNED_WITH_SHELLS {
+        worn.insert("offhand", .Compound(one_item("minecraft:nautilus_shell")))
+        let odds = nbt.Compound.new()
+        // More than always, which keeps it whole.
+        odds.insert("offhand", .Float(2.0))
+        data.insert("drop_chances", .Compound(odds))
+    }
+    if !worn.is_empty() { data.insert("equipment", .Compound(worn)) }
+    let rides = has_trident && own.next_f32() < DROWNED_RIDING && !gamedata.biome_tag.MORE_FREQUENT_DROWNED_SPAWNS.contains(biome)
+    if !rides { return ("minecraft:drowned", data) }
+    data.insert("id", .String("minecraft:drowned"))
+    let mount = nbt.Compound.new()
+    let is_warm = gamedata.biome_tag.SPAWNS_CORAL_VARIANT_ZOMBIE_NAUTILUS.contains(biome)
+    mount.insert("variant", .String(if is_warm { "minecraft:warm" } else { "minecraft:temperate" }))
+    mount.insert("PersistenceRequired", .from_bool(true))
+    mount.insert("Passengers", .List([.Compound(data)]))
+    ("minecraft:zombie_nautilus", mount)
+}
+
+priv fn hold_item(mut data: nbt.Compound, name: str) {
+    let worn = nbt.Compound.new()
+    worn.insert("mainhand", .Compound(one_item(name)))
+    data.insert("equipment", .Compound(worn))
+}
+
+priv fn one_item(name: str) -> nbt.Compound {
+    let item = nbt.Compound.new()
+    item.insert("id", .String(name.clone()))
+    item.insert("count", .Int(1))
+    item
+}
+
+/// Hangs an item in a frame at `at`, on the block behind it.
+pub fn Region.hang_item(mut g: Region, item: str, at: world.BlockPos, facing: world.Face) {
+    let data = nbt.Compound.new()
+    data.insert("block_pos", block_tag(at))
+    data.insert("Facing", .Byte(facing.index().to_i8()))
+    data.insert("Item", .Compound(one_item(item)))
+    // It hangs this far from the middle of its block.
+    let wall = moved(world.BlockPos { x: 0, y: 0, z: 0 }, 0, 0, 0).neighbor(facing.opposite())
+    let depth = 0.46875
+    let (x, y, z) = (wall.x.to_f64() * depth, wall.y.to_f64() * depth, wall.z.to_f64() * depth)
+    g.add_entity("minecraft:item_frame", at.x.to_f64() + 0.5 + x, at.y.to_f64() + 0.5 + y, at.z.to_f64() + 0.5 + z, data)
+}
+
+priv fn block_tag(at: world.BlockPos) -> nbt.Tag { .IntArray([at.x, at.y, at.z]) }
+
+/// Puts a minecart with a chest on the middle of a rail.
+pub fn Region.put_cart(mut g: Region, at: world.BlockPos, table: str, seed: i64) {
+    let data = nbt.Compound.new()
+    add_loot(mut data, table, seed)
+    g.add_entity("minecraft:chest_minecart", at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5, data)
+}
+
+/// Puts an end crystal on top of a pillar.
+pub fn Region.put_crystal(mut g: Region, at: world.BlockPos, yaw: f32) {
+    let data = nbt.Compound.new()
+    data.insert("Rotation", .List([.Float(yaw), .Float(0.0)]))
+    g.add_entity("minecraft:end_crystal", at.x.to_f64() + 0.5, at.y.to_f64(), at.z.to_f64() + 0.5, data)
+}
+
+priv fn read_template_entities(tags: [nbt.Tag]) -> Vec<TemplateEntity> fails { DataError } {
+    let all: Vec<TemplateEntity> = []
+    for tag in tags {
+        let .Some(entry) = tag.as_compound_view() else { fail unsupported("an entity is not a compound") }
+        let .Some(data) = entry.get_compound_view("nbt") else { continue }
+        // Some of the game's animals stand a little outside of their building.
+        let (x, y, z) = read_place(entry, "blockPos", -MOST_WIDTH)?
+        let exact: Vec<f64> = []
+        for number in entry.get_list_view("pos") ?? [] { exact.push(number.as_f64() ?? std.f64.NAN) }
+        if exact.len() != 3 || !exact.all({ v => v.abs() <= MOST_WIDTH.to_f64() }) { fail unsupported("an entity is nowhere in the building") }
+        let kept = nbt.Compound.new()
+        for field in data.entries_view() {
+            if !FIELDS_OF_ONE.any({ name => name == field.name }) { kept.push(field.name.clone(), field.tag.clone()) }
+        }
+        all.push(TemplateEntity { block: world.BlockPos { x, y, z }, x: exact[0], y: exact[1], z: exact[2], data: kept })
+    }
+    all
+}
+
+/// An entity of a building whose corner is at `at`, as a save has it, and the block that it counts for.
+pub fn TemplateEntity.moved_in(entity: TemplateEntity, stance: Stance, at: world.BlockPos) -> (world.BlockPos, nbt.Compound) {
+    let place = stance.move_place(entity.block)
+    let block = moved(at, place.x, place.y, place.z)
+    let (x, z) = stance.move_point(entity.x, entity.z)
+    let data = entity.data.clone()
+    data.insert("Pos", .List([.Double(at.x.to_f64() + x), .Double(at.y.to_f64() + entity.y), .Double(at.z.to_f64() + z)]))
+    if data.contains("block_pos") { data.insert("block_pos", block_tag(block)) }
+    let (yaw, pitch): (f64, f64) = if data.get_list_view("Rotation") is .Some(old) && old.len == 2 {
+        (old[0].as_f64() ?? 0.0, old[1].as_f64() ?? 0.0)
+    } else {
+        (0.0, 0.0)
+    }
+    // Vanilla adds up what each of the two does to the old direction.
+    let mirrored = match stance.mirror { .None => 0.0, .LeftRight => 180.0 - 2.0 * yaw, .FrontBack => -2.0 * yaw }
+    let turned = stance.turn.quarters().to_f64() * 90.0 + mirrored
+    if turned != 0.0 { data.insert("Rotation", .List([.Float((yaw + turned).to_f32()), .Float(pitch.to_f32())])) }
+    // Item frames and paintings, which have different numbers for the sides.
+    if data.get_i64("Facing") is .Some(side) && side >= 2 && side <= 5 {
+        let sides: [world.Face; 4] = [.North, .South, .West, .East]
+        data.insert("Facing", .Byte(turn_hanging(stance, sides[(side - 2).to_u64()]).index().to_i8()))
+    }
+    if data.get_i64("facing") is .Some(side) && side >= 0 && side <= 3 {
+        let sides: [world.Face; 4] = [.South, .West, .North, .East]
+        let face = turn_hanging(stance, sides[side.to_u64()])
+        let number: i8 = match face { .West => 1, .North => 2, .East => 3, _ => 0 }
+        data.insert("facing", .Byte(number))
+    }
+    (block, data)
+}
+
+/// Unlike blocks, vanilla turns what hangs on walls first and then mirrors it.
+priv fn turn_hanging(stance: Stance, from: world.Face) -> world.Face {
+    let face = from
+    for _ in 0..stance.turn.quarters() { face = face.clockwise() }
+    let flips = match stance.mirror { .None => false, .LeftRight => face.dz() != 0, .FrontBack => face.dx() != 0 }
+    if flips { face.opposite() } else { face }
+}
+
+/// Moves in those who come with a building, turned with it.
+priv fn place_entities(t: Template, how: Placing, mut land: Region, at: world.BlockPos) {
+    for each in t.entities {
+        let (block, data) = each.moved_in(how.stance, at)
+        if !how.holds(block) { continue }
+        let (x, z) = how.stance.move_point(each.x, each.z)
+        let kind = "${each.data.get_str_view("id") ?? ""}"
+        // The file leaves it to the game to arm these.
+        if kind == "minecraft:piglin_brute" { hold_item(mut data, "minecraft:golden_axe") }
+        land.add_entity(kind, at.x.to_f64() + x, at.y.to_f64() + each.y, at.z.to_f64() + z, data)
+    }
+}

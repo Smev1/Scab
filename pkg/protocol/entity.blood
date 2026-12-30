@@ -1,0 +1,363 @@
+/// Other players and entities, as a client sees them.
+namespace protocol
+
+/// One entity's way since the last packet about its position.
+@derive(Copy, Eq, Show)
+pub struct EntityMove {
+    /// In 1/4096 blocks. See `move_between`.
+    pub x: i16
+    pub y: i16
+    pub z: i16
+    /// How many ticks the client takes to show the move. 0 lets the client choose, as vanilla does
+    /// for all but living things.
+    pub ticks: u32
+    pub on_ground: bool
+}
+
+/// The move from one position to another, or `.None` if it is too far and needs `entity_position`.
+///
+/// Clients add moves up in whole steps of 1/4096 block. This rounds each end the same way they do,
+/// so that small moves never drift apart.
+pub fn move_between(from_: world.Vec3, to: world.Vec3, ticks: u32, on_ground: bool) -> Option<EntityMove> {
+    let .Some(x) = delta(from_.x, to.x) else { return .None }
+    let .Some(y) = delta(from_.y, to.y) else { return .None }
+    let .Some(z) = delta(from_.z, to.z) else { return .None }
+    .Some(EntityMove { x, y, z, ticks, on_ground })
+}
+
+priv fn delta(from_: f64, to: f64) -> Option<i16> {
+    let steps = (to * 4096.0 + 0.5).floor() - (from_ * 4096.0 + 0.5).floor()
+    if steps < -32768.0 || steps > 32767.0 { .None } else { .Some(steps.to_i16()) }
+}
+
+/// How an entity first appears to a client.
+pub struct Appearance {
+    pub entity: u32
+    pub id: std.Uuid
+    pub kind: gamedata.EntityType
+    pub position: world.Vec3
+    pub rotation: world.Rotation
+    pub head_yaw: f32
+    /// In blocks per tick.
+    pub velocity: world.Vec3
+    /// What it means depends on the kind: the block state of a falling block, the id of the entity
+    /// that shot a projectile, or 1 for a warden that comes out of the ground. 0 for most.
+    pub data: u32
+}
+
+pub fn Packets.add_entity(mut out: Packets, new: Appearance) {
+    begin(mut out, id.PlayClientbound.AddEntity.index())
+    push_var(mut out.body, new.entity)
+    push_uuid(mut out.body, new.id)
+    push_var(mut out.body, new.kind.id.to_u32())
+    push_vec3(mut out.body, new.position)
+    push_small_vec3(mut out.body, new.velocity)
+    out.body.push(angle(new.rotation.pitch))
+    out.body.push(angle(new.rotation.yaw))
+    out.body.push(angle(new.head_yaw))
+    push_var(mut out.body, new.data)
+    end(mut out)
+}
+
+pub fn Packets.remove_entities(mut out: Packets, entities: [u32]) {
+    begin(mut out, id.PlayClientbound.RemoveEntities.index())
+    push_length(mut out.body, entities.len)
+    for entity in entities { push_var(mut out.body, entity) }
+    end(mut out)
+}
+
+/// Moves an entity. Pair it with `rotate_head` when it turned.
+pub fn Packets.move_entity(
+    mut out: Packets,
+    entity: u32,
+    move_: EntityMove,
+    rotation: Option<world.Rotation>,
+) {
+    let kind: id.PlayClientbound = if rotation is .Some(_) { .MoveEntityPosRot } else { .MoveEntityPos }
+    begin(mut out, kind.index())
+    push_var(mut out.body, entity)
+    let steps: u32 = if move_.ticks == 0 { 0 } else { 1 }
+    push_var(mut out.body, steps << 1 | (if move_.on_ground { 1 } else { 0 }))
+    if steps > 0 {
+        let start_immediately = false
+        push_bool(mut out.body, start_immediately)
+        push_var(mut out.body, move_.ticks)
+    }
+    out.body.push_u16_be(move_.x.to_u16())
+    out.body.push_u16_be(move_.y.to_u16())
+    out.body.push_u16_be(move_.z.to_u16())
+    if rotation is .Some(turned) {
+        out.body.push(angle(turned.yaw))
+        out.body.push(angle(turned.pitch))
+    }
+    end(mut out)
+}
+
+pub fn Packets.rotate_entity(
+    mut out: Packets,
+    entity: u32,
+    rotation: world.Rotation,
+    on_ground: bool,
+) {
+    begin(mut out, id.PlayClientbound.MoveEntityRot.index())
+    push_var(mut out.body, entity)
+    push_bool(mut out.body, on_ground)
+    out.body.push(angle(rotation.yaw))
+    out.body.push(angle(rotation.pitch))
+    end(mut out)
+}
+
+/// Heads turn apart from bodies.
+pub fn Packets.rotate_head(mut out: Packets, entity: u32, yaw: f32) {
+    begin(mut out, id.PlayClientbound.RotateHead.index())
+    push_var(mut out.body, entity)
+    out.body.push(angle(yaw))
+    end(mut out)
+}
+
+/// Puts an entity at an exact position, however far that is.
+pub fn Packets.entity_position(
+    mut out: Packets,
+    entity: u32,
+    position: world.Vec3,
+    rotation: world.Rotation,
+    head_yaw: f32,
+    on_ground: bool,
+) {
+    begin(mut out, id.PlayClientbound.EntityPositionSync.index())
+    push_var(mut out.body, entity)
+    let straight: u32 = 0
+    push_var(mut out.body, straight)
+    push_vec3(mut out.body, position)
+    push_float(mut out.body, rotation.yaw)
+    push_float(mut out.body, rotation.pitch)
+    push_float(mut out.body, head_yaw)
+    push_bool(mut out.body, on_ground)
+    end(mut out)
+}
+
+/// Who rides an entity now, those who steer first. Clients put the riders in their seats themselves.
+pub fn Packets.riders(mut out: Packets, vehicle: u32, riders: [u32]) {
+    begin(mut out, id.PlayClientbound.SetPassengers.index())
+    push_var(mut out.body, vehicle)
+    push_length(mut out.body, riders.len)
+    for rider in riders { push_var(mut out.body, rider) }
+    end(mut out)
+}
+
+/// Whose lead an entity is on now, or that it is on none.
+pub fn Packets.lead(mut out: Packets, entity: u32, holder: Option<u32>) {
+    begin(mut out, id.PlayClientbound.SetEntityLink.index())
+    out.body.push_u32_be(entity)
+    out.body.push_u32_be(holder ?? 0)
+    end(mut out)
+}
+
+/// Puts what the player steers back to where the server has it.
+pub fn Packets.vehicle_position(mut out: Packets, position: world.Vec3, rotation: world.Rotation) {
+    begin(mut out, id.PlayClientbound.MoveVehicle.index())
+    push_vec3(mut out.body, position)
+    push_float(mut out.body, rotation.yaw)
+    push_float(mut out.body, rotation.pitch)
+    end(mut out)
+}
+
+/// How an arm moves when it swings.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum SwingKind { Still, Whack, Stab }
+
+/// The swing of an arm, as when hitting something. It takes `ticks`.
+pub fn Packets.swing(mut out: Packets, entity: u32, hand: Hand, kind: SwingKind = .Whack, ticks: u32 = 6) {
+    begin(mut out, id.PlayClientbound.SwingAnimation.index())
+    push_var(mut out.body, entity)
+    push_var(mut out.body, if hand is .Off { 1 } else { 0 })
+    push_var(mut out.body, kind.index().to_u32())
+    push_var(mut out.body, ticks)
+    end(mut out)
+}
+
+/// Ends an entity's sleep.
+pub fn Packets.wake_up(mut out: Packets, entity: u32) {
+    begin(mut out, id.PlayClientbound.Animate.index())
+    push_var(mut out.body, entity)
+    out.body.push(0)
+    end(mut out)
+}
+
+/// What a player is doing, as others see it.
+@derive(Copy, Eq, Show)
+pub struct Posture {
+    pub sneaking: bool
+    pub sprinting: bool
+    pub burning: bool
+    /// The bed's block that a sleeper's head is in.
+    pub bed: Option<world.BlockPos> = .None
+    pub invisible: bool = false
+    /// With an outline that shows through walls.
+    pub glowing: bool = false
+    pub spinning: bool = false
+    pub gliding: bool = false
+    pub swimming: bool = false
+}
+
+/// The flags that all entities have, at data index 0.
+pub fn Posture.flags(posture: Posture) -> u8 {
+    let flags: u8 = 0
+    if posture.burning { flags |= 0x01 }
+    if posture.sneaking { flags |= 0x02 }
+    if posture.sprinting { flags |= 0x08 }
+    if posture.swimming { flags |= 0x10 }
+    if posture.invisible { flags |= 0x20 }
+    if posture.glowing { flags |= 0x40 }
+    if posture.gliding { flags |= 0x80 }
+    flags
+}
+
+priv const DATA_BYTE: u32 = 0
+priv const DATA_POSE: u32 = 20
+priv const POSE_STANDING: u32 = 0
+priv const POSE_GLIDING: u32 = 1
+priv const POSE_SLEEPING: u32 = 2
+priv const POSE_SWIMMING: u32 = 3
+priv const POSE_LONG_JUMPING: u32 = 6
+priv const POSE_SPINNING: u32 = 4
+priv const POSE_SNEAKING: u32 = 5
+priv const POSE_CROAKING: u32 = 8
+priv const POSE_USING_TONGUE: u32 = 9
+priv const POSE_SITTING: u32 = 10
+priv const POSE_ROARING: u32 = 11
+priv const POSE_SNIFFING: u32 = 12
+priv const POSE_EMERGING: u32 = 13
+priv const POSE_DIGGING: u32 = 14
+priv const POSE_SLIDING: u32 = 15
+priv const POSE_SHOOTING: u32 = 16
+priv const POSE_INHALING: u32 = 17
+/// The data index of the bed that somebody sleeps in.
+pub const BED: u8 = 14
+
+pub fn Packets.posture(mut out: Packets, entity: u32, posture: Posture) {
+    begin(mut out, id.PlayClientbound.SetEntityData.index())
+    push_var(mut out.body, entity)
+    out.body.push(0)
+    push_var(mut out.body, DATA_BYTE)
+    out.body.push(posture.flags())
+    out.body.push(6)
+    push_var(mut out.body, DATA_POSE)
+    push_var(mut out.body, if posture.bed is .Some(_) {
+        POSE_SLEEPING
+    } else if posture.gliding {
+        POSE_GLIDING
+    } else if posture.spinning {
+        POSE_SPINNING
+    } else if posture.sneaking {
+        POSE_SNEAKING
+    } else {
+        POSE_STANDING
+    })
+    out.body.push(BED)
+    push_data_value(mut out.body, .OptionalBlockPos(posture.bed))
+    out.body.push(0xFF)
+    end(mut out)
+}
+
+/// Which outer layers of a player's skin show, from `ClientSettings.skin_parts`.
+pub fn Packets.skin_parts(mut out: Packets, entity: u32, parts: u8) {
+    begin(mut out, id.PlayClientbound.SetEntityData.index())
+    push_var(mut out.body, entity)
+    out.body.push(16)
+    push_var(mut out.body, DATA_BYTE)
+    out.body.push(parts)
+    out.body.push(0xFF)
+    end(mut out)
+}
+
+/// What an entity holds or wears in one slot.
+pub fn Packets.equipment(
+    mut out: Packets, entity: u32, slot: gamedata.EquipmentSlot, item: Option<items.ItemStack>,
+) {
+    begin(mut out, id.PlayClientbound.SetEquipment.index())
+    push_var(mut out.body, entity)
+    let number: u8 = match slot {
+        .Mainhand => 0,
+        .Offhand => 1,
+        .Feet => 2,
+        .Legs => 3,
+        .Chest => 4,
+        .Head => 5,
+        .Body => 6,
+        .Saddle => 7,
+    }
+    out.body.push(number)
+    push_item(mut out.body, item)
+    end(mut out)
+}
+
+/// The sound and splinters of a tool or a piece of armor that breaks.
+pub fn Packets.item_breaks(mut out: Packets, entity: u32, slot: gamedata.EquipmentSlot) {
+    let event: u8 = match slot {
+        .Mainhand => 47,
+        .Offhand => 48,
+        .Head => 49,
+        .Chest => 50,
+        .Legs => 51,
+        .Feet => 52,
+        .Body => 65,
+        .Saddle => 68,
+    }
+    begin(mut out, id.PlayClientbound.EntityEvent.index())
+    out.body.push_u32_be(entity)
+    out.body.push(event)
+    end(mut out)
+}
+
+/// Adds a player to the list behind the Tab key. Send it before the player's entity, or the client
+/// ignores the entity.
+pub fn Packets.list_player(mut out: Packets, profile: Profile, mode: world.GameMode, latency_ms: u32) {
+    begin(mut out, id.PlayClientbound.PlayerInfoUpdate.index())
+    out.body.push(LIST_ADD | LIST_GAME_MODE | LIST_LISTED | LIST_LATENCY)
+    push_length(mut out.body, 1)
+    push_uuid(mut out.body, profile.id)
+    push_text(mut out.body, profile.name)
+    push_properties(mut out.body, profile.properties)
+    push_var(mut out.body, mode.id().to_u32())
+    push_bool(mut out.body, true)
+    push_var(mut out.body, latency_ms)
+    end(mut out)
+}
+
+priv const LIST_ADD: u8 = 1
+priv const LIST_CHAT: u8 = 2
+priv const LIST_GAME_MODE: u8 = 4
+priv const LIST_LISTED: u8 = 8
+priv const LIST_LATENCY: u8 = 16
+
+pub fn Packets.list_game_mode(mut out: Packets, player: std.Uuid, mode: world.GameMode) {
+    begin(mut out, id.PlayClientbound.PlayerInfoUpdate.index())
+    out.body.push(LIST_GAME_MODE)
+    push_length(mut out.body, 1)
+    push_uuid(mut out.body, player)
+    push_var(mut out.body, mode.id().to_u32())
+    end(mut out)
+}
+
+pub fn Packets.list_latency(mut out: Packets, player: std.Uuid, latency_ms: u32) {
+    begin(mut out, id.PlayClientbound.PlayerInfoUpdate.index())
+    out.body.push(LIST_LATENCY)
+    push_length(mut out.body, 1)
+    push_uuid(mut out.body, player)
+    push_var(mut out.body, latency_ms)
+    end(mut out)
+}
+
+pub fn Packets.unlist_player(mut out: Packets, player: std.Uuid) {
+    begin(mut out, id.PlayClientbound.PlayerInfoRemove.index())
+    push_length(mut out.body, 1)
+    push_uuid(mut out.body, player)
+    end(mut out)
+}
+
+/// An angle in 256ths of a turn, rounded down like vanilla.
+pub fn angle(degrees: f32) -> u8 {
+    let turns = degrees.to_f64() * 256.0 / 360.0
+    ((turns.floor() % 256.0 + 256.0) % 256.0).to_u8()
+}

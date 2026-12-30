@@ -1,0 +1,917 @@
+/// What entities have, do and suffer, as clients see it.
+namespace protocol
+
+/// One value of an entity's state that clients draw. The indexes count up along Minecraft's classes:
+/// 0 to 7 belong to every entity, 8 to 14 to living ones.
+pub struct EntityData { pub index: u8, pub value: DataValue }
+
+pub enum DataValue {
+    Byte(u8)
+    Int(u32)
+    Long(i64)
+    Float(f32)
+    Item(Option<items.ItemStack>)
+    Text(Option<Text>)
+    /// Without any formatting, unlike `Component`, which is a text that is always there.
+    String(str)
+    Component(nbt.Tag)
+    Bool(bool)
+    BlockPos(world.BlockPos)
+    OptionalBlockPos(Option<world.BlockPos>)
+    Face(world.Face)
+    BlockState(world.BlockState)
+    OptionalBlockState(Option<world.BlockState>)
+    /// The id in `minecraft:painting_variant`.
+    Painting(u16)
+    /// Degrees around the three axes.
+    Angles { x: f32, y: f32, z: f32 }
+    /// The bubbles that rise from a body with these effects.
+    Bubbles(Vec<items.Effect>)
+    /// How far copper has rusted, from 0 to 3.
+    Rust(u8)
+    /// What a copper golem does with its hands: nothing, take something, find nothing, give or keep.
+    GolemAct(u8)
+    /// What an armadillo does: nothing, roll up, sit in its shell or unroll.
+    ArmadilloAct(u8)
+    /// What a sniffer does: nothing, enjoy itself, smell, sniff the ground, look for seeds, dig or get up.
+    SnifferAct(u8)
+    /// What a cloud is made of.
+    Particle(Particle)
+    /// Whom an animal belongs to.
+    Owner(Option<std.Uuid>)
+    /// The ids in `minecraft:wolf_variant` and `minecraft:wolf_sound_variant`.
+    WolfVariant(u16)
+    WolfVoice(u16)
+    /// The id in `minecraft:frog_variant`.
+    FrogVariant(u16)
+    /// The id in `minecraft:zombie_nautilus_variant`.
+    ZombieNautilusVariant(u16)
+    /// The ids in `minecraft:cat_variant` and `minecraft:cat_sound_variant`.
+    CatVariant(u16)
+    CatVoice(u16)
+    /// The ids in `minecraft:cow_variant` and `minecraft:cow_sound_variant`.
+    CowVariant(u16)
+    CowVoice(u16)
+    /// The ids in `minecraft:pig_variant` and `minecraft:pig_sound_variant`.
+    PigVariant(u16)
+    PigVoice(u16)
+    /// The ids in `minecraft:chicken_variant` and `minecraft:chicken_sound_variant`.
+    ChickenVariant(u16)
+    ChickenVoice(u16)
+    /// Whether it crouches rather than stands.
+    Creeps(bool)
+    /// The ids in `minecraft:villager_type` and `minecraft:villager_profession`.
+    Villager { clothes: u16, profession: u16, level: u32 }
+    /// Whether it swims rather than stands.
+    Swims(bool)
+    /// Whether it is in the middle of a long leap rather than stands.
+    LeapsFar(bool)
+    /// Whether it lies in a bed rather than stands.
+    Sleeps(bool)
+    OptionalInt(Option<u32>)
+    /// Whether it lies rather than stands, as camels do.
+    Lies(bool)
+    Pose(Pose)
+    Warden(WardenPose)
+    Vector([f32; 3])
+    /// x, y, z and w.
+    Quaternion([f32; 4])
+    Dye(items.Dye)
+    /// Whether the left hand is the stronger one.
+    MainHand { is_left: bool }
+    /// Whose skin it has.
+    Profile(items.Profile)
+}
+
+/// What the body of a warden shows.
+@derive(Copy, Eq, Show)
+pub enum WardenPose {
+    Stands
+    Roars
+    Sniffs
+    /// It comes out of the ground, or goes back into it.
+    Emerges
+    Digs
+}
+
+/// How breezes, frogs and mannequins hold themselves.
+@derive(Copy, Eq)
+pub enum Pose {
+    Standing, LongJumping, Sliding, Shooting, Inhaling, Croaking, UsingTongue, Crouching, Swimming, Gliding, Sleeping
+}
+
+/// The data index of the item in an item entity.
+pub const DROPPED_ITEM: u8 = 8
+/// The data index of what every entity may be, and the bits of those that nobody sees and that burn.
+pub const FLAGS: u8 = 0
+/// The data index of an entity's pose.
+pub const POSE: u8 = 6
+pub const INVISIBLE: u8 = 0x20
+pub const BURNING: u8 = 1
+/// The data index of how cold it is, in ticks.
+pub const FROST: u8 = 7
+/// Data indexes of the name above an entity, and of whether it shows from afar.
+pub const NAME: u8 = 2
+pub const NAME_SHOWS: u8 = 3
+pub const SILENT: u8 = 4
+/// The data index of whether nothing pulls an entity down.
+pub const NO_GRAVITY: u8 = 5
+pub const CUSHION_COLOR: u8 = 8
+/// Data indexes of item frames and paintings: where they look, and what they show.
+pub const HANGING_FACE: u8 = 8
+pub const FRAMED_ITEM: u8 = 9
+pub const FRAMED_TURN: u8 = 10
+pub const PAINTING_VARIANT: u8 = 9
+/// Data indexes of armor stands: their size and parts, and the first of the six angles of the body.
+pub const STAND_LOOKS: u8 = 15
+pub const STAND_POSE: u8 = 16
+/// Data indexes of living beings.
+pub const LIVING_FLAGS: u8 = 8
+pub const HEALTH: u8 = 9
+pub const BUBBLES: u8 = 10
+/// Whether the bubbles are few, as near a beacon.
+pub const FEW_BUBBLES: u8 = 11
+/// The data index of a player's yellow hearts.
+pub const PLAYER_ABSORPTION: u8 = 17
+/// Data indexes of the looks of the parrots on a player's shoulders.
+pub const LEFT_SHOULDER: u8 = 19
+pub const RIGHT_SHOULDER: u8 = 20
+/// The data index of an entity's breath.
+pub const AIR: u8 = 1
+/// The data index of the points in an experience orb.
+pub const ORB_VALUE: u8 = 8
+/// The data index of the ticks that lit TNT has left.
+pub const TNT_FUSE: u8 = 8
+/// Data indexes of arrows.
+pub const ARROW_FLAGS: u8 = 8
+pub const ARROW_PIERCES: u8 = 9
+pub const ARROW_STUCK: u8 = 10
+pub const ARROW_COLOR: u8 = 11
+pub const TRIDENT_LOYALTY: u8 = 11
+pub const TRIDENT_GLINTS: u8 = 12
+/// Data indexes of the clouds that lingering potions leave: how far they reach, whether they still
+/// form, and what they are made of.
+pub const CLOUD_RADIUS: u8 = 8
+pub const CLOUD_FORMS: u8 = 9
+pub const CLOUD_PARTICLE: u8 = 10
+/// Data indexes of End crystals: where the beam goes, and whether there is a slab below.
+pub const CRYSTAL_BEAM: u8 = 8
+pub const CRYSTAL_BASE: u8 = 9
+/// Data indexes of what is ridden and breaks when hit: how long it still shakes, to which side, and how
+/// hard.
+pub const VEHICLE_SHAKE: u8 = 8
+pub const VEHICLE_TILT: u8 = 9
+pub const VEHICLE_HARM: u8 = 10
+/// Data indexes of boats: the paddles that move, and how long a column of bubbles rocks them still.
+pub const LEFT_PADDLE: u8 = 11
+pub const RIGHT_PADDLE: u8 = 12
+pub const BOAT_ROCKS: u8 = 13
+/// The data index of whether the furnace in a minecart burns.
+pub const CART_BURNS: u8 = 13
+/// Data indexes of minecarts with a command block: the command, and what it said last.
+pub const CART_COMMAND: u8 = 13
+pub const CART_OUTPUT: u8 = 14
+/// The first data index of displays. The others follow in the order of vanilla's fields.
+pub const DISPLAY_FIRST: u8 = 8
+/// Data indexes of interactions: their size, and whether the arm of a player who clicks on one swings.
+pub const INTERACTION_WIDTH: u8 = 8
+pub const INTERACTION_HEIGHT: u8 = 9
+pub const INTERACTION_RESPONDS: u8 = 10
+/// The data index of the item that a thrown thing looks like.
+pub const THROWN_ITEM: u8 = 8
+/// Data indexes of firework rockets: what they are made from, whom they pull along, and whether someone
+/// aimed them.
+pub const ROCKET_ITEM: u8 = 8
+pub const ROCKET_PULLS: u8 = 9
+pub const ROCKET_IS_AIMED: u8 = 10
+/// What a fishing hook caught, as its id and 1 more, and whether a fish bites.
+pub const BOBBER_CATCH: u8 = 8
+pub const BOBBER_BITES: u8 = 9
+
+pub fn Packets.entity_data(mut out: Packets, entity: u32, values: [EntityData]) {
+    begin(mut out, id.PlayClientbound.SetEntityData.index())
+    push_var(mut out.body, entity)
+    for data in values {
+        out.body.push(data.index)
+        push_data_value(mut out.body, data.value)
+    }
+    out.body.push(0xFF)
+    end(mut out)
+}
+
+/// The numbers are the order in which Minecraft registers its serializers.
+priv fn push_data_value(mut out: Vec<u8>, value: DataValue) {
+    match value {
+        .Byte(byte) => {
+            push_var(mut out, 0)
+            out.push(byte)
+        }
+        .Int(number) => {
+            push_var(mut out, 1)
+            push_var(mut out, number)
+        }
+        .Long(number) => {
+            push_var(mut out, 2)
+            push_var_u64(mut out, number.to_u64())
+        }
+        .Float(number) => {
+            push_var(mut out, 3)
+            push_float(mut out, number)
+        }
+        .String(text) => {
+            push_var(mut out, 4)
+            push_text(mut out, text)
+        }
+        .Component(text) => {
+            push_var(mut out, 5)
+            push_tag(mut out, text)
+        }
+        .Text(maybe) => {
+            push_var(mut out, 6)
+            push_bool(mut out, maybe is .Some(_))
+            if maybe is .Some(text) { push_rich_text(mut out, text) }
+        }
+        .Item(item) => {
+            push_var(mut out, 7)
+            push_item(mut out, item)
+        }
+        .Bool(yes) => {
+            push_var(mut out, 8)
+            push_bool(mut out, yes)
+        }
+        .BlockPos(pos) => {
+            push_var(mut out, 10)
+            push_block_pos(mut out, pos)
+        }
+        .OptionalBlockPos(maybe) => {
+            push_var(mut out, 11)
+            push_bool(mut out, maybe is .Some(_))
+            if maybe is .Some(pos) { push_block_pos(mut out, pos) }
+        }
+        .Face(face) => {
+            push_var(mut out, 12)
+            push_var(mut out, face.index().to_u32())
+        }
+        .Angles { x, y, z } => {
+            push_var(mut out, 9)
+            for angle in [x, y, z] { push_float(mut out, angle) }
+        }
+        .Painting(variant) => {
+            push_var(mut out, 34)
+            push_holder(mut out, variant)
+        }
+        .BlockState(state) => {
+            push_var(mut out, 14)
+            push_var(mut out, state.id.to_u32())
+        }
+        .Owner(owner) => {
+            push_var(mut out, 13)
+            push_bool(mut out, owner is .Some(_))
+            if owner is .Some(uuid) { push_uuid(mut out, uuid) }
+        }
+        .WolfVariant(variant) => {
+            push_var(mut out, 25)
+            push_var(mut out, variant.to_u32())
+        }
+        .WolfVoice(voice) => {
+            push_var(mut out, 26)
+            push_var(mut out, voice.to_u32())
+        }
+        .FrogVariant(variant) => {
+            push_var(mut out, 27)
+            push_var(mut out, variant.to_u32())
+        }
+        .ZombieNautilusVariant(variant) => {
+            push_var(mut out, 32)
+            push_var(mut out, variant.to_u32())
+        }
+        .CatVariant(variant) => {
+            push_var(mut out, 21)
+            push_var(mut out, variant.to_u32())
+        }
+        .CatVoice(voice) => {
+            push_var(mut out, 22)
+            push_var(mut out, voice.to_u32())
+        }
+        .CowVariant(variant) => {
+            push_var(mut out, 23)
+            push_var(mut out, variant.to_u32())
+        }
+        .CowVoice(voice) => {
+            push_var(mut out, 24)
+            push_var(mut out, voice.to_u32())
+        }
+        .PigVariant(variant) => {
+            push_var(mut out, 28)
+            push_var(mut out, variant.to_u32())
+        }
+        .PigVoice(voice) => {
+            push_var(mut out, 29)
+            push_var(mut out, voice.to_u32())
+        }
+        .ChickenVariant(variant) => {
+            push_var(mut out, 30)
+            push_var(mut out, variant.to_u32())
+        }
+        .ChickenVoice(voice) => {
+            push_var(mut out, 31)
+            push_var(mut out, voice.to_u32())
+        }
+        .Creeps(yes) => {
+            push_var(mut out, DATA_POSE)
+            push_var(mut out, if yes { POSE_SNEAKING } else { POSE_STANDING })
+        }
+        .Swims(yes) => {
+            push_var(mut out, DATA_POSE)
+            push_var(mut out, if yes { POSE_SWIMMING } else { POSE_STANDING })
+        }
+        .LeapsFar(yes) => {
+            push_var(mut out, DATA_POSE)
+            push_var(mut out, if yes { POSE_LONG_JUMPING } else { POSE_STANDING })
+        }
+        .Sleeps(yes) => {
+            push_var(mut out, DATA_POSE)
+            push_var(mut out, if yes { POSE_SLEEPING } else { POSE_STANDING })
+        }
+        .OptionalBlockState(maybe) => {
+            push_var(mut out, 15)
+            // Air stands for none.
+            push_var(mut out, (maybe ?? world.AIR).id.to_u32())
+        }
+        .Villager { clothes, profession, level } => {
+            push_var(mut out, 18)
+            push_var(mut out, clothes.to_u32())
+            push_var(mut out, profession.to_u32())
+            push_var(mut out, level)
+        }
+        .OptionalInt(maybe) => {
+            push_var(mut out, 19)
+            // Zero stands for none.
+            push_var(mut out, if maybe is .Some(number) { number + 1 } else { 0 })
+        }
+        .Lies(yes) => {
+            push_var(mut out, DATA_POSE)
+            push_var(mut out, if yes { POSE_SITTING } else { POSE_STANDING })
+        }
+        .Pose(pose) => {
+            push_var(mut out, DATA_POSE)
+            push_var(mut out, match pose {
+                .Standing => POSE_STANDING,
+                .LongJumping => POSE_LONG_JUMPING,
+                .Sliding => POSE_SLIDING,
+                .Shooting => POSE_SHOOTING,
+                .Inhaling => POSE_INHALING,
+                .Croaking => POSE_CROAKING,
+                .UsingTongue => POSE_USING_TONGUE,
+                .Crouching => POSE_SNEAKING,
+                .Swimming => POSE_SWIMMING,
+                .Gliding => POSE_GLIDING,
+                .Sleeping => POSE_SLEEPING,
+            })
+        }
+        .Warden(pose) => {
+            push_var(mut out, DATA_POSE)
+            push_var(mut out, match pose {
+                .Stands => POSE_STANDING,
+                .Roars => POSE_ROARING,
+                .Sniffs => POSE_SNIFFING,
+                .Emerges => POSE_EMERGING,
+                .Digs => POSE_DIGGING,
+            })
+        }
+        .Particle(particle) => {
+            push_var(mut out, 16)
+            push_particle(mut out, particle)
+        }
+        .Bubbles(effects) => {
+            push_var(mut out, 17)
+            let shown = [effect for effect in effects if effect.particles]
+            push_var(mut out, shown.len().to_u32())
+            for effect in shown { push_bubble(mut out, effect) }
+        }
+        .Dye(dye) => {
+            push_var(mut out, 43)
+            push_dye(mut out, dye)
+        }
+        .MainHand { is_left } => {
+            push_var(mut out, 42)
+            push_var(mut out, if is_left { 0 } else { 1 })
+        }
+        .Profile(player) => {
+            push_var(mut out, 41)
+            push_profile(mut out, player)
+        }
+        .Vector(numbers) => {
+            push_var(mut out, 39)
+            for number in numbers { push_float(mut out, number) }
+        }
+        .Quaternion(numbers) => {
+            push_var(mut out, 40)
+            for number in numbers { push_float(mut out, number) }
+        }
+        .Rust(stage) => {
+            push_var(mut out, 38)
+            push_var(mut out, stage.to_u32())
+        }
+        .SnifferAct(act) => {
+            push_var(mut out, 35)
+            push_var(mut out, act.to_u32())
+        }
+        .ArmadilloAct(act) => {
+            push_var(mut out, 36)
+            push_var(mut out, act.to_u32())
+        }
+        .GolemAct(act) => {
+            push_var(mut out, 37)
+            push_var(mut out, act.to_u32())
+        }
+    }
+}
+
+/// The kind of particle, and the color of those that have one.
+priv fn push_bubble(mut out: Vec<u8>, effect: items.Effect) {
+    let special: u16 = match effect.id {
+        gamedata.effect.TRIAL_OMEN => gamedata.particle.TRIAL_OMEN,
+        gamedata.effect.RAID_OMEN => gamedata.particle.RAID_OMEN,
+        gamedata.effect.WIND_CHARGED => gamedata.particle.SMALL_GUST,
+        gamedata.effect.WEAVING => gamedata.particle.ITEM_COBWEB,
+        gamedata.effect.OOZING => gamedata.particle.ITEM_SLIME,
+        gamedata.effect.INFESTED => gamedata.particle.INFESTED,
+        gamedata.effect.FREEZING => gamedata.particle.FREEZING,
+        _ => {
+            push_var(mut out, gamedata.particle.ENTITY_EFFECT.to_u32())
+            let opacity: u32 = if effect.ambient { 38 } else { 255 }
+            out.push_u32_be(opacity << 24 | gamedata.effect_color(effect.id))
+            return
+        }
+    }
+    push_var(mut out, special.to_u32())
+}
+
+/// Shows an effect in the corner of a player's screen, and has the client feel it. `begins` lets
+/// darkness and the like fade in.
+pub fn Packets.effect(mut out: Packets, entity: u32, effect: items.Effect, begins: bool) {
+    begin(mut out, id.PlayClientbound.UpdateMobEffect.index())
+    push_var(mut out.body, entity)
+    push_var(mut out.body, effect.id.to_u32())
+    push_var(mut out.body, effect.amplifier.to_u32())
+    push_var(mut out.body, effect.ticks.to_u32())
+    let flags: u8 = 0
+    if effect.ambient { flags |= 1 }
+    if effect.particles { flags |= 2 }
+    if effect.icon { flags |= 4 }
+    if begins { flags |= 8 }
+    out.body.push(flags)
+    end(mut out)
+}
+
+pub fn Packets.remove_effect(mut out: Packets, entity: u32, effect: u16) {
+    begin(mut out, id.PlayClientbound.RemoveMobEffect.index())
+    push_var(mut out.body, entity)
+    push_var(mut out.body, effect.to_u32())
+    end(mut out)
+}
+
+/// One of a body's attributes, such as its speed, with all that changes it.
+pub struct AttributeState {
+    /// The id in `gamedata.attribute`.
+    pub attribute: u16
+    pub base: f64
+    pub modifiers: Vec<AttributeModifier>
+}
+
+pub struct AttributeModifier {
+    /// Tells it apart from the others on the same attribute.
+    pub id: str
+    pub amount: f64
+    pub operation: gamedata.ModifierOperation
+}
+
+/// Replaces what the client knows about these attributes.
+pub fn Packets.attributes(mut out: Packets, entity: u32, states: [AttributeState]) {
+    begin(mut out, id.PlayClientbound.UpdateAttributes.index())
+    push_var(mut out.body, entity)
+    push_var(mut out.body, states.len.to_u32())
+    for state in states {
+        push_var(mut out.body, state.attribute.to_u32())
+        out.body.push_u64_be(std.f64.to_bits(state.base))
+        push_var(mut out.body, state.modifiers.len().to_u32())
+        for modifier in state.modifiers {
+            push_text(mut out.body, modifier.id)
+            out.body.push_u64_be(std.f64.to_bits(modifier.amount))
+            push_var(mut out.body, match modifier.operation {
+                .AddValue => 0,
+                .AddMultipliedBase => 1,
+                .AddMultipliedTotal => 2,
+            })
+        }
+    }
+    end(mut out)
+}
+
+/// How fast an entity goes, in blocks per tick. Sent to a player about themselves, it pushes them.
+pub fn Packets.entity_velocity(mut out: Packets, entity: u32, velocity: world.Vec3) {
+    begin(mut out, id.PlayClientbound.SetEntityMotion.index())
+    push_var(mut out.body, entity)
+    push_small_vec3(mut out.body, velocity)
+    end(mut out)
+}
+
+/// Adds to how fast an entity goes. Sent to a player about themselves, it throws them.
+pub fn Packets.push_entity(mut out: Packets, entity: u32, by: world.Vec3) {
+    begin(mut out, id.PlayClientbound.AddEntityMotion.index())
+    push_var(mut out.body, entity)
+    push_small_vec3(mut out.body, by)
+    end(mut out)
+}
+
+pub struct Explosion {
+    pub at: world.Vec3
+    pub power: f32
+    /// How many blocks it reached.
+    pub blocks: u32
+    /// Shows a single puff.
+    pub is_small: bool
+    pub is_wind: bool
+    /// The id in `gamedata.sound`.
+    pub sound: u16
+}
+
+/// The noise and smoke of an explosion. The blocks and the push are in other packets.
+pub fn Packets.explosion(mut out: Packets, explosion: Explosion) {
+    begin(mut out, id.PlayClientbound.Explode.index())
+    push_vec3(mut out.body, explosion.at)
+    push_float(mut out.body, explosion.power)
+    out.body.push_u32_be(explosion.blocks)
+    push_bool(mut out.body, true)
+    let Explosion { is_small, is_wind, .. } = explosion
+    let shown = if is_wind {
+        if is_small { gamedata.particle.GUST_EMITTER_SMALL } else { gamedata.particle.GUST_EMITTER_LARGE }
+    } else {
+        if is_small { gamedata.particle.EXPLOSION } else { gamedata.particle.EXPLOSION_EMITTER }
+    }
+    push_var(mut out.body, shown.to_u32())
+    push_bool(mut out.body, true)
+    push_var(mut out.body, explosion.sound.to_u32() + 1)
+    if is_wind {
+        push_var(mut out.body, 0)
+        end(mut out)
+        return
+    }
+    // What flies out of the blocks, by scale and speed, all equally often.
+    let flying: [(u16, f32, f32); 2] = [(gamedata.particle.POOF, 0.5, 1.0), (gamedata.particle.SMOKE, 1.0, 1.0)]
+    push_var(mut out.body, 2)
+    for (particle, scale, speed) in flying {
+        push_var(mut out.body, particle.to_u32())
+        push_float(mut out.body, scale)
+        push_float(mut out.body, speed)
+        push_var(mut out.body, 1)
+    }
+    end(mut out)
+}
+
+/// Which of all beings was hurt, by what and by whom. Clients play the sound and redden the victim.
+pub struct Hurt {
+    pub entity: u32
+    /// The id in `gamedata.damage`.
+    pub damage: u16
+    /// Who is to blame, such as an archer.
+    pub cause: Option<u32>
+    /// What hit, such as the arrow, or again the attacker.
+    pub direct: Option<u32>
+}
+
+pub fn Packets.hurt(mut out: Packets, hurt: Hurt) {
+    begin(mut out, id.PlayClientbound.DamageEvent.index())
+    push_var(mut out.body, hurt.entity)
+    push_var(mut out.body, hurt.damage.to_u32())
+    push_optional_entity(mut out.body, hurt.cause)
+    push_optional_entity(mut out.body, hurt.direct)
+    let has_position = false
+    push_bool(mut out.body, has_position)
+    end(mut out)
+}
+
+priv fn push_optional_entity(mut out: Vec<u8>, entity: Option<u32>) {
+    match entity {
+        .Some(id) => push_var(mut out, id + 1),
+        .None => push_var(mut out, 0),
+    }
+}
+
+/// Tilts a player's own view when something hits them. `yaw` is where from, relative to their look.
+pub fn Packets.hurt_tilt(mut out: Packets, entity: u32, yaw: f32) {
+    begin(mut out, id.PlayClientbound.HurtAnimation.index())
+    push_var(mut out.body, entity)
+    push_float(mut out.body, yaw)
+    end(mut out)
+}
+
+/// Things that happen to an entity and that clients know how to show.
+@derive(Copy, Eq, Show)
+pub enum EntityEvent {
+    /// A rabbit hops, with some dust.
+    Hops
+    /// Falls over dead, with the sound.
+    Death
+    /// A thrown thing breaks into crumbs.
+    Shatter
+    /// The player finished what they ate or drank.
+    FinishedUsing
+    /// Hearts or smoke rise from an animal that a player tries to tame.
+    Tamed
+    NotTamed
+    /// A wet wolf starts to shake itself, or stops because it got wet again.
+    ShakesItself
+    StopsShaking
+    /// Hearts or smoke rise from an ocelot that a player feeds.
+    Trusts
+    Distrusts
+    ShieldBlocked
+    /// An armor stand wobbles, with the sound.
+    StandHit
+    WitchSparkles
+    /// Hearts rise from a villager.
+    VillagerLoves
+    /// Dark clouds rise from a villager.
+    VillagerAngry
+    /// Green sparks rise from a villager.
+    VillagerPleased
+    /// Sweat flies off a villager who fears a raid.
+    VillagerSweats
+    /// A zombie villager starts to turn back, with the sound.
+    CureStarts
+    /// A firework rocket bursts, with the sounds and the stars.
+    RocketBursts
+    /// A guardian starts to aim its beam, with the sound.
+    GuardianAims
+    /// A squid starts another stroke of its arms.
+    SquidStrokes
+    /// An iron golem, a creaking or a warden swings its arms.
+    SwingsArms
+    /// A totem saves a player, with the sound and the sparks.
+    CheatedDeath
+    /// Leaves a trail to where it teleported.
+    Teleported
+    /// A spawner brought it.
+    Appears
+    /// Disappears in a puff.
+    Poof
+    /// Hearts rise from an animal in love.
+    Hearts
+    /// A ravager reels, or roars and throws clients away.
+    RavagerStunned
+    RavagerRoars
+    /// Green sparks rise from a dolphin that knows a way.
+    DolphinPleased
+    /// A sheep lowers its head to the grass.
+    Grazes
+    DrownParticles
+    /// Bubbles pull a boat down, or throw it up.
+    Capsizes
+    Bounces
+    /// The fuse of a minecart with TNT burns.
+    LightsFuse
+    /// Crumbs fall from what a fox chews.
+    Chews
+    /// A fishing hook draws its catch towards the player.
+    PullsIn
+    /// A charge with a spear hits, with the sound of that.
+    ChargeHits
+    /// A goat lowers its head to ram somebody, or raises it again.
+    LowersHead
+    RaisesHead
+    /// An armadillo peeks out of its shell, with the sound.
+    Peeks
+    /// A sniffer begins to dig, with the sound.
+    Digs
+    /// The feelers of a warden twitch because it heard something.
+    TendrilsClick
+    /// A warden takes a breath for its boom.
+    ChargesBoom
+    /// A creaking sways after a blow that does nothing to it.
+    Sways
+    /// The player's debug screen leaves out places and the like, or shows them again.
+    HidesDebug
+    ShowsDebug
+}
+
+pub fn Packets.entity_event(mut out: Packets, entity: u32, event: EntityEvent) {
+    begin(mut out, id.PlayClientbound.EntityEvent.index())
+    out.body.push_u32_be(entity)
+    out.body.push(match event {
+        // What it means depends on the entity.
+        .Hops => 1,
+        .ChargeHits => 2,
+        .Death | .Shatter => 3,
+        .NotTamed => 6,
+        .Tamed => 7,
+        .ShakesItself => 8,
+        .SwingsArms => 4,
+        .RavagerStunned => 39,
+        .RavagerRoars => 69,
+        .FinishedUsing => 9,
+        .Grazes => 10,
+        .VillagerLoves => 12,
+        .VillagerAngry => 13,
+        .VillagerPleased => 14,
+        .VillagerSweats => 42,
+        .WitchSparkles => 15,
+        .CureStarts => 16,
+        .RocketBursts => 17,
+        .Hearts => 18,
+        .GuardianAims => 21,
+        .HidesDebug => 22,
+        .ShowsDebug => 23,
+        .SquidStrokes => 19,
+        .Appears => 20,
+        .ShieldBlocked => 29,
+        .PullsIn => 31,
+        .StandHit => 32,
+        .CheatedDeath => 35,
+        .DolphinPleased => 38,
+        .Distrusts => 40,
+        .Trusts => 41,
+        .Teleported => 46,
+        .StopsShaking => 56,
+        .LowersHead => 58,
+        .RaisesHead => 59,
+        .Poof => 60,
+        .TendrilsClick => 61,
+        .ChargesBoom => 62,
+        .Peeks => 64,
+        .Digs => 63,
+        .Sways => 66,
+        .DrownParticles => 67,
+        .Chews => 45,
+        .LightsFuse => 70,
+        .Capsizes => 71,
+        .Bounces => 72,
+    })
+    end(mut out)
+}
+
+/// The sparks of a critical hit on an entity, or those of an enchanted weapon.
+pub fn Packets.critical_hit(mut out: Packets, entity: u32, magic: bool) {
+    begin(mut out, id.PlayClientbound.Animate.index())
+    push_var(mut out.body, entity)
+    let sparks: u8 = if magic { 2 } else { 1 }
+    out.body.push(sparks)
+    end(mut out)
+}
+
+/// Which volume slider of the options menu applies to a sound.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum SoundSource { Master, Music, Records, Weather, Blocks, Hostile, Neutral, Players, Ambient, Voice, Ui }
+
+/// A sound at a place in the world.
+@derive(Copy)
+pub struct Sound {
+    /// The id in `gamedata.sound`.
+    pub sound: u16
+    pub source: SoundSource
+    pub at: world.Vec3
+    /// Above 1, it carries farther than 16 blocks.
+    pub volume: f32 = 1.0
+    pub pitch: f32 = 1.0
+    /// Which of the sound's variants every client picks.
+    pub seed: u64 = 0
+}
+
+pub fn Packets.sound(mut out: Packets, sound: Sound) {
+    begin(mut out, id.PlayClientbound.Sound.index())
+    // 0 would start a sound that is in no registry.
+    push_var(mut out.body, sound.sound.to_u32() + 1)
+    push_sound_place(mut out.body, sound)
+    end(mut out)
+}
+
+/// A sound that comes from wherever the entity is. Clients that do not know the entity stay silent.
+pub fn Packets.sound_from(mut out: Packets, entity: u32, sound: Sound) {
+    begin(mut out, id.PlayClientbound.SoundEntity.index())
+    push_var(mut out.body, sound.sound.to_u32() + 1)
+    push_var(mut out.body, sound.source.index().to_u32())
+    push_var(mut out.body, entity)
+    push_float(mut out.body, sound.volume)
+    push_float(mut out.body, sound.pitch)
+    out.body.push_u64_be(sound.seed)
+    end(mut out)
+}
+
+priv fn push_sound_place(mut out: Vec<u8>, sound: Sound) {
+    push_var(mut out, sound.source.index().to_u32())
+    for part in [sound.at.x, sound.at.y, sound.at.z] {
+        out.push_u32_be((part * 8.0).to_i32().to_u32())
+    }
+    push_float(mut out, sound.volume)
+    push_float(mut out, sound.pitch)
+    out.push_u64_be(sound.seed)
+}
+
+/// What clients call the slider of a kind of sound.
+pub fn SoundSource.name(source: SoundSource) -> str {
+    match source {
+        .Master => "master",
+        .Music => "music",
+        .Records => "record",
+        .Weather => "weather",
+        .Blocks => "block",
+        .Hostile => "hostile",
+        .Neutral => "neutral",
+        .Players => "player",
+        .Ambient => "ambient",
+        .Voice => "voice",
+        .Ui => "ui",
+    }
+}
+
+pub fn SoundSource.from_name(name: str) -> Option<SoundSource> {
+    for source in [
+        SoundSource.Master, .Music, .Records, .Weather, .Blocks, .Hostile, .Neutral, .Players, .Ambient, .Voice, .Ui
+    ] {
+        if source.name() == name { return .Some(source) }
+    }
+    .None
+}
+
+/// Plays a sound that the client's resource packs know under `name`, which no registry needs to have.
+/// Of `sound`, the id does not count.
+pub fn Packets.named_sound(mut out: Packets, name: str, sound: Sound) {
+    begin(mut out, id.PlayClientbound.Sound.index())
+    push_var(mut out.body, 0)
+    push_text(mut out.body, name)
+    push_bool(mut out.body, false)
+    push_sound_place(mut out.body, sound)
+    end(mut out)
+}
+
+/// Silences the sounds of a source, those called `name`, or all.
+pub fn Packets.stop_sound(mut out: Packets, source: Option<SoundSource>, name: Option<str>) {
+    begin(mut out, id.PlayClientbound.StopSound.index())
+    let flags: u8 = (if source is .Some(_) { 1 } else { 0 }) | (if name is .Some(_) { 2 } else { 0 })
+    out.body.push(flags)
+    if source is .Some(which) { push_var(mut out.body, which.index().to_u32()) }
+    if name is .Some(which) { push_text(mut out.body, which) }
+    end(mut out)
+}
+
+/// Shows `item` fly to who picked it up, with the sound. Remove the item afterwards if none is left.
+pub fn Packets.take_item(mut out: Packets, item: u32, by: u32, count: u32) {
+    begin(mut out, id.PlayClientbound.TakeItemEntity.index())
+    push_var(mut out.body, item)
+    push_var(mut out.body, by)
+    push_var(mut out.body, count)
+    end(mut out)
+}
+
+/// Fills one slot of the player's own inventory: 0 to 8 are the hotbar, 9 to 35 the rows above.
+pub fn Packets.inventory_slot(mut out: Packets, slot: u32, item: Option<items.ItemStack>) {
+    begin(mut out, id.PlayClientbound.SetPlayerInventory.index())
+    push_var(mut out.body, slot)
+    push_item(mut out.body, item)
+    end(mut out)
+}
+
+/// The green bar. `progress` goes from 0 to 1 within a level.
+pub fn Packets.experience(mut out: Packets, progress: f32, level: u32, total: u32) {
+    begin(mut out, id.PlayClientbound.SetExperience.index())
+    push_float(mut out.body, progress)
+    push_var(mut out.body, level)
+    push_var(mut out.body, total)
+    end(mut out)
+}
+
+priv const LONGEST_SMALL: f64 = 17_179_869_183.0
+/// Anything shorter is sent as zero.
+priv const SHORTEST_SMALL: f64 = 0.00003051944088384301
+
+/// A vector in six bytes for lengths up to 3: three fractions of 15 bits, and their common scale.
+priv fn push_small_vec3(mut out: Vec<u8>, value: world.Vec3) {
+    let x = bounded(value.x)
+    let y = bounded(value.y)
+    let z = bounded(value.z)
+    let longest = std.f64.max(x.abs(), std.f64.max(y.abs(), z.abs()))
+    if longest < SHORTEST_SMALL {
+        out.push(0)
+        return
+    }
+    let scale = longest.ceil()
+    let whole = scale.to_u64()
+    let more = whole > 3
+    let bits = whole & 3
+        | (if more { 4 } else { 0 })
+        | fraction(x / scale) << 3
+        | fraction(y / scale) << 18
+        | fraction(z / scale) << 33
+    out.push((bits & 0xFF).to_u8())
+    out.push((bits >> 8 & 0xFF).to_u8())
+    out.push_u32_be((bits >> 16).to_u32())
+    if more { push_var(mut out, (whole >> 2).to_u32()) }
+}
+
+priv fn bounded(value: f64) -> f64 {
+    if std.f64.is_nan(value) { 0.0 } else { std.f64.clamp(value, -LONGEST_SMALL, LONGEST_SMALL) }
+}
+
+/// From -1..1 to 0..32766.
+priv fn fraction(value: f64) -> u64 { ((value * 0.5 + 0.5) * 32766.0 + 0.5).floor().to_u64() }

@@ -1,0 +1,470 @@
+/// Scab's edge: server-list status and the Eaglercraft handshake over WebSocket, plus Bedrock RakNet ping over UDP.
+/// It is a separate, small Blood process so that it builds and runs without the game's 7 GB compile. The game itself is
+/// Bloodcraft on its Java port. This file owns sockets, buffers and timers; `client.blood` owns the WebSocket session
+/// and `bridge.blood` holds the EaglercraftX-to-Bloodcraft game bridge behind the `--core` connection.
+namespace edge
+
+priv const TOKEN_EAGLER: std.sys.Token = std.sys.Token { raw: 0 }
+priv const TOKEN_BEDROCK: std.sys.Token = std.sys.Token { raw: 1 }
+/// Tokens from here on are client ids, which start above the two listeners. The core's socket of a client uses the
+/// same id with this bit set.
+priv const FIRST_CLIENT: u64 = 2
+priv const CORE_BIT: u64 = 1 << 63
+priv const TICK_NANOS: u64 = 50_000_000
+priv const CORE_TIMEOUT: std.os.Timespec = std.os.Timespec { sec: 5, nsec: 0 }
+
+priv const READ_SIZE: u64 = 0x1_0000
+priv const READS_PER_TURN: u64 = 4
+priv const MAX_CLIENTS: u64 = 128
+/// A client that lets this much pile up has stopped reading.
+priv const MAX_OUTBOX: u64 = 0x40_0000
+/// A handshake or ping that takes longer than this is gone.
+priv const IDLE_TIME: u64 = 60_000_000_000
+priv const SWEEP_EVERY: u64 = 1_000_000_000
+priv const MAX_BUFFER: u64 = 2_000_000
+priv const ACCEPT_PAUSE: std.time.Duration = std.time.Duration { ns: 10_000_000 }
+priv const MOST_ACCEPTS: u64 = 64
+
+priv fn usage() -> str {
+    """
+    usage: scab-edge [--eagler PORT] [--bedrock PORT] [--core HOST:PORT]
+      EaglercraftX WebSocket: default 0.0.0.0:${editions.SCAB_EAGLER_PORT}
+      Bedrock RakNet ping:    default 0.0.0.0:${editions.SCAB_BEDROCK_PORT}
+      Java core (26.4.1):     default 127.0.0.1:25565
+    """
+}
+
+pub struct Edge {
+    poller: std.sys.Poller
+    eagler_listener: std.os.Fd
+    bedrock: std.os.Fd
+    clients: Vec<Client>
+    next_client: u64
+    input: std.bytes.Bytes
+    events: Vec<std.sys.PollEvent>
+    eagler_port: u16
+    bedrock_port: u16
+    core_address: std.sys.SocketAddr
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+{
+    let eagler_port: u16 = editions.SCAB_EAGLER_PORT
+    let bedrock_port: u16 = editions.SCAB_BEDROCK_PORT
+    let core_text: str = "127.0.0.1:25565"
+    let at = 0u64
+    while std.sys.Env.arg(at) is .Some(argument) {
+        if argument == "--help" || argument == "-h" {
+            std.sys.Stdio.eprintln(usage())
+            return 0
+        } else if argument == "--eagler" {
+            let .Some(text) = std.sys.Env.arg(at + 1) else { std.sys.Stdio.eprintln(usage()); return 2 }
+            let .Some(port) = parse_port(text) else { std.sys.Stdio.eprintln("edge: $text is not a port"); return 2 }
+            eagler_port = port
+            at += 1
+        } else if argument == "--bedrock" {
+            let .Some(text) = std.sys.Env.arg(at + 1) else { std.sys.Stdio.eprintln(usage()); return 2 }
+            let .Some(port) = parse_port(text) else { std.sys.Stdio.eprintln("edge: $text is not a port"); return 2 }
+            bedrock_port = port
+            at += 1
+        } else if argument == "--core" {
+            let .Some(text) = std.sys.Env.arg(at + 1) else { std.sys.Stdio.eprintln(usage()); return 2 }
+            core_text = text
+            at += 1
+        } else {
+            std.sys.Stdio.eprintln("edge: unknown argument $argument")
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        }
+        at += 1
+    }
+
+    let core_address = std.sys.SocketAddr.parse(core_text) catch { e => {
+        std.sys.Stdio.eprintln("edge: $core_text is not a host:port: ${e}")
+        return 2
+    } }
+    let eagler_listener = std.sys.Net.listen(
+        std.sys.SocketAddr.unspecified(eagler_port), std.sys.ListenOptions {},
+    ) catch { e => { std.sys.Stdio.eprintln("edge: cannot listen on TCP $eagler_port: ${e.kind}"); return 1 } }
+    std.sys.Net.set_nonblocking(eagler_listener, true) catch { e => {
+        std.sys.Net.close_quiet(move eagler_listener)
+        std.sys.Stdio.eprintln("edge: cannot set TCP $eagler_port nonblocking: ${e.kind}")
+        return 1
+    } }
+    let bedrock = std.sys.bind_udp(std.sys.SocketAddr.unspecified(bedrock_port)) catch { e => {
+        std.sys.Net.close_quiet(move eagler_listener)
+        std.sys.Stdio.eprintln("edge: cannot bind UDP $bedrock_port: ${e.kind}")
+        return 1
+    } }
+    std.sys.Net.set_nonblocking(bedrock, true) catch { e => {
+        std.sys.Net.close_quiet(move eagler_listener)
+        std.sys.Net.close_quiet(move bedrock)
+        std.sys.Stdio.eprintln("edge: cannot set UDP $bedrock_port nonblocking: ${e.kind}")
+        return 1
+    } }
+    let poller = std.sys.Poll.open() catch { e => {
+        std.sys.Net.close_quiet(move eagler_listener)
+        std.sys.Net.close_quiet(move bedrock)
+        std.sys.Stdio.eprintln("edge: cannot open the poller: ${e.kind}")
+        return 1
+    } }
+    let registered = try {
+        std.sys.Poll.register_fd(
+            mut poller, eagler_listener.borrow(), TOKEN_EAGLER, std.sys.Interest.of(.Readable),
+        )?
+        std.sys.Poll.register_fd(
+            mut poller, bedrock.borrow(), TOKEN_BEDROCK, std.sys.Interest.of(.Readable),
+        )?
+    }
+    if registered is .Err(e) {
+        std.sys.Net.close_quiet(move eagler_listener)
+        std.sys.Net.close_quiet(move bedrock)
+        let _ = std.sys.Poll.close(mut poller) catch { e => std.sys.Stdio.eprintln("edge: cannot close the poller: ${e.kind}") }
+        std.sys.Stdio.eprintln("edge: cannot watch its sockets: ${e.kind}")
+        return 1
+    }
+
+    let edge = Edge {
+        poller
+        eagler_listener
+        bedrock
+        clients: Vec.new_linear()
+        next_client: FIRST_CLIENT
+        input: std.bytes.Bytes.new()
+        events: []
+        eagler_port
+        bedrock_port
+        core_address
+    }
+    std.sys.Stdio.eprintln("edge: EaglercraftX status and handshake on ws://0.0.0.0:$eagler_port")
+    std.sys.Stdio.eprintln("edge: Bedrock server-list ping on udp://0.0.0.0:$bedrock_port")
+    std.sys.Stdio.eprintln("edge: EaglercraftX players join the Java core at $core_text")
+    run(move edge)
+}
+
+priv fn parse_port(text: str) -> Option<u16> {
+    let value = std.num.parse_u32(text) catch { std.Malformed { .. } | std.Overflow => return .None }
+    if value == 0 || value > 65535 { return .None }
+    .Some(value.to_u16())
+}
+
+priv fn run(move edge: Edge) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+{
+    let next_sweep = std.sys.Clock.now() + SWEEP_EVERY
+    loop {
+        let _ = std.sys.Poll.wait(mut edge.poller, mut edge.events, .Some(TICK_NANOS)) catch { e => {
+            std.sys.Stdio.eprintln("edge: poll failed: ${e.kind}")
+            break
+        } }
+        for event in edge.events {
+            if event.token == TOKEN_EAGLER {
+                edge.accept_clients()
+            } else if event.token == TOKEN_BEDROCK {
+                edge.hear_bedrock()
+            } else {
+                let is_core = event.token.raw & CORE_BIT != 0
+                let id = event.token.raw & 0x7FFF_FFFF_FFFF_FFFF
+                if edge.clients.find_index({ client => client.id == id }) is .Some(at) {
+                    if is_core { edge.serve_core(at, event) } else { edge.serve_client(at, event) }
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        edge.tick_clients(now)
+        if now >= next_sweep {
+            edge.sweep(now)
+            next_sweep = now + SWEEP_EVERY
+        }
+    }
+    edge.close()
+    0
+}
+
+/// Takes every Eaglercraft client that waits. The listener is nonblocking, so this ends on WouldBlock.
+priv fn Edge.accept_clients(mut edge: Edge) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..MOST_ACCEPTS {
+        let fd = std.sys.Net.accept_nonblocking(edge.eagler_listener) catch {
+            e => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) { std.sys.Clock.sleep(ACCEPT_PAUSE) }
+                return
+            }
+        }
+        if edge.clients.len() >= MAX_CLIENTS {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let id = edge.next_client
+        let watched = try std.sys.Poll.register_fd(
+            mut edge.poller, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable),
+        )
+        if watched is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        edge.next_client += 1
+        let now = std.sys.Clock.now()
+        edge.clients.push_linear(Client {
+            id
+            fd: move fd
+            buffer: []
+            outbox: std.bytes.Bytes.new()
+            sent: 0
+            awaits_room: false
+            closing: false
+            deadline: 0
+            last_seen: now
+            upgraded: false
+            stage: 0
+            name: ""
+            uuid: std.Uuid.nil()
+            got_skin: false
+            got_ready: false
+            fragment_kind: 0
+            fragment: []
+            wants_core: false
+            core_fd: .None
+            core_frames: editions.core_frames()
+            core_state: 0
+            placed: false
+            player_x: 0.0
+            player_y: 0.0
+            player_z: 0.0
+            player_yaw: 0.0
+            player_pitch: 0.0
+            chunk_x: 0
+            chunk_z: 0
+            core_token: 0
+            next_tick: 0
+        })
+    }
+}
+
+/// Answers Bedrock pings and ignores all other datagrams.
+priv fn Edge.hear_bedrock(mut edge: Edge) needs { std.sys.Net, std.sys.Stdio } {
+    for _ in 0..16 {
+        edge.input.clear()
+        let .Ok(info) = (try std.sys.Net.recv_from(edge.bedrock, mut edge.input, 0xFFFF)) else { return }
+        if editions.raknet_is_ping(edge.input.view_of()) {
+            let time = editions.raknet_ping_time(edge.input.view_of()) ?? 0
+            let motd = editions.raknet_motd(
+                editions.SCAB_NAME, editions.SCAB_BEDROCK_PROTOCOL, editions.SCAB_BEDROCK_VERSION, 0,
+                editions.SCAB_MAX_PLAYERS, editions.SCAB_SERVER_ID.to_i64(), editions.SCAB_MOTD_LINE2, edge.bedrock_port,
+            )
+            let pong = editions.raknet_pong(time, editions.SCAB_SERVER_ID, motd)
+            let _ = std.sys.Net.send_to(edge.bedrock, info.addr, pong) catch { e => {
+                std.sys.Stdio.eprintln("edge: cannot answer a Bedrock ping: ${e.kind}")
+                continue
+            } }
+        }
+    }
+}
+
+priv fn Edge.serve_client(mut edge: Edge, at: u64, event: std.sys.PollEvent)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+{
+    if event.readable || event.hangup || event.error {
+        if !edge.read(at) { return }
+    }
+    edge.push_client(at)
+}
+
+/// Reads what arrived, applies it to the client and returns false when the client is gone.
+priv fn Edge.read(mut edge: Edge, at: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    for _ in 0..READS_PER_TURN {
+        edge.input.clear()
+        let count = std.sys.Net.recv_upto(edge.clients[at].fd, mut edge.input, READ_SIZE) catch {
+            e => {
+                if e.kind is std.sys.IoKind.WouldBlock { return true }
+                edge.drop_client(at)
+                return false
+            }
+        }
+        if count == 0 {
+            edge.drop_client(at)
+            return false
+        }
+        if edge.clients[at].closing { continue }
+        edge.clients[at].last_seen = std.sys.Clock.now()
+        edge.clients[at].buffer.push_bytes(edge.input.view_of())
+        if edge.clients[at].buffer.len() > MAX_BUFFER {
+            edge.clients[at].kick_ws(1009, "message too big")
+            continue
+        }
+        edge.clients[at].process()
+        edge.open_core(at)
+    }
+    true
+}
+
+/// Sends what waits for a client, and closes it when that was the last of it.
+priv fn Edge.push_client(mut edge: Edge, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    while edge.clients[at].sent < edge.clients[at].outbox.len() {
+        let sent = edge.clients[at].sent
+        let sending = try std.sys.Net.send_from(edge.clients[at].fd, edge.clients[at].outbox, sent)
+        match sending {
+            .Ok(count) => { edge.clients[at].sent += count }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock { break }
+                edge.drop_client(at)
+                return
+            }
+        }
+    }
+    let waiting = edge.clients[at].outbox.len() - edge.clients[at].sent
+    if waiting == 0 {
+        edge.clients[at].outbox.clear()
+        edge.clients[at].sent = 0
+        if edge.clients[at].closing {
+            edge.drop_client(at)
+            return
+        }
+    } else if waiting > MAX_OUTBOX {
+        edge.drop_client(at)
+        return
+    } else if edge.clients[at].sent >= READ_SIZE {
+        let sent = edge.clients[at].sent
+        edge.clients[at].outbox.consume(sent)
+        edge.clients[at].sent = 0
+    }
+    if edge.clients[at].awaits_room != (waiting > 0) {
+        edge.clients[at].awaits_room = waiting > 0
+        let interest = std.sys.Interest.of(.Readable)
+        if waiting > 0 { interest = interest.with(.Writable) }
+        let token = std.sys.Token { raw: edge.clients[at].id }
+        if (try std.sys.Poll.modify_fd(mut edge.poller, edge.clients[at].fd.borrow(), token, interest)) is .Err(_) {
+            edge.drop_client(at)
+        }
+    }
+}
+
+priv fn Edge.drop_client(mut edge: Edge, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let gone = edge.clients.try_remove(at)
+    match move gone {
+        .Some(client) => {
+            let _ = std.sys.Poll.deregister_fd(mut edge.poller, client.fd.borrow()) catch { e => std.sys.Stdio.eprintln("edge: cannot deregister a client: ${e.kind}") }
+            if client.core_fd is .Some(core_fd) {
+                let _ = std.sys.Poll.deregister_fd(mut edge.poller, core_fd.borrow()) catch { e => std.sys.Stdio.eprintln("edge: cannot deregister the core: ${e.kind}") }
+            }
+            Client.close(move client)
+        }
+        .None => (),
+    }
+}
+
+priv fn Client.close(move client: Client) needs { std.sys.Net } {
+    let Client { fd, core_fd, .. } = move client
+    std.sys.Net.close_quiet(move fd)
+    if move core_fd is .Some(core) { std.sys.Net.close_quiet(move core) }
+}
+
+priv fn Edge.sweep(mut edge: Edge, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let at = edge.clients.len()
+    while at > 0 {
+        at -= 1
+        let closing = edge.clients[at].closing
+        if (closing && now >= edge.clients[at].deadline)
+            || (!closing && now - edge.clients[at].last_seen >= IDLE_TIME) {
+            edge.drop_client(at)
+        }
+    }
+}
+
+priv fn Edge.close(move edge: Edge) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let _ = std.sys.Poll.close(mut edge.poller) catch { e => std.sys.Stdio.eprintln("edge: cannot close the poller: ${e.kind}") }
+    edge.clients.drain_with { move client => Client.close(move client) }
+    std.sys.Net.close_quiet(move edge.eagler_listener)
+    std.sys.Net.close_quiet(move edge.bedrock)
+}
+
+/// Opens the TCP connection to the Java core once a client sent its Java Login Start. The connection is a normal
+/// offline client of the core; the bridge in `bridge.blood` drives the rest.
+priv fn Edge.open_core(mut edge: Edge, at: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if !edge.clients[at].wants_core || edge.clients[at].core_state != 0 { return }
+    if edge.clients[at].core_fd is .Some(_) { return }
+    let fd = std.sys.Net.connect(edge.core_address, .Some(CORE_TIMEOUT)) catch { e => {
+        std.sys.Stdio.eprintln("edge: cannot connect to the core: ${e.kind}")
+        edge.clients[at].core_state = 4
+        edge.clients[at].bridge_fail("Cannot reach the Bloodcraft core.")
+        return
+    } }
+    std.sys.Net.set_nonblocking(fd, true) catch { e => {
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Stdio.eprintln("edge: cannot watch the core connection: ${e.kind}")
+        edge.clients[at].core_state = 4
+        edge.clients[at].bridge_fail("Cannot reach the Bloodcraft core.")
+        return
+    } }
+    let token = std.sys.Token { raw: edge.clients[at].id | CORE_BIT }
+    let watched = try std.sys.Poll.register_fd(mut edge.poller, fd.borrow(), token, std.sys.Interest.of(.Readable))
+    if watched is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        edge.clients[at].core_state = 4
+        edge.clients[at].bridge_fail("Cannot reach the Bloodcraft core.")
+        return
+    }
+    let core_place: Option<std.os.Fd> = .Some(move fd)
+    std.mem.swap(mut core_place, mut edge.clients[at].core_fd)
+    if move core_place is .Some(old_core) { std.sys.Net.close_quiet(move old_core) }
+    edge.clients[at].core_state = 1
+    let login = editions.core_login("localhost", 25565, edge.clients[at].name, edge.clients[at].uuid)
+    edge.clients[at].to_core(login)
+}
+
+priv fn Edge.serve_core(mut edge: Edge, at: u64, event: std.sys.PollEvent)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+{
+    if event.readable || event.hangup || event.error {
+        if !edge.read_core(at) { return }
+    }
+    edge.push_client(at)
+}
+
+/// Reads what the core sent and runs it through the bridge. Keeps the WebSocket open so the client gets a reason.
+priv fn Edge.read_core(mut edge: Edge, at: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if edge.clients[at].core_state == 4 { return true }
+    for _ in 0..READS_PER_TURN {
+        let .Some(core_fd) = edge.clients[at].core_fd else { return true }
+        edge.input.clear()
+        let count = std.sys.Net.recv_upto(core_fd, mut edge.input, READ_SIZE) catch { e => {
+            if e.kind is std.sys.IoKind.WouldBlock { return true }
+            edge.clients[at].core_state = 4
+            edge.clients[at].bridge_fail("Lost connection to the Bloodcraft core.")
+            edge.close_core(at)
+            return true
+        } }
+        if count == 0 {
+            edge.clients[at].core_state = 4
+            edge.clients[at].bridge_fail("Lost connection to the Bloodcraft core.")
+            edge.close_core(at)
+            return true
+        }
+        edge.clients[at].last_seen = std.sys.Clock.now()
+        let alive = edge.clients[at].core_input(edge.input.view_of())
+        if !alive {
+            edge.close_core(at)
+            return true
+        }
+    }
+    true
+}
+
+/// Stops watching a core socket after the bridge ended. The socket itself closes with the client.
+priv fn Edge.close_core(mut edge: Edge, at: u64) needs { std.sys.Poll, std.sys.Stdio } {
+    if edge.clients[at].core_fd is .Some(core_fd) {
+        let _ = std.sys.Poll.deregister_fd(mut edge.poller, core_fd.borrow()) catch { e => {
+            std.sys.Stdio.eprintln("edge: cannot deregister the core: ${e.kind}")
+        } }
+    }
+}
+
+/// Sends the core's 20 Hz tick end for players in the bridge, so that time, effects and movement keep running.
+priv fn Edge.tick_clients(mut edge: Edge, now: u64) needs { std.sys.Net, std.sys.Stdio } {
+    for at in 0..edge.clients.len() {
+        if edge.clients[at].core_state == 3 && !edge.clients[at].closing && now >= edge.clients[at].next_tick {
+            edge.clients[at].next_tick = now + TICK_NANOS
+            edge.clients[at].to_core(editions.core_play_tick_end())
+        }
+    }
+}

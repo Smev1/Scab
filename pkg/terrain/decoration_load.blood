@@ -1,0 +1,324 @@
+/// Reading what decorates a dimension from data packs.
+namespace terrain
+
+/// A bound on how many places one modifier can make, the same as vanilla's.
+const MOST_PLACES: i32 = 256
+
+/// The names of all features of `biomes`, which of them each biome has by step, and the order in which chunks get them.
+priv fn ordered_features(data: WorldgenData, biomes: [world.Biome]) -> (Vec<str>, Vec<Vec<Vec<u32>>>, Vec<Vec<u32>>) fails { DataError } {
+    let names: Vec<str> = []
+    let numbers: Map<str, u32> = Map.new()
+    let lists: Vec<Vec<Vec<u32>>> = []
+    for biome in biomes {
+        let steps: Vec<Vec<u32>> = []
+        for step in biome_features(data, biome)? {
+            let list: Vec<u32> = []
+            for name in step {
+                let number = numbers.lookup(name) ?? names.len().to_u32()
+                if number.to_u64() == names.len() {
+                    names.push(name.clone())
+                    numbers.insert(name.clone(), number)
+                }
+                list.push(number)
+            }
+            steps.push(move list)
+        }
+        lists.push(move steps)
+    }
+    let order = order_features(lists)?
+    (names, lists, order)
+}
+
+/// Reads the features of `biomes`, which are in the order in which the dimension names them.
+priv fn load_decorations(data: WorldgenData, heights: HeightRange, biomes: [world.Biome]) -> Decorations fails { DataError } {
+    let decorations = Decorations { biome_count: biome_count(data).to_u64() }
+    let (names, lists, order) = try { ordered_features(data, biomes)? } catch { problem => {
+        // Biomes of packs can contradict each other about what comes first.
+        let .Some(own) = with_own_shapes(data) else { fail problem }
+        decorations.problems.push(problem.clone())
+        decorations.has_own_order = true
+        (try ordered_features(own, biomes)).ok() ?? { fail problem }
+    } }
+    for step in 0..order.len() {
+        for index in 0..order[step].len() {
+            let number = order[step][index]
+            let found = match (try load_planting(data, heights, names[number.to_u64()], 0)) {
+                .Ok(planting) => planting
+                .Err(e) => {
+                    if !data.has_packs { fail e }
+                    decorations.problems.push(e)
+                    let own = own_files(data)
+                    // Only the biomes of a pack ask for what the game does not have.
+                    if !own.has("placed_feature/${names[number.to_u64()]}") { continue }
+                    load_planting(own, heights, names[number.to_u64()], 0)?
+                }
+            }
+            let .Some(planting) = found else { continue }
+            let starts_in = Vec.filled(biome_count(data).to_u64(), false)
+            let grows_in = starts_in.clone()
+            for i in 0..biomes.len {
+                let id = biomes[i].id.to_u64()
+                for other in 0..lists[i].len() {
+                    if !lists[i][other].contains(number) { continue }
+                    grows_in[id] = true
+                    if other == step { starts_in[id] = true }
+                }
+            }
+            let turn = FeatureTurn { step: step.to_u32(), index: index.to_u32() }
+            decorations.features.push(PlacedFeature { turn, planting, starts_in, grows_in })
+        }
+    }
+    decorations
+}
+
+/// The names of the features in a biome, by step.
+priv fn biome_features(data: WorldgenData, biome: world.Biome) -> Vec<Vec<str>> fails { DataError } {
+    // Without packs, nothing grows in the biomes that only they have.
+    if biome.id >= biome_count(data) { return [] }
+    let file = file_of_biome(data, biome.id)
+    try { read_biome_features(data.open(file)?)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+}
+
+priv fn read_biome_features(json: std.json.Cursor) -> Vec<Vec<str>> fails { std.json.Bad, DataError } {
+    let steps: Vec<Vec<str>> = []
+    let lists = json.field("features")?
+    while lists.next_elem()? is .Some(list) { steps.push(read_name_list(list, "features")?) }
+    steps
+}
+
+/// Reads a feature and where to place it, or nothing if this server cannot make its kind yet.
+priv fn load_planting(data: WorldgenData, heights: HeightRange, name: str, depth: u32) -> Option<Planting> fails { DataError } {
+    let file = "placed_feature/$name"
+    let json = data.open(file)?
+    try { read_planting(data, json, heights, depth)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+}
+
+/// Reads a feature with its placement, or the name of a file with one.
+priv fn read_planting(data: WorldgenData, json: std.json.Cursor, heights: HeightRange, depth: u32) -> Option<Planting> fails { std.json.Bad, DataError } {
+    if depth > MOST_NESTING { fail unsupported("features are nested too deeply") }
+    if json.kind()? == .Str { return load_planting(data, heights, local_name(json.as_str()?), depth + 1)? }
+    let .Some(feature) = read_feature(data, json.field("feature")?, heights, depth)? else { return .None }
+    .Some(Planting { feature, placement: read_placement(data, json.field("placement")?, heights)? })
+}
+
+/// Reads a feature, or the name of a file with one.
+priv fn read_feature(data: WorldgenData, json: std.json.Cursor, heights: HeightRange, depth: u32) -> Option<Feature> fails { std.json.Bad, DataError } {
+    if json.kind()? == .Str { return read_named_feature(data, local_name(json.as_str()?), heights, depth)? }
+    read_feature_kind(data, json, heights, depth)?
+}
+
+priv fn read_named_feature(data: WorldgenData, name: str, heights: HeightRange, depth: u32) -> Option<Feature> fails { DataError } {
+    if depth > MOST_NESTING { fail unsupported("features are nested too deeply") }
+    let file = "feature/$name"
+    let root = data.open(file)?
+    try { read_feature_kind(data, root, heights, depth)? } catch {
+        std.json.Bad { at, expected, .. } => fail bad_json(file, at, expected)
+        e => fail in_file(e, file)
+    }
+}
+
+priv fn read_feature_kind(data: WorldgenData, json: std.json.Cursor, heights: HeightRange, depth: u32) -> Option<Feature> fails { std.json.Bad, DataError } {
+    match local_name(json.field("type")?.as_str()?) {
+        "ore" => .Some(.Ore { ore: read_ore(json)? })
+        "scattered_ore" => .Some(.ScatteredOre { ore: read_ore(json)? })
+        "simple_block" => .Some(.Block { choice: read_choice(data, json.field("to_place")?, heights)? })
+        "block_column" => {
+            let layers: Vec<(IntProvider, StateChoice)> = []
+            let items = json.field("layers")?
+            while items.next_elem()? is .Some(item) {
+                let size = read_int_provider(item.field("height")?)?
+                size.min = clamp_i32(size.min, 0, MOST_COLUMN)
+                size.max = clamp_i32(size.max, 0, MOST_COLUMN)
+                layers.push((size, read_choice(data, item.field("provider")?, heights)?))
+            }
+            .Some(.Column { column: Column {
+                layers, way: read_face(json.field("direction")?)?, free: read_predicate(data, json.field("allowed_placement")?, heights)?
+                keep_tip: json.field("prioritize_tip")?.as_bool()?
+            } })
+        }
+        "single_block_pillar" => {
+            let cap: Vec<Planting> = []
+            if json.opt_field("cap_feature")? is .Some(feature) {
+                let .Some(planting) = read_planting(data, feature, heights, depth + 1)? else { return .None }
+                cap.push(planting)
+            }
+            .Some(.Pillar { pillar: Pillar {
+                block: read_choice(data, json.field("block")?, heights)?
+                free: if json.opt_field("can_replace")? is .Some(check) { read_predicate(data, check, heights)? } else { .Always }
+                way: read_face(json.field("direction")?)?
+                chance: if json.opt_field("chance_to_continue")? is .Some(chance) { json_f32(chance)? } else { 1.0 }
+                cap
+            } })
+        }
+        "tree" => {
+            let .Some(tree) = read_tree(data, json, heights, depth)? else { return .None }
+            .Some(.Tree { tree })
+        }
+        "fallen_tree" => {
+            let .Some(tree) = read_fallen_tree(data, json, heights, depth)? else { return .None }
+            .Some(.FallenTree { tree })
+        }
+        "random_selector" => {
+            let options: Vec<(f32, Planting)> = []
+            let items = json.field("features")?
+            while items.next_elem()? is .Some(item) {
+                let .Some(planting) = read_planting(data, item.field("feature")?, heights, depth + 1)? else { return .None }
+                options.push((json_f32(item.field("chance")?)?, planting))
+            }
+            let .Some(other) = read_planting(data, json.field("default")?, heights, depth + 1)? else { return .None }
+            .Some(.FirstPicked { options, other: [other] })
+        }
+        "weighted_random_selector" => {
+            let options: Vec<(i32, Planting)> = []
+            let total: i32 = 0
+            let items = json.field("features")?
+            while items.next_elem()? is .Some(item) {
+                let .Some(planting) = read_planting(data, item.field("data")?, heights, depth + 1)? else { return .None }
+                options.push((read_weight(item, mut total)?, planting))
+            }
+            some_weight(total)?
+            .Some(.Weighted { total, options })
+        }
+        "random_boolean_selector" => {
+            let .Some(first) = read_planting(data, json.field("feature_true")?, heights, depth + 1)? else { return .None }
+            let .Some(second) = read_planting(data, json.field("feature_false")?, heights, depth + 1)? else { return .None }
+            .Some(.Either { options: [first, second] })
+        }
+        "simple_random_selector" => {
+            let .Some(options) = read_parts(data, json, heights, depth)? else { return .None }
+            .Some(.AnyOf { options })
+        }
+        "sequence" => {
+            let .Some(parts) = read_parts(data, json, heights, depth)? else { return .None }
+            .Some(.Sequence { parts })
+        }
+        "overlay" => {
+            let .Some(parts) = read_parts(data, json, heights, depth)? else { return .None }
+            .Some(.Together { parts })
+        }
+        "no_op" => .Some(.Nothing)
+        kind => read_landform(data, json, kind, heights, depth)?
+    }
+}
+
+/// How high a layer of a column can be.
+const MOST_COLUMN: i32 = 4096
+
+/// Reads the `features` of a feature that is made of others, or nothing if one of them cannot be made yet.
+priv fn read_parts(data: WorldgenData, json: std.json.Cursor, heights: HeightRange, depth: u32) -> Option<Vec<Planting>> fails { std.json.Bad, DataError } {
+    let parts: Vec<Planting> = []
+    let items = json.field("features")?
+    if items.kind()? != .Array {
+        let .Some(only) = read_planting(data, items, heights, depth + 1)? else { return .None }
+        return .Some([only])
+    }
+    while items.next_elem()? is .Some(item) {
+        let .Some(part) = read_planting(data, item, heights, depth + 1)? else { return .None }
+        parts.push(part)
+    }
+    if parts.is_empty() { fail unsupported("features is empty") }
+    .Some(parts)
+}
+
+priv fn read_placement(data: WorldgenData, json: std.json.Cursor, heights: HeightRange) -> Vec<Modifier> fails { std.json.Bad, DataError } {
+    let list: Vec<Modifier> = []
+    let items = json
+    while items.next_elem()? is .Some(item) { list.push(read_modifier(data, item, heights)?) }
+    list
+}
+
+priv fn read_modifier(data: WorldgenData, json: std.json.Cursor, heights: HeightRange, depth: u32 = 0) -> Modifier fails { std.json.Bad, DataError } {
+    if depth > MOST_NESTING { fail unsupported("placement modifiers are nested too deeply") }
+    let kind = local_name(json.field("type")?.as_str()?)
+    match kind {
+        "count" => .Count { count: read_count(json)? }
+        "count_on_every_layer" => .EveryLayer { count: read_count(json)? }
+        "noise_based_count" => {
+            let scale = json.field("noise_factor")?.as_f64()?
+            if scale == 0.0 { fail unsupported("noise_factor is 0") }
+            .NoiseCount { ratio: json_i32(json.field("noise_to_count_ratio")?)?, scale, offset: json.f64_or("noise_offset", 0.0)? }
+        }
+        "noise_threshold_count" => .NoiseSteps {
+            level: json.field("noise_level")?.as_f64()?
+            below: clamp_i32(json_i32(json.field("below_noise")?)?, 0, MOST_PLACES)
+            above: clamp_i32(json_i32(json.field("above_noise")?)?, 0, MOST_PLACES)
+        }
+        "in_square" => .InSquare
+        "height_range" => .Height { height: read_height_provider(json.field("height")?, heights)? }
+        "heightmap" => .OnGround { map: read_height_kind(json.field("heightmap")?)? }
+        "offset" => .Offset { x: read_shift(json, "x")?, y: read_shift(json, "y")?, z: read_shift(json, "z")? }
+        "environment_scan" => {
+            let steps = small_i32(json.field("max_steps")?)?
+            if steps < 1 || steps > 32 { fail unsupported("max_steps is out of range") }
+            .Scan {
+                way: read_face(json.field("direction_of_search")?)?
+                target: read_predicate(data, json.field("target_condition")?, heights)?
+                allowed: if json.opt_field("allowed_search_condition")? is .Some(check) { read_predicate(data, check, heights)? } else { .Always }
+                steps
+            }
+        }
+        "fixed_placement" => {
+            let places: Vec<world.BlockPos> = []
+            let items = json.field("positions")?
+            while items.next_elem()? is .Some(item) {
+                places.push(read_block_pos(item)?)
+            }
+            .Fixed { places }
+        }
+        "randomly_selected" => {
+            let modifiers: Vec<Modifier> = []
+            let items = json.field("placements")?
+            while items.next_elem()? is .Some(item) { modifiers.push(read_modifier(data, item, heights, depth + 1)?) }
+            if modifiers.is_empty() { fail unsupported("placements is empty") }
+            .OneOf { modifiers }
+        }
+        "cuboid" => .Box {
+            width: read_bounded(json, "xz_size", 1, 16)?, height: read_bounded(json, "y_size", 1, 16)?
+            edges: json.bool_or("include_edges", true)?, inside: json.bool_or("include_interior", true)?
+        }
+        "biome" => .InBiome
+        "block_predicate_filter" => .Where { check: read_predicate(data, json.field("predicate")?, heights)? }
+        "rarity_filter" => {
+            let chance = small_i32(json.field("chance")?)?
+            if chance < 1 { fail unsupported("a chance below 1") }
+            .Chance { chance: 1.0 / chance.to_f32() }
+        }
+        "random_chance" => .Chance { chance: json_f32(json.field("chance")?)? }
+        "surface_water_depth_filter" => .WaterDepth { most: json_i32(json.field("max_water_depth")?)? }
+        "surface_relative_threshold_filter" => .NearGround {
+            map: read_height_kind(json.field("heightmap")?)?
+            low: if json.opt_field("min_inclusive")? is .Some(low) { json_i32(low)? } else { std.i32.MIN }
+            high: if json.opt_field("max_inclusive")? is .Some(high) { json_i32(high)? } else { std.i32.MAX }
+        }
+        _ => fail unsupported("unknown placement modifier $kind")
+    }
+}
+
+priv fn read_count(json: std.json.Cursor) -> IntProvider fails { std.json.Bad, DataError } {
+    let count = read_int_provider(json.field("count")?)?
+    count.min = clamp_i32(count.min, 0, MOST_PLACES)
+    count.max = clamp_i32(count.max, 0, MOST_PLACES)
+    count
+}
+
+/// Reads how far to move along an axis, which is at most 16 blocks.
+priv fn read_shift(json: std.json.Cursor, axis: str) -> IntProvider fails { std.json.Bad, DataError } {
+    let shift = read_int_provider(json.field(axis)?)?
+    shift.min = clamp_i32(shift.min, -16, 16)
+    shift.max = clamp_i32(shift.max, -16, 16)
+    shift
+}
+
+priv fn read_block_pos(json: std.json.Cursor) -> world.BlockPos fails { std.json.Bad, DataError } {
+    let xyz: Vec<i32> = []
+    let items = json
+    while items.next_elem()? is .Some(value) { xyz.push(json_i32(value)?) }
+    if xyz.len() != 3 { fail unsupported("a position without three numbers") }
+    world.BlockPos { x: xyz[0], y: xyz[1], z: xyz[2] }
+}

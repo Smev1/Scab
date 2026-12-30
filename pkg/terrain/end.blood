@@ -1,0 +1,230 @@
+/// What stands in the End: chorus plants, small islands, gateways, and the pillars around the portal.
+namespace terrain
+
+/// How far a chorus plant goes from its foot.
+const CHORUS_REACH: i32 = 8
+
+priv fn place_chorus(mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    let ground = gamedata.block_of(world.BlockState { id: land.block(at.neighbor(.Down)) })
+    if !land.is_air(at) || !gamedata.block_tag.SUPPORTS_CHORUS_PLANT.contains(ground.id) { return false }
+    place_chorus_stem(mut land, at)
+    grow_chorus(mut land, mut r, at, at, 0)
+    true
+}
+
+priv fn grow_chorus(mut land: Region, mut r: Random, at: world.BlockPos, foot: world.BlockPos, depth: u32) {
+    let height = r.next_below(4) + 1
+    if depth == 0 { height += 1 }
+    let top = at
+    for _ in 0..height {
+        let next = top.neighbor(.Up)
+        if !is_apart(land, next, .None) { return }
+        place_chorus_stem(mut land, next)
+        place_chorus_stem(mut land, top)
+        top = next
+    }
+    let branches = false
+    if depth < 4 {
+        let count = r.next_below(4)
+        if depth == 0 { count += 1 }
+        for _ in 0..count {
+            let way = any_direction(mut r)
+            let next = top.neighbor(way)
+            if abs_i32(next.x - foot.x) >= CHORUS_REACH || abs_i32(next.z - foot.z) >= CHORUS_REACH { continue }
+            if !land.is_air(next) || !land.is_air(next.neighbor(.Down)) || !is_apart(land, next, .Some(way.opposite())) { continue }
+            branches = true
+            place_chorus_stem(mut land, next)
+            place_chorus_stem(mut land, top)
+            grow_chorus(mut land, mut r, next, foot, depth + 1)
+        }
+    }
+    if !branches { land.set(top, blocks.with_number(gamedata.state.CHORUS_FLOWER, .Age, 5).id) }
+}
+
+/// Whether there is only air around a place, but for one side.
+priv fn is_apart(land: Region, at: world.BlockPos, but: Option<world.Face>) -> bool {
+    world.HORIZONTAL_FACES.all({ face => Option.Some(face) == but || land.is_air(at.neighbor(face)) })
+}
+
+/// A stem that is joined to the ones around it.
+priv fn place_chorus_stem(mut land: Region, at: world.BlockPos) {
+    let stem = gamedata.state.CHORUS_PLANT
+    for face in world.FACES {
+        let beside = gamedata.block_of(world.BlockState { id: land.block(at.neighbor(face)) })
+        let stands = face == .Down && gamedata.block_tag.SUPPORTS_CHORUS_PLANT.contains(beside.id)
+        let joins = stands || beside == gamedata.block.CHORUS_PLANT || beside == gamedata.block.CHORUS_FLOWER
+        stem = blocks.with_on(stem, blocks.side_prop(face), joins)
+    }
+    land.set(at, stem.id)
+}
+
+/// One of the islands far from the middle.
+priv fn place_end_island(mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    for pos in end_island(mut r, at) { land.set(pos, gamedata.state.END_STONE.id) }
+    true
+}
+
+/// The blocks of end stone that make up an island below `at`.
+pub fn end_island(mut r: Random, at: world.BlockPos) -> Vec<world.BlockPos> {
+    let island: Vec<world.BlockPos> = []
+    let size = r.next_below(3).to_f32() + 4.0
+    let y: i32 = 0
+    while size > 0.5 {
+        let edge = size.ceil().to_i32()
+        for x in -edge..edge + 1 {
+            for z in -edge..edge + 1 {
+                if (x * x + z * z).to_f32() <= (size + 1.0) * (size + 1.0) { island.push(moved(at, x, y, z)) }
+            }
+        }
+        size -= r.next_below(2).to_f32() + 0.5
+        y -= 1
+    }
+    island
+}
+
+/// Where a gateway leads. Those without an exit look for one when somebody goes through.
+@derive(Copy)
+pub struct GatewayExit { at: world.BlockPos, is_exact: bool }
+
+priv fn place_gateway(mut land: Region, at: world.BlockPos, exit: Option<GatewayExit>) -> bool {
+    for (pos, state) in end_gateway(at) { land.set(pos, state.id) }
+    if exit is .Some(to) {
+        let data = nbt.Compound.new()
+        data.insert("exit_portal", .IntArray([to.at.x, to.at.y, to.at.z]))
+        if to.is_exact { data.insert("ExactTeleport", .from_bool(true)) }
+        land.fill_block(at, data)
+    }
+    true
+}
+
+/// The blocks of an End gateway with its portal at `at`, and the air that it clears around itself.
+pub fn end_gateway(at: world.BlockPos) -> Vec<(world.BlockPos, world.BlockState)> {
+    let parts: Vec<(world.BlockPos, world.BlockState)> = []
+    for y in -2..3i32 {
+        for x in -1..2i32 {
+            for z in -1..2i32 {
+                let is_post = x == 0 && z == 0
+                let state = if y == 0 {
+                    if is_post { gamedata.state.END_GATEWAY } else { world.AIR }
+                } else if abs_i32(y) == 2 {
+                    if is_post { gamedata.state.BEDROCK } else { world.AIR }
+                } else {
+                    if x == 0 || z == 0 { gamedata.state.BEDROCK } else { world.AIR }
+                }
+                parts.push((moved(at, x, y, z), state))
+            }
+        }
+    }
+    parts
+}
+
+/// A pillar of obsidian with a crystal on top.
+@derive(Copy)
+pub struct EndPillar { pub x: i32, pub z: i32, pub radius: i32, pub height: i32, is_guarded: bool }
+
+const END_PILLARS: u64 = 10
+
+/// The pillars that a seed gives, with their sizes in random order.
+pub fn end_pillars(seed: i64) -> Vec<EndPillar> {
+    let first = Random.legacy(seed)
+    let order = Random.legacy(first.next_i64() & 65535)
+    let sizes: Vec<i32> = [i.to_i32() for i in 0..END_PILLARS]
+    shuffle(mut sizes, mut order)
+    let pillars: Vec<EndPillar> = []
+    for i in 0..END_PILLARS {
+        let (sin, cos) = exact_sin_cos(2.0 * (-std.f64.PI + std.f64.PI / 10.0 * i.to_f64()))
+        let size = sizes[i]
+        pillars.push(EndPillar {
+            x: (42.0 * cos).floor().to_i32(), z: (42.0 * sin).floor().to_i32(), radius: 2 + size / 3, height: 76 + size * 3
+            is_guarded: size == 1 || size == 2
+        })
+    }
+    pillars
+}
+
+/// Where the crystal of a pillar stands.
+pub fn EndPillar.top(p: EndPillar) -> world.BlockPos { world.BlockPos { x: p.x, y: p.height + 1, z: p.z } }
+
+/// Places those of the pillars whose middle is in the chunk.
+priv fn place_pillars(given: Vec<EndPillar>, mut land: Region, mut r: Random, at: world.BlockPos) -> bool {
+    for p in (if given.is_empty() { end_pillars(land.seed) } else { given.clone() }) {
+        if p.top().chunk() != at.chunk() { continue }
+        for (pos, state) in p.blocks(land.height.min_y()) { land.set(pos, state.id) }
+        land.put_crystal(p.top(), r.next_f32() * 360.0)
+    }
+    true
+}
+
+/// The blocks of a pillar from `floor` up, with the air around its top. Later ones replace earlier ones.
+pub fn EndPillar.blocks(p: EndPillar, floor: i32) -> Vec<(world.BlockPos, world.BlockState)> {
+    let parts: Vec<(world.BlockPos, world.BlockState)> = []
+    for x in -p.radius..p.radius + 1 {
+        for z in -p.radius..p.radius + 1 {
+            let is_inside = x * x + z * z <= p.radius * p.radius + 1
+            for y in floor..p.height + 11 {
+                let place = world.BlockPos { x: p.x + x, y, z: p.z + z }
+                if is_inside && y < p.height {
+                    parts.push((place, gamedata.state.OBSIDIAN))
+                } else if y > 65 {
+                    parts.push((place, world.AIR))
+                }
+            }
+        }
+    }
+    if p.is_guarded { p.add_cage(mut parts) }
+    parts.push((p.top().neighbor(.Down), gamedata.state.BEDROCK))
+    parts.push((p.top(), gamedata.state.FIRE))
+    parts
+}
+
+/// Iron bars around a crystal.
+priv fn EndPillar.add_cage(p: EndPillar, mut parts: Vec<(world.BlockPos, world.BlockState)>) {
+    for x in -2..3i32 {
+        for z in -2..3i32 {
+            for y in 0..4i32 {
+                let is_top = y == 3
+                if abs_i32(x) != 2 && abs_i32(z) != 2 && !is_top { continue }
+                let (along_z, along_x) = (abs_i32(x) == 2 || is_top, abs_i32(z) == 2 || is_top)
+                let bars = gamedata.state.IRON_BARS
+                for (side, joins) in [
+                    (blocks.Prop.North, along_z && z != -2), (blocks.Prop.South, along_z && z != 2)
+                    (blocks.Prop.West, along_x && x != -2), (blocks.Prop.East, along_x && x != 2)
+                ] { bars = blocks.with_on(bars, side, joins) }
+                parts.push((world.BlockPos { x: p.x + x, y: p.height + y, z: p.z + z }, bars))
+            }
+        }
+    }
+}
+
+/// The exit portal of the End with the middle of its basin at `at`. Without a portal in it unless
+/// `is_open`, as while the dragon lives.
+pub fn end_podium(at: world.BlockPos, is_open: bool) -> Vec<(world.BlockPos, world.BlockState)> {
+    let parts: Vec<(world.BlockPos, world.BlockState)> = []
+    for y in -1..5i32 {
+        for x in -4..5i32 {
+            for z in -4..5i32 {
+                let far = x * x + y * y + z * z
+                // Within 2.5 and 3.5 blocks.
+                let is_inside = far <= 6
+                if far > 12 { continue }
+                let state = if y < 0 {
+                    if is_inside { gamedata.state.BEDROCK } else { gamedata.state.END_STONE }
+                } else if y > 0 {
+                    world.AIR
+                } else if !is_inside {
+                    gamedata.state.BEDROCK
+                } else if is_open {
+                    gamedata.state.END_PORTAL
+                } else {
+                    world.AIR
+                }
+                parts.push((moved(at, x, y, z), state))
+            }
+        }
+    }
+    for y in 0..4i32 { parts.push((moved(at, 0, y, 0), gamedata.state.BEDROCK)) }
+    for face in world.HORIZONTAL_FACES {
+        parts.push((moved(at, 0, 2, 0).neighbor(face), blocks.with_facing(gamedata.state.WALL_TORCH, face)))
+    }
+    parts
+}

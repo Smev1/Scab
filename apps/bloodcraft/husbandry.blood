@@ -1,0 +1,494 @@
+/// What players do with animals besides killing them: feeding, breeding, shearing, dyeing, milking.
+namespace bloodcraft
+
+/// Ticks for which a fed animal looks for a partner, and until it can have young again.
+priv const LOVE_LASTS: u32 = 600
+priv const REST_AFTER_BIRTH: u32 = 6000
+/// The square of how near partners have to come.
+priv const COURTING_RANGE: f64 = 9.0
+/// Looks, one every other tick, for which they stay together before the young one comes.
+priv const COURTSHIP: u32 = 30
+priv const LONGEST_COURTSHIP: u32 = 60
+/// How far away an animal finds a partner.
+priv const FINDS_PARTNER: f64 = 8.0
+/// Looks for which a sheep has its head in the grass, and how many are left when it swallows.
+pub const GRAZING_TIME: u32 = 20
+priv const SWALLOWS_AT: u32 = 2
+/// Ticks by which grass brings a lamb nearer to growing up.
+priv const GROWTH_FROM_GRASS: u32 = 1200
+/// A chicken lays an egg after 5 to 10 minutes.
+priv const LAYING_TIME: u32 = 6000
+
+/// A right click on an entity.
+pub fn Game.use_on_entity(mut game: Game, who: u64, target: u32, hand: protocol.Hand, clicked: world.Vec3) {
+    if !game.players[who].is_active() { return }
+    let held = game.players[who].item_in(hand).to_owned()
+    if !game.interact(who, target, hand, clicked) { return }
+    game.note_interaction(who, target, held)
+    // Naming a stand counts too, but not dressing it.
+    let .Some(at) = game.entities.place_of(target) else { return }
+    let is_named = held is .Some(stack) && stack.item == gamedata.item.NAME_TAG && game.entities.list[at].what is .Stand(_)
+    if !is_named && !(game.entities.list[at].what is .Mob(_)) { return }
+    game.emit_at(gamedata.game_event.ENTITY_INTERACT, at, .Some(game.players[who].entity))
+}
+
+/// Answers whether the click did something.
+priv fn Game.interact(mut game: Game, who: u64, target: u32, hand: protocol.Hand, clicked: world.Vec3) -> bool {
+    let .Some(at) = game.entities.find(target) else { return false }
+    if !game.players[who].can_hit(game.entities.list[at].bounds()) { return false }
+    // Spectators may look into chests that travel, and touch nothing else.
+    if game.players[who].mode is .Spectator {
+        if cargo_size(game.entities.list[at].kind) > 0 { game.open_cargo(who, at) }
+        return false
+    }
+    if game.entities.list[at].what is .Hanging(_) {
+        return game.use_frame(who, at, hand)
+    }
+    if game.entities.list[at].what is .Knot(_) {
+        game.use_knot(who, at, hand)
+        return true
+    }
+    if game.entities.list[at].what is .Cushion(_) { return game.sit_on_cushion(who, at, hand) }
+    if game.entities.list[at].what is .Interaction(_) {
+        game.use_interaction(who, at)
+        return true
+    }
+    if game.tag_entity(who, at, hand) {
+        game.swing_hand(who, hand)
+        return true
+    }
+    if game.entities.list[at].what is .Stand(_) {
+        let is_dressed = game.dress_stand(who, at, hand, clicked.y)
+        if is_dressed { game.swing_hand(who, hand) }
+        return is_dressed
+    }
+    if game.entities.list[at].what is .Boat(_) {
+        return game.use_lead(who, at, hand) || game.board(who, at)
+    }
+    if game.entities.list[at].what is .Cart(_) {
+        return game.players[who].can_hit(game.entities.list[at].body.bounds()) && game.use_cart(who, at, hand)
+    }
+    let .Some(me) = game.mob_at(at) else { return false }
+    if game.entities.mobs[me.slot].life.is_dead() { return false }
+    let kind = game.entities.list[at].kind
+    // Whatever the click does, it stays from now on.
+    if is_nautilus(kind) { game.entities.mobs[me.slot].persistent = true }
+    if game.players[who].item_in(hand).to_owned() is .Some(egg) && mob_in(egg) == .Some(kind) {
+        if !can_have_young(kind) { return false }
+        let .Some(young) = game.bear(me, me) else { return false }
+        game.befriend_fox(young, who)
+        game.follow_item(young, egg)
+        game.take_held(who, hand)
+        return true
+    }
+    if game.use_lead(who, at, hand) { return true }
+    if is_sulfur_cube(kind) { return game.use_on_cube(who, me, hand) }
+    if game.visit_shop(who, me, hand) || game.give_cure(who, me, hand) { return true }
+    if game.players[who].item_in(hand) is .Some(tool) && tool.item == gamedata.item.SHEARS && game.unsaddle(who, me, hand) {
+        game.swing_hand(who, hand)
+        return true
+    }
+    if is_nautilus(kind) { return game.use_on_nautilus(who, me, hand) }
+    if game.use_on_allay(who, me, hand) || game.use_on_porter(who, me, hand) { return true }
+    if game.use_on_pet(who, me, hand) || game.use_on_led(who, me, hand) { return true }
+    if is_panda(kind) && game.use_on_panda(who, me, hand) is .Some(is_done) { return is_done }
+    if is_dolphin(kind) && game.feed_dolphin(who, me, hand) { return true }
+    if kind == gamedata.entity.TADPOLE && game.raise_tadpole(who, me, hand) { return true }
+    if game.scoop_up(who, me, hand) { return true }
+    if game.use_on_happy(who, me, hand) || game.use_on_steed(who, me, hand) || game.befriend_ocelot(who, me, hand) { return true }
+    let has_brush = game.players[who].item_in(hand) is .Some(brush) && brush.item == gamedata.item.BRUSH
+    if kind == gamedata.entity.ARMADILLO && has_brush && game.brush_armadillo(who, me, hand) { return true }
+    if kind == gamedata.entity.MOOSHROOM && game.use_on_mooshroom(who, me, hand) { return true }
+    let .Some(held) = game.players[who].item_in(hand) else { return false }
+    let item = held.item
+    if kind == gamedata.entity.PIGLIN {
+        if !game.offer_gold(me, items.ItemStack { count: 1, ..held.clone() }) { return false }
+        game.take_held(who, hand)
+        game.swing_hand(who, hand)
+    } else if kind == gamedata.entity.CREEPER && gamedata.item_tag.CREEPER_IGNITERS.contains(item.id) {
+        game.light_creeper(who, me, hand, item)
+    } else if kind == gamedata.entity.IRON_GOLEM && item == gamedata.item.IRON_INGOT {
+        return game.mend_golem(who, me, hand)
+    } else if can_be_shorn(kind) && item == gamedata.item.SHEARS {
+        if !game.shear(me, .Players) { return false }
+        game.emit_at(gamedata.game_event.SHEAR, me.at, .Some(game.players[who].entity))
+        game.wear_item(who, worn_slot(hand), 1)
+        game.swing_hand(who, hand)
+    } else if kind == gamedata.entity.SHEEP && dye_in(item) is .Some(color) && !game.entities.mobs[me.slot].shorn {
+        if game.entities.mobs[me.slot].color == color { return false }
+        game.entities.mobs[me.slot].color = color
+        game.dye_sound(me, who)
+        game.take_held(who, hand)
+    } else if (is_cow(kind) || is_goat(kind)) && item == gamedata.item.BUCKET && game.entities.mobs[me.slot].youth == 0 {
+        game.milk(who, me, hand)
+    } else if is_bee(kind) && game.poison_bee(who, me, hand, item) {
+        game.swing_hand(who, hand)
+    } else if game.traits(me).food is .Some(food) && food.contains(item.id) {
+        if !game.feed(who, me, hand) { return false }
+        if kind == gamedata.entity.STRIDER { game.mob_sound(me, .Some(gamedata.sound.ENTITY_STRIDER_EAT)) }
+        if is_fox(kind) { game.mob_sound(me, .Some(gamedata.sound.ENTITY_FOX_EAT)) }
+        if is_sniffer(kind) { game.enjoy_as_sniffer(me) }
+        if is_goat(kind) { game.mob_sound(me, game.bleat(me, "eat")) }
+        if is_frog(kind) { game.frog_sound(me, gamedata.sound.ENTITY_FROG_EAT, 2.0) }
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn can_have_young(kind: gamedata.EntityType) -> bool { kind.category() is .Creature && !is_frog(kind) && !is_allay(kind) || stays_young(kind) || kind == gamedata.entity.HOGLIN || is_dolphin(kind) || is_axolotl(kind) || is_squid(kind) || kind == gamedata.entity.NAUTILUS || is_sulfur_cube(kind) }
+
+/// The color of a dye, as the data of sheep has it.
+priv fn dye_in(item: gamedata.Item) -> Option<u8> {
+    if !gamedata.item_tag.SHEEP_WOOL_DYES.contains(item.id) { return .None }
+    let name = item.name()
+    for i in 0..DYES.len {
+        if name == "minecraft:${DYES[i]}_dye" { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+/// Clients do not swing by themselves where only the server knows whether something happens.
+pub fn Game.swing_hand(mut game: Game, who: u64, hand: protocol.Hand) {
+    let packets = game.packets()
+    packets.swing(game.players[who].entity, hand)
+    game.show_to_all(who, packets)
+}
+
+pub fn Game.sound_at(mut game: Game, me: Me, sound: u16, except: Option<u64> = .None) {
+    game.play_sound(protocol.Sound { sound, source: .Players, at: game.entities.list[me.at].body.position }, except)
+}
+
+/// Whoever holds the dye has heard it already.
+pub fn Game.dye_sound(mut game: Game, me: Me, who: u64) {
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    game.play_sound_from(id, protocol.Sound { sound: gamedata.sound.ITEM_DYE_USE, source: .Players, at: body.position }, .Some(who))
+}
+
+priv fn Game.light_creeper(mut game: Game, who: u64, me: Me, hand: protocol.Hand, item: gamedata.Item) {
+    let is_charge = item == gamedata.item.FIRE_CHARGE
+    let sound = if is_charge { gamedata.sound.ITEM_FIRECHARGE_USE } else { gamedata.sound.ITEM_FLINTANDSTEEL_USE }
+    game.sound_at(me, sound, .Some(who))
+    game.entities.mobs[me.slot].fuse.lit = true
+    if is_charge { game.take_held(who, hand) } else { game.wear_item(who, worn_slot(hand), 1) }
+}
+
+priv fn Game.milk(mut game: Game, who: u64, me: Me, hand: protocol.Hand) {
+    let bleat = game.bleat(me, "milk") ?? gamedata.sound.ENTITY_GOAT_MILK
+    game.sound_at(me, if is_goat(game.entities.list[me.at].kind) { bleat } else { gamedata.sound.ENTITY_COW_MILK }, .Some(who))
+    let milk = items.ItemStack.new(gamedata.item.MILK_BUCKET)
+    if game.players[who].mode is .Creative {
+        // Those who have everything get one bucket, not one for every click.
+        if menus.find_stack(game.players[who].inventory, milk) is .None { let _ = game.give(who, milk) }
+        return
+    }
+    game.take_held(who, hand)
+    game.leave_over(who, hand, milk)
+}
+
+priv fn can_be_shorn(kind: gamedata.EntityType) -> bool {
+    kind == gamedata.entity.SHEEP || kind == gamedata.entity.SNOW_GOLEM || kind == gamedata.entity.BOGGED
+        || kind == gamedata.entity.MOOSHROOM || is_porter(kind)
+}
+
+/// Takes the wool off a sheep, the mushrooms off a mooshroom or a bogged, or what a golem has on its head. False if
+/// there is nothing.
+priv fn Game.shear(mut game: Game, me: Me, source: protocol.SoundSource) -> bool {
+    if is_porter(game.entities.list[me.at].kind) { return game.shear_porter(me, source) }
+    if game.entities.mobs[me.slot].shorn || game.entities.mobs[me.slot].youth > 0 { return false }
+    let kind = game.entities.list[me.at].kind
+    if kind == gamedata.entity.MOOSHROOM { return game.shear_mooshroom(me, source) }
+    if kind == gamedata.entity.BOGGED {
+        game.shear_bogged(me, source)
+        return true
+    }
+    let is_golem = kind == gamedata.entity.SNOW_GOLEM
+    let body = game.entities.list[me.at].body
+    let sound = if is_golem { gamedata.sound.ENTITY_SNOW_GOLEM_SHEAR } else { gamedata.sound.ENTITY_SHEEP_SHEAR }
+    game.play_sound_from(game.entities.list[me.at].id, protocol.Sound { sound, source, at: body.position })
+    let height = if is_golem { game.entities.list[me.at].eye_height() } else { 1.0 }
+    let above = world.Vec3 { y: body.position.y + height, ..body.position }
+    for stack in move game.gifts(me, if is_golem { "minecraft:shearing/snow_golem" } else { "minecraft:shearing/sheep" }) {
+        for _ in 0..stack.count {
+            let velocity = game.scatter()
+            velocity.x += (game.entities.random.unit() - game.entities.random.unit()) * 0.1
+            velocity.y += game.entities.random.unit() * 0.05
+            velocity.z += (game.entities.random.unit() - game.entities.random.unit()) * 0.1
+            let _ = game.drop_item(above, velocity, items.ItemStack { count: 1, ..stack.clone() }, USUAL_PICKUP_DELAY)
+        }
+    }
+    game.entities.mobs[me.slot].shorn = true
+    true
+}
+
+/// Has a dispenser use shears on whoever is here: on their leads, their wool or their pumpkin. Answers whether they had any.
+pub fn Game.shear_in(mut game: Game, pos: world.BlockPos, space: gamedata.Box) -> bool {
+    for who in 0..game.players.len() {
+        let player = game.players[who]
+        if !player.is_present() || player.mode is .Spectator || !physics.overlaps(player.bounds(), space) { continue }
+        let holder = player.entity
+        let bounds = player.bounds()
+        if game.cut_leads_held(holder, bounds, .Players, .None) { return true }
+    }
+    for at in game.entities.touching(space) {
+        if game.cut_leads_of(at, .Neutral, .None) { return true }
+        let .Some(me) = game.mob_at(at) else { continue }
+        if !can_be_shorn(game.entities.list[at].kind) || game.entities.mobs[me.slot].life.is_dead() { continue }
+        if !game.shear(me, .Blocks) { continue }
+        game.emit(gamedata.game_event.SHEAR, vibrations.middle(pos), .None)
+        game.note_changes(me)
+        return true
+    }
+    false
+}
+
+/// What a living mob gives, by a loot table.
+pub fn Game.gifts(mut game: Game, me: Me, name: str) -> Vec<items.ItemStack> {
+    let kind = game.entities.list[me.at].kind
+    let variant = game.entities.mobs[me.slot].variant_name(kind)
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let event = loot.Event { this: .Some(loot.Entity { kind, variant }) }
+    game.roll_for(name, Cause { own: event, this: .Some(id), origin: .Some(body.position) }, .Air(around(body.position)))
+}
+
+/// Gives an animal its food: grown ones look for a partner, and young ones grow faster. Answers whether
+/// it ate.
+pub fn Game.feed(mut game: Game, who: u64, me: Me, hand: protocol.Hand) -> bool {
+    let Mob { youth, parent_rest, love, .. } = game.entities.mobs[me.slot]
+    let is_dead_horse = is_dead_horse(game.entities.list[me.at].kind)
+    if youth > 0 && is_dead_horse { return false }
+    if youth > 0 {
+        game.take_food(who, hand)
+        game.grow(me, growth_by_food(youth), true)
+        return true
+    }
+    // Happy ghasts come from dried ones, not from each other.
+    if parent_rest == 0 && love == 0 && !is_happy(game.entities.list[me.at].kind) && game.may_love(me) {
+        game.take_food(who, hand)
+        game.entities.mobs[me.slot].fox.fed_by = .Some(game.players[who].profile.id)
+        game.fall_in_love(me, who)
+        game.swing_hand(who, hand)
+        return true
+    }
+    false
+}
+
+/// By how many ticks food makes an animal older that stays young for `youth` more: a tenth, in whole seconds.
+pub fn growth_by_food(youth: u32) -> u32 { ((youth / 20).to_f32() * 0.1).to_u32() * 20 }
+
+/// Takes food from a hand. Of a bucket with a fish in it, the water is left.
+pub fn Game.take_food(mut game: Game, who: u64, hand: protocol.Hand) {
+    let is_bucket = game.players[who].item_in(hand) is .Some(held) && gamedata.item_tag.NAUTILUS_BUCKET_FOOD.contains(held.item.id)
+    game.take_held(who, hand)
+    let water = items.ItemStack.new(gamedata.item.WATER_BUCKET)
+    if !is_bucket { return }
+    if !(game.players[who].mode is .Creative) {
+        game.leave_over(who, hand, water)
+    } else if !game.players[who].inventory.any({ slot => slot is .Some(it) && it.item == gamedata.item.WATER_BUCKET }) {
+        let _ = game.give(who, water)
+    }
+}
+
+/// Has an animal look for a partner.
+pub fn Game.fall_in_love(mut game: Game, me: Me, feeder: u64) {
+    game.entities.mobs[me.slot].fed_by = .Some(game.players[feeder].profile.id)
+    game.entities.mobs[me.slot].love = LOVE_LASTS
+    game.show_hearts(me)
+}
+
+/// Makes a young animal older. What it was fed counts against it later: once grown, it takes as long
+/// until it can have young.
+pub fn Game.grow(mut game: Game, me: Me, ticks: u32, by_food: bool) {
+    let youth = game.entities.mobs[me.slot].youth
+    let grown = std.num.min(ticks, youth)
+    game.entities.mobs[me.slot].youth = youth - grown
+    if by_food { game.entities.mobs[me.slot].fed += grown }
+    if youth == grown {
+        game.entities.mobs[me.slot].parent_rest = game.entities.mobs[me.slot].fed
+        game.come_of_age(me)
+    }
+}
+
+priv fn Game.show_hearts(mut game: Game, me: Me) {
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .Hearts)
+    game.send_to_watchers(id, packets)
+}
+
+/// A tick of being an animal.
+pub fn Game.tick_animal(mut game: Game, me: Me) {
+    let Mob { youth, parent_rest, love, laying, .. } = game.entities.mobs[me.slot]
+    if parent_rest > 0 { game.entities.mobs[me.slot].parent_rest = parent_rest - 1 }
+    if love > 0 { game.entities.mobs[me.slot].love = if youth > 0 || parent_rest > 0 { 0 } else { love - 1 } }
+    if game.entities.list[me.at].kind != gamedata.entity.CHICKEN || youth > 0 || game.entities.mobs[me.slot].bears_jockey { return }
+    if laying > 1 {
+        game.entities.mobs[me.slot].laying = laying - 1
+        return
+    }
+    let position = game.entities.list[me.at].body.position
+    // A chicken that just came into the world has not set a time yet.
+    if laying == 1 {
+        for stack in move game.gifts(me, "minecraft:gameplay/chicken_lay") {
+            let velocity = game.scatter()
+            let _ = game.drop_item(position, velocity, stack, USUAL_PICKUP_DELAY)
+            game.mob_sound(me, .Some(gamedata.sound.ENTITY_CHICKEN_EGG))
+            game.emit_at(gamedata.game_event.ENTITY_PLACE, me.at, .Some(game.entities.list[me.at].id))
+        }
+    }
+    game.entities.mobs[me.slot].laying = LAYING_TIME + game.entities.random.below(LAYING_TIME.to_u64()).to_u32()
+}
+
+/// The nearest animal of a fitting kind that looks for a partner too.
+pub fn Game.partner_near(game: Game, me: Me) -> Option<u32> {
+    if game.entities.mobs[me.slot].love == 0 { return .None }
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    let nearest = std.f64.INFINITY
+    let found: Option<u32> = .None
+    let around = world.Vec3 { x: FINDS_PARTNER, y: FINDS_PARTNER, z: FINDS_PARTNER }
+    for at in game.entities.touching(physics.inflated(body.bounds(), around)) {
+        if at == me.at || !mates_with(kind, game.entities.list[at].kind) { continue }
+        let .Some(other) = game.mob_at(at) else { continue }
+        if !game.is_ready(other) || !game.may_mate(me, other) { continue }
+        let gap = physics.distance_squared(game.entities.list[at].body.position, body.position)
+        if gap >= nearest || gap > FINDS_PARTNER * FINDS_PARTNER { continue }
+        nearest = gap
+        found = .Some(game.entities.list[at].id)
+    }
+    found
+}
+
+pub fn Game.is_ready(game: Game, me: Me) -> bool {
+    game.entities.mobs[me.slot].love > 0 && !game.entities.mobs[me.slot].life.is_dead() && !game.is_panicking(me)
+}
+
+/// Whether two animals still have a reason to be together.
+pub fn Game.goes_on_courting(game: Game, me: Me) -> bool {
+    let Mind { partner, courting, .. } = game.entities.mobs[me.slot].mind
+    let .Some(id) = partner else { return false }
+    let .Some(at) = game.entities.find(id) else { return false }
+    game.mob_at(at) is .Some(other) && game.is_ready(other) && courting < LONGEST_COURTSHIP
+}
+
+/// Walks up to the partner, and has a young one after a while.
+pub fn Game.court(mut game: Game, me: Me, pace: f64) {
+    let .Some(id) = game.entities.mobs[me.slot].mind.partner else { return }
+    let .Some(being) = game.being(id) else { return }
+    game.entities.mobs[me.slot].legs.look_at(being.eyes)
+    let _ = game.go_to(me, being.position.block(), 1, pace)
+    game.entities.mobs[me.slot].mind.courting += 1
+    let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+    if game.entities.mobs[me.slot].mind.courting < COURTSHIP || gap >= COURTING_RANGE { return }
+    if game.entities.find(id) is .Some(at) && game.mob_at(at) is .Some(partner) { game.breed(me, partner) }
+}
+
+/// Has two animals mate. Frogs lay spawn and turtles eggs later, sniffers drop an egg, and others have
+/// a young one at once.
+pub fn Game.breed(mut game: Game, me: Me, partner: Me) {
+    let position = game.entities.list[me.at].body.position
+    let mine = game.entities.mobs[me.slot].fed_by
+    let feeder = if mine is .Some(_) { mine } else { game.entities.mobs[partner.slot].fed_by }
+    let lays_spawn = is_frog(game.entities.list[me.at].kind)
+    if lays_spawn { game.fill_with_spawn(me) }
+    let lays_egg = is_turtle(game.entities.list[me.at].kind)
+    if lays_egg { game.give_egg(me) }
+    let drops_egg = is_sniffer(game.entities.list[me.at].kind)
+    if drops_egg { game.drop_sniffer_egg(me) }
+    let young: Option<u32> = if lays_spawn || lays_egg || drops_egg { .None } else { game.bear(me, partner) }
+    if feeder is .Some(id) && game.players.find_index({ player => player.profile.id == id }) is .Some(who) {
+        game.award_custom(who, gamedata.custom_stat.ANIMALS_BRED)
+        game.note_breeding(who, game.entities.list[me.at].id, game.entities.list[partner.at].id, young)
+    }
+    for parent in [me, partner] {
+        game.entities.mobs[parent.slot].love = 0
+        game.entities.mobs[parent.slot].fed_by = .None
+        game.entities.mobs[parent.slot].parent_rest = REST_AFTER_BIRTH
+    }
+    if !lays_egg { game.show_hearts(me) }
+    if game.rules.on(.MobDrops) {
+        let points = 1 + game.entities.random.below(7).to_u32()
+        game.spawn_experience(position, points)
+    }
+}
+
+/// Puts a young one of two parents in the world, or of one that is both. Answers its id.
+priv fn Game.bear(mut game: Game, me: Me, partner: Me) -> Option<u32> {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    let .Some(id) = game.spawn_mob(young_of(kind, game.entities.list[partner.at].kind), body.position, true) else { return .None }
+    let .Some(at) = game.entities.find(id) else { return .None }
+    let .Some(child) = game.mob_at(at) else { return .None }
+    if kind == gamedata.entity.SHEEP {
+        let mine = game.entities.mobs[me.slot].color
+        let theirs = game.entities.mobs[partner.slot].color
+        game.entities.mobs[child.slot].color = game.entities.mixed_wool(mine, theirs)
+    }
+    if kind == gamedata.entity.MOOSHROOM {
+        let mine = game.entities.mobs[me.slot].color
+        let theirs = game.entities.mobs[partner.slot].color
+        game.entities.mobs[child.slot].color = game.entities.color_of_calf(mine, theirs)
+    }
+    game.inherit(child, me, partner)
+    if is_livestock(kind) { game.raise_livestock(child, me, partner) }
+    game.raise_fox(child, me, partner)
+    if is_goat(kind) { game.raise_goat(child, me, partner) }
+    if is_rabbit(kind) { game.raise_rabbit(child, me, partner) }
+    if is_panda(kind) { game.raise_panda(child, me, partner) }
+    if is_axolotl(kind) { game.color_axolotl(child, me, partner) }
+    .Some(id)
+}
+
+/// The color of a lamb or a collar: what the dyes of its parents mix to, or else that of either.
+pub fn Entities.mixed_wool(mut entities: Entities, mine: u8, theirs: u8) -> u8 {
+    let dyes: Vec<Option<items.ItemStack>> = []
+    for color in [mine, theirs] {
+        let .Some(dye) = gamedata.Item.from_name("minecraft:${DYES[color.to_u64()]}_dye") else { return mine }
+        dyes.push(.Some(items.ItemStack.new(dye)))
+    }
+    if menus.craft(dyes, 2, []) is .Some(made) && dye_in(made.result.item) is .Some(mixed) { return mixed }
+    if entities.random.below(2) == 0 { mine } else { theirs }
+}
+
+/// Whether a sheep wants grass now and has some in reach.
+pub fn Game.wants_grass(mut game: Game, me: Me) -> bool {
+    let rarely: u64 = if game.entities.mobs[me.slot].youth > 0 { 25 } else { 500 }
+    game.entities.random.below(rarely) == 0 && game.grass_near(me) is .Some(_)
+}
+
+/// The grass that a sheep stands in, or the ground that has some on it.
+priv fn Game.grass_near(game: Game, me: Me) -> Option<world.BlockPos> {
+    let pos = game.entities.list[me.at].body.position.block()
+    if gamedata.block_tag.EDIBLE_FOR_SHEEP.contains(gamedata.block_of(game.chunks.block(pos)?).id) { return .Some(pos) }
+    let ground = pos.neighbor(.Down)
+    if gamedata.block_of(game.chunks.block(ground)?) == gamedata.block.GRASS_BLOCK { .Some(ground) } else { .None }
+}
+
+pub fn Game.start_grazing(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].mind.grazing = GRAZING_TIME
+    game.entities.mobs[me.slot].legs.rest()
+    let id = game.entities.list[me.at].id
+    let packets = game.packets()
+    packets.entity_event(id, .Grazes)
+    game.send_to_watchers(id, packets)
+}
+
+/// A sheep with its head in the grass. Eating grows its wool back.
+pub fn Game.graze(mut game: Game, me: Me) {
+    let left = game.entities.mobs[me.slot].mind.grazing - 1
+    game.entities.mobs[me.slot].mind.grazing = left
+    if left != SWALLOWS_AT { return }
+    let .Some(pos) = game.grass_near(me) else { return }
+    if game.rules.on(.MobGriefing) {
+        let eaten = game.chunks.block(pos) ?? world.AIR
+        if gamedata.block_of(eaten) == gamedata.block.GRASS_BLOCK {
+            let packets = game.packets()
+            packets.block_break_effect(pos, eaten)
+            game.send_to_viewers(pos.chunk(), packets)
+            let _ = game.change_block(pos, gamedata.block.DIRT.default_state())
+        } else {
+            let _ = game.destroy_block(pos, false)
+        }
+    }
+    game.entities.mobs[me.slot].shorn = false
+    game.emit_at(gamedata.game_event.EAT, me.at, .Some(game.entities.list[me.at].id))
+    if game.entities.mobs[me.slot].youth > 0 { game.grow(me, GROWTH_FROM_GRASS, false) }
+}

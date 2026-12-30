@@ -1,0 +1,1352 @@
+/// What mobs decide to do: whom they fight, and which of their goals they follow.
+namespace bloodcraft
+
+/// What a mob is busy with, and what it needs to remember for that.
+pub struct Mind {
+    /// A bit for each goal of its species that it follows now.
+    running: u32
+    quarrel: Quarrel
+    /// The tick of the last blow that it already took revenge for.
+    avenged_at: u64
+    /// Looks in a row without a sight of its target.
+    unseen: u32
+    /// Where it decided to go.
+    pub wish: world.BlockPos
+    /// Whom it runs from.
+    pub scared_of: Option<u32>
+    watched: Option<u32>
+    watch_left: u32
+    aside: world.Vec3
+    aside_left: u32
+    pub tempter: Option<u32>
+    /// Looks until it lets itself be tempted again.
+    calm: u32
+    parent: Option<u32>
+    parent_wait: u32
+    /// The animal that it wants to have young with, and for how many looks they have been together.
+    pub partner: Option<u32>
+    pub courting: u32
+    /// Looks for which a sheep still has its head in the grass.
+    pub grazing: u32
+    /// Until a strider looks for lava again, and how long it has been on its way there.
+    pub lava_wait: u32
+    pub lava_tries: u32
+    /// How long a drowned has been on its way to a beach, less how long it has been there, and how long it
+    /// means to stay.
+    pub beach_tries: i32
+    pub beach_stay: i32
+    /// It swims up to come out of the water.
+    pub seeks_land: bool
+    /// The mob that it keeps close to, and looks until it searches for a way there again.
+    pub friend: Option<u32>
+    pub friend_wait: u32
+    fight: Fight
+    pub aim: Aim
+    /// It raises its arms, or whatever its kind does to threaten.
+    pub arms_up: bool
+    /// Its attack with a spear is over.
+    pub is_spent: bool
+}
+
+/// Why it has a target.
+@derive(Copy, Eq)
+pub enum Quarrel {
+    None
+    /// Someone hurt its owner, or its owner hurt someone.
+    Defend
+    Assist
+    Avenge
+    /// An animal that a fox smells.
+    Catch
+    /// A player to attack, a villager, golem or the like, an animal to eat, or a monster that its kind hates.
+    Hunt
+    Quarry
+    Prey
+    Foe
+    /// A player stared at an enderman, which never forgets.
+    Stare
+}
+
+/// How urgent a quarrel is. Lower numbers come first.
+pub fn Quarrel.rank(quarrel: Quarrel) -> u32 {
+    match quarrel {
+        .Defend => 1,
+        .Assist => 2,
+        .Avenge => 3,
+        .Hunt | .Stare => 4,
+        .Prey | .Catch | .Quarry => 5,
+        .Foe => 6,
+        .None => 7,
+    }
+}
+
+/// Looks for which a mob goes on without seeing its target, or `.None` if it needs not see it.
+priv fn Quarrel.memory(quarrel: Quarrel) -> Option<u32> {
+    match quarrel {
+        .None | .Hunt | .Quarry => .Some(HUNT_MEMORY),
+        .Avenge => .Some(GRUDGE_MEMORY),
+        .Prey => .Some(0),
+        .Defend | .Assist | .Foe | .Stare | .Catch => .None,
+    }
+}
+
+@derive(Copy)
+priv struct Fight {
+    checked_at: u64
+    path_wait: u32
+    hit_wait: u32
+    /// Where the target was when it last looked for a way there.
+    aimed_at: Option<world.Vec3>
+    ticks: u32
+}
+
+/// Looks, one every other tick, for which a mob goes on without seeing its target.
+priv const HUNT_MEMORY: u32 = 30
+priv const GRUDGE_MEMORY: u32 = 150
+/// Ticks for which a mob remembers who hurt it.
+pub const GRUDGE_LASTS: u64 = 100
+/// Ticks between two of its blows.
+pub const HIT_EVERY: u32 = 20
+/// Ticks between looks for a way to a target.
+priv const FIGHT_CHECK: u64 = 20
+/// How far a mob strikes beyond its own box.
+priv const ARM: f64 = 0.8282856857085699
+/// How far away players may be for a mob to notice their food.
+priv const SMELLS_FOOD: f64 = 10.0
+/// The square of how near it follows them.
+priv const NEAR_FOOD: f64 = 6.25
+priv const NEAR_FOOD_FOR_LARGE: f64 = 12.25
+priv const CALM_AFTER_FOOD: u32 = 50
+/// Mobs that had nothing to do with players for so many ticks stop strolling.
+priv const TOO_IDLE: u32 = 100
+/// How fast a mob turns its head to its food, which is at once in practice.
+priv const EAGER_TURN: f32 = 95.0
+/// The square of how far away a stare stops an enderman.
+priv const FREEZES_WITHIN: f64 = 256.0
+pub const FIGHT_TURN: f32 = 30.0
+/// The square of how far away a trader still looks at its customer.
+priv const CUSTOMER_SEEN_FROM: f64 = 64.0
+
+pub fn Mind.new() -> Mind {
+    Mind {
+        running: 0
+        quarrel: .None
+        avenged_at: 0
+        unseen: 0
+        wish: world.BlockPos { x: 0, y: 0, z: 0 }
+        scared_of: .None
+        watched: .None
+        watch_left: 0
+        aside: physics.ZERO
+        aside_left: 0
+        tempter: .None
+        calm: 0
+        parent: .None
+        parent_wait: 0
+        partner: .None
+        courting: 0
+        grazing: 0
+        lava_wait: 0
+        lava_tries: 0
+        beach_tries: 0
+        beach_stay: 0
+        seeks_land: false
+        friend: .None
+        friend_wait: 0
+        fight: Fight { checked_at: 0, path_wait: 0, hit_wait: 0, aimed_at: .None, ticks: 0 }
+        aim: Aim.new()
+        arms_up: false
+        is_spent: false
+    }
+}
+
+/// A tick of making up its mind and acting on it, up to where it wants to go and look.
+pub fn Game.think(mut game: Game, me: Me, depth: physics.Depth) {
+    let kind = game.entities.list[me.at].kind
+    if kind == gamedata.entity.VILLAGER {
+        game.live_as_villager(me, depth)
+    } else if is_breeze(kind) {
+        game.live_as_breeze(me, depth)
+    } else if is_allay(kind) {
+        game.live_as_allay(me, depth)
+    } else if is_porter(kind) {
+        game.live_as_porter(me)
+        game.use_doors(me)
+    } else if kind == gamedata.entity.WARDEN {
+        game.live_as_warden(me, depth)
+    } else if kind == gamedata.entity.WITHER {
+        game.live_as_wither(me, depth)
+    } else if is_frog(kind) {
+        game.live_as_frog(me, depth)
+    } else if is_armadillo(kind) && game.live_in_shell(me, depth) {
+        game.entities.mobs[me.slot].legs.stand()
+    } else if is_tribal(kind) {
+        game.follow_mood(me, depth)
+    } else {
+        game.decide(me, depth)
+    }
+    game.steer(me, depth)
+}
+
+/// The part of it that does not move the legs or the head.
+pub fn Game.decide(mut game: Game, me: Me, depth: physics.Depth) {
+    let Entity { id, ticks, .. } = game.entities.list[me.at]
+    // Like vanilla, look around only every other tick.
+    let looks = ticks <= 1 || (ticks + id) % 2 == 0
+    if looks {
+        if game.entities.list[me.at].kind == gamedata.entity.ENDERMAN { game.haunt(me) }
+        game.choose_target(me)
+        game.choose_goals(me, depth)
+    }
+    for nth in 0..game.goals(me).len() {
+        if game.entities.mobs[me.slot].mind.running & 1 << nth.to_u32() == 0 { continue }
+        let goal = game.goals(me)[nth]
+        if looks || goal.kind.is_steady() { game.pursue(me, goal.kind) }
+    }
+    // Only now, so that a bee whose anger just ended still notices who hit it.
+    if is_bee(game.entities.list[me.at].kind) { game.stay_mad(me) }
+}
+
+/// What a mob may do, the most urgent first.
+pub fn Game.goals(game: Game, me: Me) -> view Vec<Goal> from { game } {
+    game.entities.species[game.entities.list[me.at].kind.id.to_u64()].goals
+}
+
+/// Drops the goals that are done and takes up those that are more urgent than what is in their way.
+priv fn Game.choose_goals(mut game: Game, me: Me, depth: physics.Depth) {
+    let count = game.goals(me).len()
+    // Whoever steers it decides where it goes and looks.
+    let is_steered = !is_nautilus(game.entities.list[me.at].kind) && game.jockey_of(me.at) is .Some(jockey) && !(game.entities.list[me.at].kind == gamedata.entity.RAVAGER
+        && is_raider_kind(game.entities.list[jockey.at].kind))
+    for nth in 0..count {
+        let bit = 1u32 << nth.to_u32()
+        if game.entities.mobs[me.slot].mind.running & bit == 0 { continue }
+        let goal = game.goals(me)[nth]
+        if is_steered && goal.kind.needs_parts() != 0 || !game.goes_on(me, goal.kind, depth) { game.stop_goal(me, bit, goal.kind) }
+    }
+    for nth in 0..count {
+        let bit = 1u32 << nth.to_u32()
+        let running = game.entities.mobs[me.slot].mind.running
+        if running & bit != 0 { continue }
+        let goal = game.goals(me)[nth]
+        if is_steered && goal.kind.needs_parts() != 0 { continue }
+        let in_the_way: u32 = 0
+        let may = true
+        for other in 0..count {
+            let theirs = 1u32 << other.to_u32()
+            if running & theirs == 0 { continue }
+            let rival = game.goals(me)[other]
+            if rival.kind.needs_parts() & goal.kind.needs_parts() == 0 { continue }
+            if rival.rank <= goal.rank || rival.kind is .Pounce { may = false }
+            in_the_way |= theirs
+        }
+        if !may || !game.may_start(me, goal.kind, depth) { continue }
+        for other in 0..count {
+            let theirs = 1u32 << other.to_u32()
+            if in_the_way & theirs == 0 { continue }
+            let rival = game.goals(me)[other]
+            game.stop_goal(me, theirs, rival.kind)
+        }
+        game.entities.mobs[me.slot].mind.running |= bit
+        game.start_goal(me, goal.kind)
+    }
+}
+
+/// Whether a goal makes sense now. Some note what they would do.
+priv fn Game.may_start(mut game: Game, me: Me, kind: GoalKind, depth: physics.Depth) -> bool {
+    match kind {
+        .Float => {
+            let wades = if is_fox(game.entities.list[me.at].kind) { 0.25 } else { game.entities.list[me.at].wading_depth() }
+            depth.water > wades || depth.lava > 0.0
+        }
+        .Panic { bold, .. } => {
+            let .Some((what, at)) = game.entities.mobs[me.slot].harm else { return false }
+            // Bears are only bold once they are grown.
+            let is_bold = bold && !(is_bear(game.entities.list[me.at].kind) && !game.is_grown(me))
+            let causes = if is_bold { gamedata.damage_tag.PANIC_ENVIRONMENTAL_CAUSES } else { gamedata.damage_tag.PANIC_CAUSES }
+            if game.age - at > HARM_LASTS || !causes.contains(what) || game.is_defending(me) { return false }
+            let burns = game.entities.mobs[me.slot].life.burning > 0
+            let is_turtle = is_turtle(game.entities.list[me.at].kind)
+            let water: Option<world.BlockPos> = if is_turtle { game.water_near(me, 7) } else if burns { game.water_near(me) } else { .None }
+            game.wishes(me, if water is .Some(_) { water } else { game.random_place(me, 5, 4) })
+        }
+        .Tempt { .. } => {
+            if game.entities.mobs[me.slot].mind.calm > 0 {
+                game.entities.mobs[me.slot].mind.calm -= 1
+                return false
+            }
+            game.may_be_tempted(me) && game.smells_food(me)
+        }
+        .Avoid { scare, range, .. } => game.wants_away(me, scare, range),
+        .FollowParent { .. } => {
+            if game.entities.mobs[me.slot].youth == 0 || game.is_defending(me) || game.cannot_walk(me) { return false }
+            let parent = if is_happy(game.entities.list[me.at].kind) { game.elder_near(me) } else { game.parent_near(me) }
+            game.entities.mobs[me.slot].mind.parent = parent
+            parent is .Some(id) && game.gap(me, id) is .Some(gap) && gap >= 9.0
+        }
+        .Leap { .. } => {
+            if !game.entities.list[me.at].body.on_ground { return false }
+            let .Some(target) = game.entities.mobs[me.slot].target else { return false }
+            let .Some(gap) = game.gap(me, target) else { return false }
+            gap >= 4.0 && gap <= 16.0 && game.entities.random.below(3) == 0
+        }
+        .Joust => game.has_lance_ready(me) && game.entities.mobs[me.slot].lance.lowered is .None,
+        .Melee { pace, .. } => {
+            let .Some(target) = game.entities.mobs[me.slot].target else { return false }
+            if game.has_bow(me) || !game.dares_attack(me, target) || !game.is_up_to_fight(me) || !game.may_sting(me) { return false }
+            if game.age - game.entities.mobs[me.slot].mind.fight.checked_at < FIGHT_CHECK { return false }
+            game.entities.mobs[me.slot].mind.fight.checked_at = game.age
+            let .Some(being) = game.being(target) else { return false }
+            game.go_to(me, being.position.block(), 0, pace) || game.can_strike(me, being)
+        }
+        .Stroll { .. } => {
+            if game.cannot_walk(me) { return false }
+            if is_turtle(game.entities.list[me.at].kind) && !game.may_ramble(me, depth) { return false }
+            if game.entities.mobs[me.slot].idle >= TOO_IDLE || game.entities.random.below(60) != 0 { return false }
+            let reach: i32 = if depth.water > 0.0 { 15 } else { 10 }
+            game.wishes(me, game.random_place(me, reach, 7))
+        }
+        .FlyAbout { .. } => {
+            if game.cannot_walk(me) { return false }
+            if game.entities.mobs[me.slot].idle >= TOO_IDLE || game.entities.random.below(60) != 0 { return false }
+            game.wishes(me, game.place_to_fly(me))
+        }
+        .FollowMob { range, .. } => {
+            let friend = game.company_near(me, range)
+            game.entities.mobs[me.slot].mind.friend = friend
+            friend is .Some(_)
+        }
+        .Shoulder => game.wants_shoulder(me),
+        .Serve => depth.water == 0.0 && game.has_customer(me),
+        .WatchCustomer => {
+            let customer = game.entities.mobs[me.slot].shop.customer
+            // Without one, it goes on watching whom it watches.
+            if customer is .Some(_) { game.entities.mobs[me.slot].mind.watched = customer }
+            customer is .Some(_)
+        }
+        .Travel { stop, .. } => game.is_under_way(me, stop),
+        .HeadHome { .. } => game.wishes(me, game.way_home(me)),
+        .WatchMob { range } => {
+            if game.entities.random.below(50) != 0 { return false }
+            let seen = game.mob_to_watch(me, range)
+            if seen is .Some(_) { game.entities.mobs[me.slot].mind.watched = seen }
+            seen is .Some(_)
+        }
+        .Greet { range } => {
+            let seen: Option<u32> = match game.nearest_player(game.entities.list[me.at].body.position, range) {
+                .Some(who) => .Some(game.players[who].entity),
+                .None => .None,
+            }
+            if seen is .Some(_) { game.entities.mobs[me.slot].mind.watched = seen }
+            seen is .Some(_)
+        }
+        .WatchPlayer { range } => {
+            if game.entities.random.below(50) != 0 || game.is_absorbed(me) { return false }
+            if is_panda(game.entities.list[me.at].kind) && !game.is_panda_free(me) { return false }
+            let seen: Option<u32> = match game.nearest_player(game.entities.list[me.at].body.position, range) {
+                .Some(who) => .Some(game.players[who].entity),
+                .None => .None,
+            }
+            if seen is .Some(_) { game.entities.mobs[me.slot].mind.watched = seen }
+            seen is .Some(_)
+        }
+        .Swell => game.may_swell(me),
+        .Freeze => {
+            let .Some(target) = game.entities.mobs[me.slot].target else { return false }
+            game.gap(me, target) is .Some(gap) && gap <= FREEZES_WITHIN && game.is_stared_at(me, target)
+        }
+        .Sit => game.should_sit(me, depth),
+        .FollowOwner { start, .. } => game.misses_owner(me, start),
+        .Beg { range } => game.wants_to_beg(me, range),
+        .Breed { .. } => {
+            let partner = game.partner_near(me)
+            game.entities.mobs[me.slot].mind.partner = partner
+            partner is .Some(_) && (!is_panda(game.entities.list[me.at].kind) || game.is_in_grove(me))
+        }
+        .Graze => game.wants_grass(me),
+        .RaidField => game.finds_field(me),
+        .LayEgg | .GoToSea | .GoToBeach | .SwimAway => game.may_start_turtle(me, kind, depth),
+        .SitAndEat | .LieDown | .Sneeze | .RollAbout => game.may_start_panda(me, kind, depth),
+        .FollowNose => true,
+        .Shoot { .. } => game.entities.mobs[me.slot].target is .Some(_) && game.has_bow(me),
+        .Volley { .. } => game.entities.mobs[me.slot].target is .Some(_) && game.has_crossbow(me),
+        .HoldGround { .. } => game.holds_ground(me),
+        .March { .. } => game.is_marching(me),
+        .JoinRaid => game.misses_raid(me),
+        .SearchHouses { .. } => game.finds_house(me),
+        .Cheer => game.has_won_raid(me),
+        .TakeBanner => game.finds_banner(me),
+        .BreakDoor { .. } => game.wants_to_breach(me),
+        .OpenDoor => game.pushes_door(me),
+        .Conjure => game.entities.mobs[me.slot].magic.left > 0,
+        .Cast(spell) => game.wants_to_cast(me, spell),
+        .Charge => game.may_charge(me),
+        .Flit => !game.entities.mobs[me.slot].gait.is_under_way() && game.entities.random.below(4) == 0,
+        .Lob { .. } => {
+            game.entities.mobs[me.slot].target is .Some(_)
+                && (game.entities.list[me.at].kind != gamedata.entity.DROWNED || game.has_trident(me))
+                && (game.entities.list[me.at].kind != gamedata.entity.FROSTBITE || game.throws_ice(me))
+        }
+        .Blaze | .Snipe | .Stalk | .Spit { .. } => game.entities.mobs[me.slot].target is .Some(_),
+        .Peek => {
+            let pos = game.entities.list[me.at].body.position.block()
+            game.entities.mobs[me.slot].target is .None && game.entities.random.below(20) == 0
+                && game.can_cling(pos, game.entities.mobs[me.slot].shell.face)
+        }
+        .Burrow { .. } => {
+            let is_busy = game.entities.mobs[me.slot].target is .Some(_) || !game.has_arrived(me)
+            if is_busy || game.crawl_in(me) { return false }
+            if game.entities.mobs[me.slot].idle >= TOO_IDLE || game.entities.random.below(5) != 0 { return false }
+            game.wishes(me, game.random_place(me, 10, 7))
+        }
+        .SeekLava { .. } => depth.lava == 0.0 && game.wants_lava(me),
+        .SeekWater { .. } => {
+            game.is_bright_outside() && depth.water == 0.0 && game.wishes(me, game.water_to_hide_in(me))
+        }
+        .SeekBeach { .. } => game.wants_beach(me, depth),
+        .SwimUp { .. } => game.should_rise(me, depth),
+        .Cuddle => game.wants_to_cuddle(me),
+        .JoinCaravan => game.joins_caravan(me),
+        .Buck { .. } => game.minds_rider(me) && game.wishes(me, game.random_place(me, 5, 4)),
+        .Rear => game.feels_like_rearing(me),
+        .Kneel => game.feels_like_turning(me, depth),
+        .Perch { on, .. } => game.finds_perch(me, on),
+        .FleeSun { .. } => {
+            let feet = game.entities.list[me.at].body.position.block()
+            let burns = game.entities.mobs[me.slot].life.burning > 0
+            if !burns || game.entities.mobs[me.slot].target is .Some(_) || !game.is_sunny(feet) { return false }
+            game.wishes(me, game.shade_near(me))
+        }
+        .LookAround => game.entities.random.below(50) == 0,
+        .PlayDead => game.entities.mobs[me.slot].gills.feigns > 0,
+        .SeekPool { .. } => game.wants_pool(me),
+        .Paddle { .. } => game.wants_to_paddle(me, depth),
+        .Ram => game.wants_to_ram(me),
+        .LeapFar => game.wants_to_leap(me, depth),
+        .Lunge => game.wants_to_charge(me),
+        .GetStuck | .CreepUp | .Pounce | .SeekShelter { .. } | .Sleep | .PickBerries { .. } | .Fetch { .. } | .Survey => {
+            game.may_start_fox(me, kind)
+        }
+        .EnterHive | .Pollinate | .FindHive | .GoHome | .SeekFlower | .GrowCrops | .Roam => game.may_start_bee(me, kind),
+    }
+}
+
+/// The nearest mob that this one sees around it.
+priv fn Game.mob_to_watch(game: Game, me: Me, range: f64) -> Option<u32> {
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: range, y: 3.0, z: range })
+    let nearest = range * range
+    let found: Option<u32> = .None
+    for at in game.entities.touching(around) {
+        if at == me.at { continue }
+        let .Some(other) = game.mob_at(at) else { continue }
+        let id = game.entities.list[at].id
+        let .Some(gap) = game.gap(me, id) else { continue }
+        if gap >= nearest || !game.sees_mob(me, other) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    found
+}
+
+priv fn Game.wishes(mut game: Game, me: Me, place: Option<world.BlockPos>) -> bool {
+    let .Some(pos) = place else { return false }
+    game.entities.mobs[me.slot].mind.wish = pos
+    true
+}
+
+priv fn Game.goes_on(mut game: Game, me: Me, kind: GoalKind, depth: physics.Depth) -> bool {
+    match kind {
+        .Float | .Swell | .Freeze | .Blaze | .Snipe | .Shoulder | .Serve | .Travel { .. } | .Volley { .. }
+            | .HoldGround { .. } | .March { .. } | .Conjure | .Cheer | .PlayDead => game.may_start(me, kind, depth),
+        .JoinRaid => game.is_outside_raid(me),
+        .SearchHouses { .. } => game.goes_on_to_house(me),
+        .TakeBanner => game.goes_on_to_banner(me),
+        .BreakDoor { .. } => game.goes_on_breaching(me),
+        .OpenDoor => false,
+        .Cast(spell) => game.goes_on_casting(me, spell),
+        .Charge => game.goes_on_charging(me),
+        .Flit | .RaidField => false,
+        .LayEgg | .GoToSea | .GoToBeach | .SwimAway => game.goes_on_turtle(me, kind, depth),
+        .SitAndEat | .LieDown | .Sneeze | .RollAbout => game.goes_on_panda(me, kind, depth),
+        .FollowNose => true,
+        .SeekPool { .. } => !game.has_arrived(me),
+        .Paddle { .. } => !game.has_arrived(me) && game.entities.mobs[me.slot].mind.parent is .None,
+        .Peek => game.entities.mobs[me.slot].target is .None && game.entities.mobs[me.slot].shell.peek_left > 0,
+        .Shoot { .. } | .Lob { .. } | .Spit { .. } => {
+            if kind is .Shoot { .. } && !game.has_bow(me) { return false }
+            if kind is .Lob { .. } && game.entities.list[me.at].kind == gamedata.entity.FROSTBITE && !game.throws_ice(me) {
+                return false
+            }
+            game.entities.mobs[me.slot].target is .Some(_) || !game.has_arrived(me)
+        }
+        .SeekBeach { .. } => game.goes_on_to_beach(me),
+        .SwimUp { .. } => game.should_rise(me, depth) && game.entities.mobs[me.slot].mind.seeks_land,
+        .SeekLava { .. } => depth.lava == 0.0 && game.goes_on_to_lava(me),
+        .Panic { .. } | .Stroll { .. } | .Burrow { .. } | .FlyAbout { .. } | .FleeSun { .. } | .SeekWater { .. } => {
+            !game.has_arrived(me) && !(kind is .Panic { .. } && game.entities.mobs[me.slot].panda.sits)
+        }
+        .FollowMob { stop, .. } => {
+            let .Some(friend) = game.entities.mobs[me.slot].mind.friend else { return false }
+            !game.has_arrived(me) && game.gap(me, friend) is .Some(gap) && gap > stop * stop
+        }
+        .Tempt { shy, .. } => !(shy && game.is_startled(me)) && game.may_be_tempted(me) && game.smells_food(me),
+        .Avoid { scare, .. } => !game.has_arrived(me) && !game.has_no_fear(me, scare),
+        .Stalk => {
+            let .Some(target) = game.entities.mobs[me.slot].target else { return false }
+            game.gap(me, target) is .Some(gap) && gap <= 225.0
+        }
+        .Cuddle => game.goes_on_cuddling(me),
+        .JoinCaravan => game.stays_in_caravan(me),
+        .Buck { .. } => game.minds_rider(me) && !game.has_arrived(me),
+        .Rear | .Kneel => false,
+        .Perch { on, .. } => game.goes_on_perching(me, on),
+        .Breed { .. } => game.goes_on_courting(me),
+        .Graze => game.entities.mobs[me.slot].mind.grazing > 0,
+        .Sit => game.entities.mobs[me.slot].pet.stays,
+        .FollowOwner { stop, .. } => !game.has_arrived(me) && game.misses_owner(me, stop),
+        .Beg { range } => game.goes_on_begging(me, range),
+        .FollowParent { .. } => {
+            if game.entities.mobs[me.slot].youth == 0 { return false }
+            let .Some(parent) = game.entities.mobs[me.slot].mind.parent else { return false }
+            game.gap(me, parent) is .Some(gap) && gap >= 9.0 && gap <= 256.0
+        }
+        .Leap { .. } => !game.entities.list[me.at].body.on_ground,
+        .Joust => game.has_lance_ready(me) && !game.entities.mobs[me.slot].mind.is_spent,
+        .Melee { stubborn, .. } => {
+            let .Some(target) = game.entities.mobs[me.slot].target else { return false }
+            if game.has_bow(me) || !game.dares_attack(me, target) || !game.may_sting(me) { return false }
+            if game.traits(me).temper is .Fierce { hunts, .. } && hunts is .InTheDark
+                && game.is_bright(me) && game.entities.random.below(100) == 0
+            {
+                game.end_quarrel(me)
+                return false
+            }
+            stubborn || !game.has_arrived(me)
+        }
+        .HeadHome { .. } => !game.has_arrived(me),
+        .WatchCustomer => {
+            let Mind { watched, watch_left, .. } = game.entities.mobs[me.slot].mind
+            watch_left > 0 && watched is .Some(id) && game.gap(me, id) is .Some(gap) && gap <= CUSTOMER_SEEN_FROM
+        }
+        .WatchPlayer { range } | .WatchMob { range } | .Greet { range } => {
+            let Mind { watched, watch_left, .. } = game.entities.mobs[me.slot].mind
+            let .Some(id) = watched else { return false }
+            watch_left > 0 && !game.is_absorbed(me) && game.gap(me, id) is .Some(gap) && gap <= range * range
+        }
+        .GetStuck | .CreepUp | .Pounce | .SeekShelter { .. } | .Sleep | .PickBerries { .. } | .Fetch { .. } | .Survey => {
+            game.goes_on_fox(me, kind)
+        }
+        .EnterHive | .Pollinate | .FindHive | .GoHome | .SeekFlower | .GrowCrops | .Roam => game.goes_on_bee(me, kind),
+        .LookAround => game.entities.mobs[me.slot].mind.aside_left > 0,
+        .Ram => game.goes_on_ramming(me),
+        .LeapFar => game.goes_on_to_leap(me, depth),
+        .Lunge => game.goes_on_with_charge(me),
+    }
+}
+
+priv fn Game.start_goal(mut game: Game, me: Me, kind: GoalKind) {
+    if kind is .Float | .Breed { .. } | .FollowParent { .. } { game.get_fox_up(me) }
+    match kind {
+        .Panic { pace, .. } | .Avoid { pace, .. } | .Stroll { pace } | .Burrow { pace } | .FleeSun { pace }
+            | .SeekWater { pace } | .Buck { pace } | .FlyAbout { pace } | .HeadHome { pace } => {
+            let _ = game.go_to(me, game.entities.mobs[me.slot].mind.wish, 0, pace)
+        }
+        .FollowParent { .. } => game.entities.mobs[me.slot].mind.parent_wait = 0,
+        .SeekLava { .. } => game.entities.mobs[me.slot].mind.lava_tries = 0,
+        .SwimUp { .. } => game.entities.mobs[me.slot].mind.seeks_land = true,
+        .SeekBeach { .. } => game.entities.mobs[me.slot].mind.seeks_land = false,
+        .FollowMob { .. } => game.entities.mobs[me.slot].mind.friend_wait = 0,
+        .Leap { up } => {
+            let .Some(target) = game.entities.mobs[me.slot].target else { return }
+            let .Some(being) = game.being(target) else { return }
+            let body = game.entities.list[me.at].body
+            let way = physics.subtract(being.position, body.position)
+            let flat = world.Vec3 { y: 0.0, ..way }
+            if physics.length_squared(flat) > physics.EPSILON {
+                flat = physics.add(physics.scale(physics.normalize(flat), 0.4), physics.scale(body.velocity, 0.2))
+            }
+            game.entities.list[me.at].body.velocity = world.Vec3 { y: up, ..flat }
+            game.entities.list[me.at].needs_sync = true
+        }
+        .Melee { .. } => {
+            let checked_at = game.entities.mobs[me.slot].mind.fight.checked_at
+            game.entities.mobs[me.slot].mind.fight = Fight {
+                checked_at, path_wait: 0, hit_wait: 0, aimed_at: .None, ticks: 0,
+            }
+            game.calm_fox(me)
+            game.entities.mobs[me.slot].mind.arms_up = !is_zombie(game.entities.list[me.at].kind) && !is_axolotl(game.entities.list[me.at].kind)
+        }
+        .WatchPlayer { .. } | .WatchMob { .. } | .Greet { .. } | .WatchCustomer => {
+            game.entities.mobs[me.slot].mind.watch_left = 20 + game.entities.random.below(20).to_u32()
+        }
+        .LookAround => {
+            let angle = game.entities.random.range_f64(0.0, std.f64.TAU)
+            game.entities.mobs[me.slot].mind.aside = world.Vec3 { x: angle.cos(), y: 0.0, z: angle.sin() }
+            game.entities.mobs[me.slot].mind.aside_left = 20 + game.entities.random.below(20).to_u32()
+        }
+        .Swell | .Freeze | .Serve | .PlayDead => game.stop_walking(me),
+        .SeekPool { pace } | .Paddle { pace } => game.paddle_off(me, pace),
+        .Lunge => game.begin_charge(me),
+        .Sit => {
+            game.stop_walking(me)
+            game.entities.mobs[me.slot].pet.sits = true
+        }
+        .FollowOwner { .. } => game.start_following(me),
+        .Beg { .. } => {
+            game.entities.mobs[me.slot].pet.begs = true
+            game.entities.mobs[me.slot].mind.watch_left = 20 + game.entities.random.below(20).to_u32()
+        }
+        .Joust => {
+            game.entities.mobs[me.slot].mind.is_spent = false
+            game.entities.mobs[me.slot].mind.arms_up = true
+        }
+        .Shoot { .. } => game.entities.mobs[me.slot].mind.arms_up = true,
+        .HoldGround { .. } => {
+            game.stop_walking(me)
+            game.rally(me, false)
+        }
+        .SearchHouses { pace } => {
+            game.entities.mobs[me.slot].idle = 0
+            let _ = game.go_to(me, game.entities.mobs[me.slot].mind.wish, 1, pace)
+        }
+        .Cheer => game.entities.mobs[me.slot].muster.cheers = true,
+        .BreakDoor { .. } => game.start_breach(me),
+        .OpenDoor => game.swing_door(me, true),
+        .Conjure => game.stop_walking(me),
+        .Cast(spell) => game.start_casting(me, spell),
+        .Charge => game.start_charge(me),
+        .Flit => game.flit_somewhere(me),
+        .Graze => game.start_grazing(me),
+        .Blaze => game.entities.mobs[me.slot].embers.volley = 0,
+        .Snipe => game.show_fight(me),
+        .Peek => game.peek_out(me),
+        .Kneel => game.turn_bearing(me),
+        .Rear => {
+            game.rear(me)
+            game.mob_sound(me, game.traits(me).idle_sound)
+        }
+        .Tempt { shy, .. } => if shy { game.eye_tempter(me) },
+        .Perch { pace, .. } => game.start_perching(me, pace),
+        .Lob { .. } => {
+            game.entities.mobs[me.slot].cold.lobs = true
+            let is_armed = game.has_trident(me) || game.entities.list[me.at].kind == gamedata.entity.FROSTBITE
+            if is_armed { game.entities.mobs[me.slot].mind.arms_up = true }
+        }
+        .GetStuck | .CreepUp | .Pounce | .SeekShelter { .. } | .Sleep | .PickBerries { .. } | .Fetch { .. } | .Survey => {
+            game.start_fox(me, kind)
+        }
+        .EnterHive | .Pollinate | .FindHive | .GoHome | .SeekFlower | .GrowCrops | .Roam => game.start_bee(me, kind),
+        .LayEgg | .GoToSea | .GoToBeach | .SwimAway => game.start_turtle(me, kind),
+        .SitAndEat | .LieDown | .Sneeze | .RollAbout => game.start_panda(me, kind),
+        .FollowNose => (),
+        .RaidField => {
+            if game.entities.mobs[me.slot].rabbit.field is .Some(soil) { let _ = game.go_to(me, soil.neighbor(.Up), 1, 0.7) }
+        }
+        .Float | .Ram | .LeapFar | .Breed { .. } | .Stalk | .Cuddle | .Shoulder | .Spit { .. } | .JoinCaravan
+            | .Travel { .. } | .Volley { .. } | .March { .. } | .JoinRaid | .TakeBanner => (),
+    }
+}
+
+priv fn Game.stop_goal(mut game: Game, me: Me, bit: u32, kind: GoalKind) {
+    game.entities.mobs[me.slot].mind.running &= ~bit
+    match kind {
+        .Stroll { .. } | .Burrow { .. } | .FollowOwner { .. } | .Stalk | .FlyAbout { .. } | .SeekPool { .. } | .Paddle { .. } => {
+            game.stop_walking(me)
+        }
+        .Snipe => game.open_shell(me, 0),
+        .Volley { .. } => game.lower_crossbow(me),
+        .HoldGround { .. } => game.rally(me, true),
+        .SearchHouses { .. } => game.leave_house(me),
+        .Cheer => game.entities.mobs[me.slot].muster.cheers = false,
+        .BreakDoor { .. } => game.stop_breach(me),
+        .OpenDoor => game.swing_door(me, false),
+        .TakeBanner => game.entities.mobs[me.slot].muster.banner = .None,
+        .Conjure => game.entities.mobs[me.slot].magic.shown = .None,
+        .Cast(spell) => if spell is .Wololo { game.entities.mobs[me.slot].magic.sheep = .None },
+        .Charge => game.entities.mobs[me.slot].spirit.charges = false,
+        .Peek => if game.entities.mobs[me.slot].target is .None { game.open_shell(me, 0) },
+        .Avoid { .. } => game.entities.mobs[me.slot].mind.scared_of = .None,
+        .Serve => game.close_shop(me),
+        .Travel { .. } => {
+            game.entities.mobs[me.slot].visit.heads_for = .None
+            game.stop_walking(me)
+        }
+        .FollowMob { .. } => {
+            game.entities.mobs[me.slot].mind.friend = .None
+            game.stop_walking(me)
+        }
+        .Cuddle => game.stop_cuddling(me),
+        .Ram => game.stop_ramming(me),
+        .LeapFar => game.stop_leaping(me),
+        .Lunge => game.end_charge(me),
+        .JoinCaravan => game.leave_caravan(me),
+        .Perch { on, .. } => game.stop_perching(me, on),
+        .Sit => game.entities.mobs[me.slot].pet.sits = false,
+        .Beg { .. } => {
+            game.entities.mobs[me.slot].pet.begs = false
+            game.entities.mobs[me.slot].mind.watched = .None
+        }
+        .Tempt { .. } => {
+            game.entities.mobs[me.slot].mind.tempter = .None
+            game.entities.mobs[me.slot].mind.calm = CALM_AFTER_FOOD
+            game.stop_walking(me)
+        }
+        .Melee { .. } => {
+            game.entities.mobs[me.slot].mind.arms_up = false
+            game.entities.mobs[me.slot].bear.stands = false
+            game.stop_walking(me)
+        }
+        .Joust => {
+            game.entities.mobs[me.slot].mind.arms_up = false
+            game.drop_lance(me)
+        }
+        .Shoot { .. } | .Spit { .. } => {
+            game.entities.mobs[me.slot].mind.arms_up = false
+            game.entities.mobs[me.slot].mind.aim = Aim.new()
+        }
+        .Lob { .. } => {
+            game.entities.mobs[me.slot].cold.lobs = false
+            game.entities.mobs[me.slot].mind.aim = Aim.new()
+            game.entities.mobs[me.slot].mind.arms_up = false
+        }
+        .SwimUp { .. } => game.entities.mobs[me.slot].mind.seeks_land = false,
+        .Blaze => {
+            game.entities.mobs[me.slot].embers.lit = false
+            game.entities.mobs[me.slot].embers.lost = 0
+        }
+        .FollowParent { .. } => game.entities.mobs[me.slot].mind.parent = .None,
+        .Breed { .. } => {
+            game.entities.mobs[me.slot].mind.partner = .None
+            game.entities.mobs[me.slot].mind.courting = 0
+        }
+        .Graze => game.entities.mobs[me.slot].mind.grazing = 0,
+        .LayEgg | .GoToSea | .GoToBeach | .SwimAway => game.stop_turtle(me, kind),
+        .SitAndEat | .LieDown | .Sneeze | .RollAbout => game.stop_panda(me, kind),
+        .FollowNose => game.leave_off_sniffing(me),
+        .WatchPlayer { .. } | .WatchMob { .. } | .Greet { .. } | .WatchCustomer => game.entities.mobs[me.slot].mind.watched = .None,
+        .HeadHome { .. } => game.stop_walking(me),
+        .GetStuck | .CreepUp | .Pounce | .SeekShelter { .. } | .Sleep | .PickBerries { .. } | .Fetch { .. } | .Survey => {
+            game.stop_fox(me, kind)
+        }
+        .EnterHive | .Pollinate | .FindHive | .GoHome | .SeekFlower | .GrowCrops | .Roam => game.stop_bee(me, kind),
+        .Float | .Panic { .. } | .FleeSun { .. } | .SeekLava { .. } | .SeekWater { .. }
+            | .SeekBeach { .. } | .Leap | .LookAround | .Swell | .Freeze | .Buck { .. } | .Rear | .Shoulder | .Kneel
+            | .March { .. } | .Flit | .RaidField | .JoinRaid | .PlayDead => (),
+    }
+}
+
+/// A tick of following a goal.
+priv fn Game.pursue(mut game: Game, me: Me, kind: GoalKind) {
+    match kind {
+        .Float => {
+            if game.entities.random.unit_f32() < 0.8 { game.entities.mobs[me.slot].legs.wants_jump = true }
+        }
+        .Tempt { pace, shy } => {
+            if shy { game.warm_to_tempter(me) }
+            let .Some(id) = game.entities.mobs[me.slot].mind.tempter else { return }
+            let .Some(being) = game.being(id) else { return }
+            game.entities.mobs[me.slot].legs.look_at(being.eyes, EAGER_TURN)
+            let kind = game.entities.list[me.at].kind
+            let is_long = (is_camel(kind) || is_nautilus(kind) || is_sniffer(kind)) && game.entities.mobs[me.slot].youth == 0
+            let near = if is_long { NEAR_FOOD_FOR_LARGE } else { NEAR_FOOD }
+            if physics.distance_squared(being.position, game.entities.list[me.at].body.position) < near {
+                game.stop_walking(me)
+            } else {
+                let _ = game.go_to(me, being.position.block(), 1, pace)
+            }
+        }
+        .FollowParent { pace } => {
+            if game.entities.mobs[me.slot].mind.parent_wait > 0 {
+                game.entities.mobs[me.slot].mind.parent_wait -= 1
+                return
+            }
+            game.entities.mobs[me.slot].mind.parent_wait = 4
+            let .Some(id) = game.entities.mobs[me.slot].mind.parent else { return }
+            let .Some(being) = game.being(id) else { return }
+            let _ = game.go_to(me, being.position.block(), 1, pace)
+        }
+        .Melee { pace, stubborn } => game.fight(me, pace, stubborn),
+        .Joust => if game.joust(me, 2) { game.entities.mobs[me.slot].mind.is_spent = true },
+        .SeekLava { pace } => game.go_to_lava(me, pace),
+        .SeekBeach { pace } => game.go_to_beach(me, pace),
+        .SwimUp { pace } => game.rise_up(me, pace),
+        .Swell => game.mind_fuse(me),
+        .Breed { pace } => game.court(me, pace),
+        .Graze => game.graze(me),
+        .RaidField => game.raid_field(me),
+        .LayEgg | .GoToSea | .GoToBeach | .SwimAway => game.pursue_turtle(me, kind),
+        .SitAndEat | .LieDown | .Sneeze | .RollAbout => game.pursue_panda(me, kind),
+        .FollowNose => game.follow_nose(me),
+        .Volley { pace, range } => game.fight_with_crossbow(me, pace, range),
+        .HoldGround { range } => game.hold_ground(me, range),
+        .March { pace, lead } => game.march(me, pace, lead),
+        .JoinRaid => game.go_to_raid(me),
+        .Cheer => game.cheer(me),
+        .TakeBanner => game.take_banner(me),
+        .BreakDoor { .. } => game.breach(me),
+        .Conjure => game.eye_victim(me),
+        .Cast(spell) => game.cast_on(me, spell),
+        .Charge => game.charge_on(me),
+        .Shoot { pace, wait, hard_wait } => {
+            game.take_aim(me, pace, if game.difficulty is .Hard { hard_wait } else { wait })
+        }
+        .Lob { pace, wait } => game.lob(me, pace, wait),
+        .Blaze => game.blaze_away(me),
+        .Snipe => game.shoot_bullets(me),
+        .Peek => game.entities.mobs[me.slot].shell.peek_left -= 1,
+        .Freeze => {
+            let .Some(target) = game.entities.mobs[me.slot].target else { return }
+            if game.being(target) is .Some(being) { game.entities.mobs[me.slot].legs.look_at(being.eyes) }
+        }
+        .Spit { pace, wait, range } => game.take_spit(me, pace, wait, range),
+        .FollowOwner { pace, .. } => game.follow_owner(me, pace),
+        .FollowMob { pace, stop, .. } => game.keep_company(me, pace, stop),
+        .Shoulder => game.land_on_shoulder(me),
+        .WatchPlayer { .. } | .WatchMob { .. } | .Greet { .. } | .WatchCustomer | .Beg { .. } => {
+            let Mind { watched, watch_left, .. } = game.entities.mobs[me.slot].mind
+            let .Some(id) = watched else { return }
+            let .Some(being) = game.being(id) else { return }
+            game.entities.mobs[me.slot].legs.look_at(being.eyes)
+            if watch_left > 0 { game.entities.mobs[me.slot].mind.watch_left = watch_left - 1 }
+        }
+        .LookAround => {
+            let entity = game.entities.list[me.at]
+            let position = entity.body.position
+            let eyes = world.Vec3 { y: position.y + entity.eye_height(), ..position }
+            let aside = game.entities.mobs[me.slot].mind.aside
+            game.entities.mobs[me.slot].legs.look_at(physics.add(eyes, aside))
+            if game.entities.mobs[me.slot].mind.aside_left > 0 { game.entities.mobs[me.slot].mind.aside_left -= 1 }
+        }
+        .Panic { .. } => game.catch_up(me),
+        .FleeSun { .. } | .Leap { .. } | .Stroll { .. } | .Burrow { .. } | .Sit | .SeekWater { .. } | .Rear | .FlyAbout { .. } | .Kneel
+            | .Serve | .HeadHome { .. } | .Flit | .SearchHouses { .. } | .OpenDoor | .PlayDead | .SeekPool { .. }
+            | .Paddle { .. } => (),
+        .Travel { pace, .. } => game.head_on(me, pace),
+        .Avoid { pace, hurry, .. } => game.keep_away(me, pace, hurry),
+        .Stalk => game.stalk(me),
+        .Cuddle => game.cuddle(me),
+        .Ram => game.ram(me),
+        .LeapFar => game.prepare_leap(me),
+        .Lunge => game.charge_ahead(me),
+        .JoinCaravan => game.follow_caravan(me),
+        .Buck { .. } => game.buck(me),
+        .Perch { on, pace } => game.perch(me, on, pace),
+        .GetStuck | .CreepUp | .Pounce | .SeekShelter { .. } | .Sleep | .PickBerries { .. } | .Fetch { .. } | .Survey => {
+            game.pursue_fox(me, kind)
+        }
+        .EnterHive | .Pollinate | .FindHive | .GoHome | .SeekFlower | .GrowCrops | .Roam => game.pursue_bee(me, kind),
+    }
+}
+
+/// Whether it runs from something that hurt it.
+pub fn Game.is_panicking(game: Game, me: Me) -> bool {
+    if game.entities.mobs[me.slot].frog.is_panicking(game.age) { return true }
+    for nth in 0..game.goals(me).len() {
+        if game.goals(me)[nth].kind is .Panic { .. } {
+            return game.entities.mobs[me.slot].mind.running & 1 << nth.to_u32() != 0
+        }
+    }
+    false
+}
+
+/// Whether it follows a player who holds its food.
+pub fn Game.is_tempted(game: Game, me: Me) -> bool { game.entities.mobs[me.slot].mind.tempter is .Some(_) }
+
+/// Counts the ticks since its last blow. Answers whether it may strike again.
+pub fn Game.is_ready_to_hit(mut game: Game, me: Me) -> bool {
+    let wait = std.u32.saturating_sub(game.entities.mobs[me.slot].mind.fight.hit_wait, 1)
+    game.entities.mobs[me.slot].mind.fight.hit_wait = wait
+    wait == 0
+}
+
+pub fn Game.hit_again(mut game: Game, me: Me, target: u32) {
+    game.entities.mobs[me.slot].mind.fight.hit_wait = HIT_EVERY
+    game.strike(me, target)
+}
+
+/// Runs after the target and strikes when near.
+priv fn Game.fight(mut game: Game, me: Me, pace: f64, stubborn: bool) {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return }
+    let .Some(being) = game.being(target) else { return }
+    game.entities.mobs[me.slot].legs.look_at(being.eyes, FIGHT_TURN)
+    let fight = game.entities.mobs[me.slot].mind.fight
+    fight.ticks += 1
+    fight.path_wait = std.u32.saturating_sub(fight.path_wait, 1)
+    fight.hit_wait = std.u32.saturating_sub(fight.hit_wait, 1)
+    let sees = game.sees_being(me, being)
+    if (stubborn || sees) && fight.path_wait == 0 {
+        let has_moved = match fight.aimed_at {
+            .Some(place) => physics.distance_squared(place, being.position) >= 1.0,
+            .None => true,
+        }
+        if has_moved || game.entities.random.unit_f32() < 0.05 {
+            fight.aimed_at = .Some(being.position)
+            fight.path_wait = 4 + game.entities.random.below(7).to_u32()
+            let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+            if gap > 1024.0 { fight.path_wait += 10 } else if gap > 256.0 { fight.path_wait += 5 }
+            if !game.go_to(me, being.position.block(), 1, pace) { fight.path_wait += 15 }
+        }
+    }
+    if fight.hit_wait == 0 && sees && game.can_strike(me, being) {
+        fight.hit_wait = hits_every(game.entities.list[me.at].kind)
+        game.strike(me, target)
+        if is_fox(game.entities.list[me.at].kind) { game.mob_sound(me, .Some(gamedata.sound.ENTITY_FOX_BITE)) }
+        if is_panda(game.entities.list[me.at].kind) { game.settle_panda(me) }
+        if is_axolotl(game.entities.list[me.at].kind) { game.mob_sound(me, .Some(gamedata.sound.ENTITY_AXOLOTL_ATTACK)) }
+        if game.entities.mobs[me.slot].rabbit.is_killer() { game.mob_sound(me, .Some(gamedata.sound.ENTITY_RABBIT_ATTACK)) }
+        game.entities.mobs[me.slot].bear.stands = false
+    } else if is_bear(game.entities.list[me.at].kind) {
+        fight.hit_wait = game.loom(me, being, fight.hit_wait)
+    }
+    game.entities.mobs[me.slot].mind.fight = fight
+    if is_zombie(game.entities.list[me.at].kind) {
+        game.entities.mobs[me.slot].mind.arms_up = fight.ticks >= 5 && fight.hit_wait < hits_every(game.entities.list[me.at].kind) / 2
+    }
+}
+
+priv fn hits_every(kind: gamedata.EntityType) -> u32 {
+    if kind == gamedata.entity.CREAKING {
+        2 * HIT_EVERY
+    } else if kind == gamedata.entity.FROSTBITE {
+        3 * HIT_EVERY / 2
+    } else {
+        HIT_EVERY
+    }
+}
+
+/// Whether somebody is so near to a body, sideways.
+priv fn is_in_reach(body: gamedata.Box, reach: f64, victim: Being) -> bool {
+    physics.overlaps(physics.inflated(body, world.Vec3 { x: reach, y: 0.0, z: reach }), victim.box)
+}
+
+pub fn Game.can_strike(game: Game, me: Me, victim: Being) -> bool {
+    let body = game.entities.list[me.at].body.bounds()
+    if game.entities.mobs[me.slot].spear() is .None {
+        // Ravagers have to come a little nearer.
+        let shorter = if game.entities.list[me.at].kind == gamedata.entity.RAVAGER { 0.05 } else { 0.0 }
+        return is_in_reach(body, ARM - shorter, victim)
+    }
+    let (nearest, farthest) = combat.SPEAR_REACH_MOBS
+    is_in_reach(body, farthest, victim) && !is_in_reach(body, nearest, victim)
+}
+
+pub fn Game.strike(mut game: Game, me: Me, target: u32) {
+    // They have another way to hurt.
+    if game.entities.list[me.at].kind == gamedata.entity.CREEPER { return }
+    let id = game.entities.list[me.at].id
+    if game.entities.list[me.at].kind == gamedata.entity.RAVAGER { game.bite_down(me) }
+    let packets = game.packets()
+    packets.swing(id, .Main)
+    game.send_to_watchers(id, packets)
+    if game.entities.list[me.at].kind == gamedata.entity.IRON_GOLEM {
+        game.swing_arms(me, target)
+        return
+    }
+    if game.entities.list[me.at].kind == gamedata.entity.CREAKING {
+        let swing = game.packets()
+        swing.entity_event(id, .SwingsArms)
+        game.send_to_watchers(id, swing)
+    }
+    let kind = game.entities.list[me.at].kind
+    if kind == gamedata.entity.WARDEN { game.follow_through(me) }
+    let hit = Damage {
+        kind: if game.entities.mobs[me.slot].spear() is .Some(_) {
+            gamedata.damage.SPEAR
+        } else if is_bee(kind) {
+            gamedata.damage.STING
+        } else {
+            gamedata.damage.MOB_ATTACK
+        }
+        amount: game.mob_attribute(me, gamedata.attribute.ATTACK_DAMAGE, game.traits(me).damage).to_f32()
+        cause: .Some(id)
+        from_: .Some(game.entities.list[me.at].body.position)
+    }
+    let pushes = game.mob_attribute(me, gamedata.attribute.ATTACK_KNOCKBACK, kind.attribute(gamedata.attribute.ATTACK_KNOCKBACK) ?? 0.0)
+    if game.entities.mobs[me.slot].gear.at(.Mainhand) is .Some(weapon) {
+        if game.kind_of(target) is .Some(theirs) { hit.amount += combat.extra_damage(weapon, theirs) }
+        hit.breach = combat.breach(weapon)
+        pushes += weapon.enchantment_level(gamedata.enchantment.KNOCKBACK).to_f64()
+    }
+    if !game.hurt(target, hit) { return }
+    if pushes > 0.0 {
+        let yaw = radians(game.entities.list[me.at].rotation.yaw)
+        let shove = Shove { by: hit.cause, damage: hit.amount, is_extra: true }
+        game.knock(target, pushes / 2.0, world.Vec3 { x: yaw.sin(), y: 0.0, z: -yaw.cos() }, .Some(shove))
+    }
+    game.after_blow(target, hit)
+    game.infect(me, target)
+    game.lose_sting(me)
+}
+
+/// Settles whom the mob fights: whoever hurt it, or a player that it finds.
+pub fn Game.choose_target(mut game: Game, me: Me) {
+    if game.traits(me).temper is .Loyal {
+        game.choose_wolf_target(me)
+        return
+    }
+    if game.traits(me).temper is .Stalker {
+        game.choose_small_prey(me)
+        return
+    }
+    if game.traits(me).temper is .Spitter {
+        game.choose_llama_target(me)
+        return
+    }
+    if game.traits(me).temper is .Sly {
+        game.choose_fox_target(me)
+        return
+    }
+    if game.traits(me).temper is .Fisher {
+        game.choose_water_prey(me)
+        return
+    }
+    if game.traits(me).temper is .Protective { return game.choose_bear_target(me) }
+    if game.traits(me).temper is .Rabbity { return game.choose_rabbit_target(me) }
+    if game.traits(me).temper is .Charger { return game.choose_nautilus_target(me) }
+    if game.traits(me).temper is .Ruthless { return game.choose_wither_target(me) }
+    let .Fierce { alerts, hunts } = game.traits(me).temper else { return }
+    if !(game.entities.mobs[me.slot].mind.quarrel is .None) && !game.stays_angry(me) { game.end_quarrel(me) }
+    // Slimes and ghasts do not care who hurt them.
+    if !(game.traits(me).way is .Hops | .Hovers) && game.takes_offense(me) {
+        if alerts && game.entities.mobs[me.slot].target is .Some(id) { game.call_for_help(me, id) }
+        return
+    }
+    if game.entities.list[me.at].kind == gamedata.entity.VEX && !(game.entities.mobs[me.slot].mind.quarrel is .Avenge) && game.serves_owner(me) { return }
+    if game.entities.mobs[me.slot].mind.quarrel is .None | .Quarry && game.cares_for_others(me) { return }
+    // Players matter more than villagers and golems.
+    if !(game.entities.mobs[me.slot].mind.quarrel is .None | .Quarry) { return }
+    if game.find_offender(me) is .Some(id) {
+        game.pick_quarrel(me, id, .Hunt)
+        return
+    }
+    if hunts is .Never && !hunts_endermites(game.entities.list[me.at].kind) { return }
+    if game.entities.random.below(5) != 0 { return }
+    if hunts is .InTheDark && game.is_bright(me) { return }
+    let prey: Option<u32> = match hunts {
+        .Monsters => game.find_foe(me),
+        .Never => .None,
+        _ => game.find_prey(me),
+    }
+    if prey is .Some(id) {
+        game.pick_quarrel(me, id, .Hunt)
+        return
+    }
+    if hunts is .Monsters || !(game.entities.mobs[me.slot].mind.quarrel is .None) { return }
+    prey = game.find_quarry(me)
+    if prey is .None && game.is_johnny(me) { prey = game.find_anybody(me) }
+    if prey is .Some(id) { game.pick_quarrel(me, id, .Quarry) }
+}
+
+/// Turns a mob against whoever hurt it just now. Answers whether anybody did.
+pub fn Game.takes_offense(mut game: Game, me: Me) -> bool {
+    let .Some((id, at)) = game.entities.mobs[me.slot].hurt_by else { return false }
+    if at == game.entities.mobs[me.slot].mind.avenged_at || game.age - at > GRUDGE_LASTS { return false }
+    if !game.is_fair_game(id) || game.is_friend(me, id) { return false }
+    game.entities.mobs[me.slot].mind.avenged_at = at
+    game.pick_quarrel(me, id, .Avenge)
+    true
+}
+
+pub fn Game.pick_quarrel(mut game: Game, me: Me, target: u32, why: Quarrel) {
+    game.entities.mobs[me.slot].target = .Some(target)
+    game.entities.mobs[me.slot].mind.quarrel = why
+    game.entities.mobs[me.slot].mind.unseen = 0
+}
+
+pub fn Game.end_quarrel(mut game: Game, me: Me) {
+    game.entities.mobs[me.slot].target = .None
+    game.entities.mobs[me.slot].mind.quarrel = .None
+}
+
+/// Whether a mob may fight this player or mob at all.
+pub fn Game.is_fair_game(game: Game, id: u32) -> bool {
+    if game.being(id) is .None || game.feigns_death(id) { return false }
+    if game.find_player(id) is .Some(who) {
+        return game.players[who].is_active() && !(game.players[who].mode is .Creative)
+            && !(game.difficulty is .Peaceful)
+    }
+    true
+}
+
+/// Whether it is a vindicator that attacks everybody, as its name says.
+priv fn Game.is_johnny(mut game: Game, me: Me) -> bool {
+    if game.entities.list[me.at].kind != gamedata.entity.VINDICATOR { return false }
+    if game.entities.list[me.at].name is .Some(_) && game.entities.list[me.at].plain_name() == "Johnny" {
+        game.entities.mobs[me.slot].hates_all = true
+    }
+    game.entities.mobs[me.slot].hates_all
+}
+
+/// The nearest mob that this one sees, whatever it is. Not even Johnny goes for the children of villagers.
+priv fn Game.find_anybody(game: Game, me: Me) -> Option<u32> {
+    let sight = game.traits(me).sight
+    let around = physics.inflated(game.entities.list[me.at].body.bounds(), world.Vec3 { x: sight, y: 4.0, z: sight })
+    let nearest = sight * sight
+    let found: Option<u32> = .None
+    for at in game.entities.touching(around) {
+        let id = game.entities.list[at].id
+        let .Some(other) = game.mob_at(at) else { continue }
+        if at == me.at || !game.is_fair_game(id) { continue }
+        if is_trader(game.entities.list[at].kind) && game.entities.mobs[other.slot].youth > 0 { continue }
+        let .Some(being) = game.being(id) else { continue }
+        let gap = physics.distance_squared(being.position, game.entities.list[me.at].body.position)
+        if gap >= nearest || !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(id)
+    }
+    found
+}
+
+/// Whether a golem would never strike back: players are safe from those that they built.
+priv fn Game.is_friend(game: Game, me: Me, id: u32) -> bool {
+    if game.entities.mobs[me.slot].built && game.find_player(id) is .Some(_) { return true }
+    let own = game.entities.list[me.at].kind
+    let bears_with_raiders = is_raider_kind(own) || own == gamedata.entity.VEX
+    if bears_with_raiders && game.kind_of(id) is .Some(theirs) && is_raider_kind(theirs) { return true }
+    let is_shulker = own == gamedata.entity.SHULKER
+    if is_shulker && game.kind_of(id) == .Some(gamedata.entity.SHULKER) { return true }
+    game.kind_of(id) is .Some(theirs) && spares(game.entities.list[me.at].kind, theirs)
+}
+
+/// Whether the mob goes on with its target, which it may lose out of sight.
+pub fn Game.stays_angry(mut game: Game, me: Me) -> bool {
+    let .Some(target) = game.entities.mobs[me.slot].target else { return false }
+    let .Some(being) = game.being(target) else { return false }
+    if !game.is_fair_game(target) { return false }
+    // An enderman never forgets who stared at it.
+    if game.entities.mobs[me.slot].mind.quarrel is .Stare { return true }
+    let sight = game.traits(me).sight
+    if physics.distance_squared(being.position, game.entities.list[me.at].body.position) > sight * sight { return false }
+    if game.senses(me, target) || game.sees_being(me, being) {
+        game.entities.mobs[me.slot].mind.unseen = 0
+        return true
+    }
+    game.entities.mobs[me.slot].mind.unseen += 1
+    let .Some(usual) = game.entities.mobs[me.slot].mind.quarrel.memory() else { return true }
+    let memory = if casts_spells(game.entities.list[me.at].kind) { GRUDGE_MEMORY } else { usual }
+    game.entities.mobs[me.slot].mind.unseen <= memory
+}
+
+/// Turns others of its kind that have nobody to fight against an attacker. Pets only help those with
+/// the same owner.
+pub fn Game.call_for_help(mut game: Game, me: Me, target: u32) {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    let sight = game.traits(me).sight
+    let around = physics.inflated(body.bounds(), world.Vec3 { x: sight, y: 10.0, z: sight })
+    for at in game.entities.touching(around) {
+        if at == me.at || game.entities.list[at].kind != kind { continue }
+        let .Some(other) = game.mob_at(at) else { continue }
+        if game.entities.mobs[other.slot].pet.owner != game.entities.mobs[me.slot].pet.owner { continue }
+        if game.entities.mobs[other.slot].target is .Some(_) || game.entities.mobs[other.slot].life.is_dead() { continue }
+        // Cubs and usual rabbits do not fight.
+        if is_bear(kind) && !game.is_grown(other) || is_rabbit(kind) && !game.entities.mobs[other.slot].rabbit.is_killer() { continue }
+        if is_panda(kind) && !(game.entities.mobs[other.slot].panda.nature() is .Aggressive) { continue }
+        game.pick_quarrel(other, target, .Avenge)
+    }
+}
+
+/// How well monsters notice the player, from 0 to 1. Armor gives the invisible away.
+pub fn Player.visibility(player: Player) -> f64 {
+    let seen = if player.posture.sneaking { 0.8 } else { 1.0 }
+    if !player.vitals.effects.has(gamedata.effect.INVISIBILITY) { return seen }
+    let pieces: f64 = 0.0
+    for place in ARMOR { if player.worn(place) is .Some(_) { pieces += 1.0 } }
+    seen * 0.7 * std.f64.max(pieces / 4.0, 0.1)
+}
+
+/// The nearest player that it may attack and can see, or `only` this one, within `share` of its sight. Those who
+/// sneak are harder to notice.
+pub fn Game.find_prey(game: Game, me: Me, only: Option<std.Uuid> = .None, share: f64 = 1.0) -> Option<u32> {
+    let at = game.entities.list[me.at].body.position
+    let sight = game.traits(me).sight * share
+    let nearest = std.f64.INFINITY
+    let found: Option<u32> = .None
+    for player in game.players {
+        if !player.is_here || only is .Some(id) && player.profile.id != id { continue }
+        let gap = physics.distance_squared(player.position, at)
+        if gap >= nearest || gap > sight * sight || !game.is_fair_game(player.entity) { continue }
+        let noticed = std.f64.max(sight * player.visibility(), 2.0)
+        if gap > noticed * noticed || !game.dares_attack(me, player.entity) { continue }
+        if game.traits(me).way is .Hops | .Hovers && (player.position.y - at.y).abs() > 4.0 { continue }
+        let .Some(being) = game.being(player.entity) else { continue }
+        if !game.sees_being(me, being) { continue }
+        nearest = gap
+        found = .Some(player.entity)
+    }
+    found
+}
+
+pub fn Game.sees_being(game: Game, me: Me, being: Being) -> bool {
+    let entity = game.entities.list[me.at]
+    let position = entity.body.position
+    let eyes = world.Vec3 { y: position.y + entity.eye_height(), ..position }
+    physics.distance_squared(eyes, being.eyes) <= 16384.0 && physics.is_clear(game.chunks, eyes, being.eyes)
+}
+
+/// The square of the distance to a living being, or `.None` if it is gone.
+pub fn Game.gap(game: Game, me: Me, id: u32) -> Option<f64> {
+    let .Some(being) = game.being(id) else { return .None }
+    .Some(physics.distance_squared(being.position, game.entities.list[me.at].body.position))
+}
+
+/// Notes the nearest player who holds what the mob likes.
+/// Items that it follows players for, which for some are more than its food.
+priv fn Game.lure(game: Game, me: Me) -> Option<gamedata.Tag> {
+    if game.entities.list[me.at].kind == gamedata.entity.STRIDER { return .Some(gamedata.item_tag.STRIDER_TEMPT_ITEMS) }
+    game.traits(me).food
+}
+
+pub fn Game.smells_food(mut game: Game, me: Me) -> bool {
+    let .Some(food) = game.lure(me) else { return false }
+    let at = game.entities.list[me.at].body.position
+    let nearest = SMELLS_FOOD * SMELLS_FOOD
+    let found: Option<u32> = .None
+    for player in game.players {
+        if !player.is_present() { continue }
+        let holds = player.item_in(.Main) is .Some(stack) && food.contains(stack.item.id)
+            || player.item_in(.Off) is .Some(other) && food.contains(other.item.id)
+        let gap = physics.distance_squared(player.position, at)
+        if !holds || gap > nearest { continue }
+        nearest = gap
+        found = .Some(player.entity)
+    }
+    game.entities.mobs[me.slot].mind.tempter = found
+    found is .Some(_)
+}
+
+/// The nearest grown mob of the same kind.
+pub fn Game.parent_near(game: Game, me: Me) -> Option<u32> {
+    let Entity { kind, body, .. } = game.entities.list[me.at]
+    let nearest = std.f64.INFINITY
+    let found: Option<u32> = .None
+    for at in game.entities.touching(physics.inflated(body.bounds(), world.Vec3 { x: 8.0, y: 4.0, z: 8.0 })) {
+        if game.entities.list[at].kind != kind { continue }
+        let .Some(other) = game.mob_at(at) else { continue }
+        if game.entities.mobs[other.slot].youth > 0 || game.entities.mobs[other.slot].life.is_dead() { continue }
+        let gap = physics.distance_squared(game.entities.list[at].body.position, body.position)
+        if gap >= nearest { continue }
+        nearest = gap
+        found = .Some(game.entities.list[at].id)
+    }
+    found
+}
+
+/// Whether it stands in light that keeps spiders calm and bores monsters.
+pub fn Game.is_bright(game: Game, me: Me) -> bool {
+    let entity = game.entities.list[me.at]
+    let position = entity.body.position
+    game.brightness(world.Vec3 { y: position.y + entity.eye_height(), ..position }.block()) >= 0.5
+}
+
+/// The nearest water that a burning mob can run to.
+pub fn Game.water_near(game: Game, me: Me, side: i32 = 5) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    let nearest = std.i32.MAX
+    let found: Option<world.BlockPos> = .None
+    for dy in -1i32..2 {
+        for dx in -side..side + 1 {
+            for dz in -side..side + 1 {
+                let gap = dx.abs() + dy.abs() + dz.abs()
+                if gap >= nearest { continue }
+                let pos = world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
+                if physics.fluid_at(game.chunks, pos) is .Some(here) && !here.is_lava {
+                    nearest = gap
+                    found = .Some(pos)
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether there is a place without sun nearby, which it notes.
+pub fn Game.wants_shade(mut game: Game, me: Me) -> bool { game.wishes(me, game.shade_near(me)) }
+
+/// A place nearby without sun, the first that it thinks of.
+priv fn Game.shade_near(mut game: Game, me: Me) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    for _ in 0..10 {
+        let pos = world.BlockPos {
+            x: feet.x + game.entities.random.below(20).to_i32() - 10
+            y: feet.y + game.entities.random.below(6).to_i32() - 3
+            z: feet.z + game.entities.random.below(20).to_i32() - 10
+        }
+        if game.chunks.is_loaded(pos.chunk()) && game.chunks.light(.Sky, pos) < 15 && game.liking(me, pos) < 0.0 { return .Some(pos) }
+    }
+    .None
+}
+
+/// A place within reach that the mob can stand on, the best of ten that it thinks of. With `toward`, all
+/// of them lie roughly in that direction.
+pub fn Game.random_place(
+    mut game: Game, me: Me, side: i32, up: i32, toward: Option<world.Vec3> = .None, far: Option<(f64, f64)> = .None,
+) -> Option<world.BlockPos> {
+    let feet = game.entities.list[me.at].body.position.block()
+    let treads_lava = game.entities.list[me.at].body.treads_lava
+    let is_drowned = game.entities.list[me.at].kind == gamedata.entity.DROWNED
+    let home = game.entities.mobs[me.slot].visit.keeps_near(game.entities.list[me.at].body.position, side)
+    let costs = pathing.Costs.usual()
+    if treads_lava { cost_like_strider(mut costs) }
+    let best = -std.f32.INFINITY
+    let found: Option<world.BlockPos> = .None
+    for _ in 0..10 {
+        let (dx, dz) = match toward {
+            .Some(way) => game.entities.random_step(far ?? (0.0, side.to_f64()), way) ?? continue,
+            .None => (
+                game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side,
+                game.entities.random.below((2 * side + 1).to_u64()).to_i32() - side,
+            ),
+        }
+        let dy = game.entities.random.below((2 * up + 1).to_u64()).to_i32() - up
+        let pos = world.BlockPos { x: feet.x + dx, y: feet.y + dy, z: feet.z + dz }
+        if !game.chunks.is_loaded(pos.chunk()) || home is .Some(place) && !place.contains(pos) { continue }
+        if is_drowned {
+            if found is .None && game.is_place_for_drowned(pos) { found = .Some(pos) }
+            continue
+        }
+        while pos.y < game.here.height().end_y() && game.is_solid(pos) { pos.y += 1 }
+        let under = game.chunks.block(world.BlockPos { y: pos.y - 1, ..pos }) ?? world.AIR
+        let carries = gamedata.facts(under).has(.FullCube) && physics.fluid_at(game.chunks, pos) is .None
+        if !carries && !(treads_lava && game.is_lava(pos)) { continue }
+        let ground = game.entities.finder.ground_at(game.chunks, pos)
+        if costs.of(ground) != 0.0 { continue }
+        let value = if treads_lava { game.liking_of_strider(me, pos) } else { game.liking(me, pos) }
+        if value > best {
+            best = value
+            found = .Some(pos)
+        }
+    }
+    found
+}
+
+/// A random step as long as `far` says along the axes, at an angle of at most `spread` to a direction. That is a
+/// right angle unless the caller says otherwise.
+pub fn Entities.random_step(
+    mut entities: Entities, far: (f64, f64), way: world.Vec3, spread: f64 = 1.5707963267948966,
+) -> Option<(i32, i32)> {
+    let angle = std.f64.atan2(way.z, way.x) + entities.random.range_f64(-1.0, 1.0) * spread
+    let (least, most) = far
+    let length = (least + (most - least) * entities.random.unit().sqrt()) * 2.0f64.sqrt()
+    let x = length * angle.cos()
+    let z = length * angle.sin()
+    if x.abs() > most || z.abs() > most { return .None }
+    .Some((x.floor().to_i32(), z.floor().to_i32()))
+}
+
+pub fn Game.is_solid(game: Game, pos: world.BlockPos) -> bool {
+    gamedata.facts(game.chunks.block(pos) ?? world.AIR).has(.Solid)
+}
+
+/// How much a mob would like to stand there: animals look for grass and light, monsters for the dark.
+pub fn Game.liking(game: Game, me: Me, pos: world.BlockPos) -> f32 {
+    if is_bee(game.entities.list[me.at].kind) { return if game.chunks.block(pos) == .Some(world.AIR) { 10.0 } else { 0.0 } }
+    if game.entities.list[me.at].kind == gamedata.entity.WARDEN || is_amphibian(game.entities.list[me.at].kind) { return 0.0 }
+    if is_turtle(game.entities.list[me.at].kind) { return game.liking_of_turtle(me, pos) }
+    let traits = game.traits(me)
+    let light = game.brightness(pos) - 0.5
+    if is_allay(game.entities.list[me.at].kind) { return 0.0 }
+    if traits.is_monster { return -light }
+    let under = game.chunks.block(world.BlockPos { y: pos.y - 1, ..pos }) ?? world.AIR
+    let likes_grass = traits.food is .Some(_) || traits.flies
+    if likes_grass && gamedata.block_of(under) == gamedata.block.GRASS_BLOCK { 10.0 } else { light }
+}

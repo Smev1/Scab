@@ -1,0 +1,99 @@
+/// Who has to do with whom: the relations that `/execute on` follows.
+namespace bloodcraft
+
+/// How many ticks somebody remembers who hurt them last.
+priv const GRUDGE: u64 = 100
+
+/// Those who are what `relation` says to `target`.
+pub fn Game.related(mut game: Game, target: Target, relation: str) -> Vec<Target> {
+    let back = game.here
+    game.visit(target)
+    let ids: Vec<u32> = if relation == "passengers" { game.riders_of(target) } else {
+        let id: Option<u32> = match relation {
+            "attacker" => game.last_attacker(target),
+            "vehicle" => game.vehicle_of(game.entity_id(target)),
+            "controller" => if target is .Thing(it) { game.controller_of(it) } else { .None },
+            "origin" => if target is .Thing(it) { game.sender_of(it) } else { .None },
+            "target" => if target is .Thing(it) { game.prey_of(it) } else { .None },
+            "leasher" => if target is .Thing(it) && game.entities.find(it) is .Some(at) { game.holder_of(at) } else { .None },
+            "owner" => if target is .Thing(it) { game.master_of(it) } else { .None },
+            _ => .None,
+        }
+        if id is .Some(found) { [found] } else { [] }
+    }
+    game.enter(back)
+    let found: Vec<Target> = []
+    for id in ids { if game.target_anywhere(id) is .Some(other) { found.push(other) } }
+    found
+}
+
+priv fn Game.riders_of(game: Game, target: Target) -> Vec<u32> {
+    let .Thing(id) = target else { return [] }
+    if game.entities.find(id) is .Some(at) { game.entities.list[at].riders.clone() } else { [] }
+}
+
+/// Whoever sits in front and steers. Nobody steers a minecart, and players steer mobs only from a saddle.
+priv fn Game.controller_of(game: Game, id: u32) -> Option<u32> {
+    let at = game.entities.find(id)?
+    if game.entities.list[at].riders.is_empty() { return .None }
+    let front = game.entities.list[at].riders[0]
+    if game.driver_of(at) is .Some(_) { return .Some(front) }
+    let steers = match game.entities.list[at].what {
+        .Boat(_) => true,
+        .Mob { slot } => !game.entities.mobs[slot].is_still && game.mob_named(front) is .Some(rider)
+            && !gamedata.entity_tag.NON_CONTROLLING_RIDER.contains(game.entities.list[rider.at].kind.id),
+        _ => false,
+    }
+    if steers { .Some(front) } else { .None }
+}
+
+priv fn Game.last_attacker(game: Game, target: Target) -> Option<u32> {
+    if game.interaction_of(target) is .Some(box) { return game.player_named((box.attack?).player) }
+    let hurt = match target {
+        .Player(who) => game.players[who].vitals.attacker,
+        .Thing(id) => game.entities.mobs[game.mob_named(id)?.slot].hurt_by,
+    }
+    let (attacker, at) = hurt?
+    if game.age - at > GRUDGE { .None } else { .Some(attacker) }
+}
+
+priv fn Game.prey_of(game: Game, id: u32) -> Option<u32> {
+    if game.interaction_of(.Thing(id)) is .Some(box) { return game.player_named((box.interaction?).player) }
+    game.entities.mobs[game.mob_named(id)?.slot].target
+}
+
+priv fn Game.interaction_of(game: Game, target: Target) -> Option<Interaction> {
+    let .Thing(id) = target else { return .None }
+    if game.entities.list[game.entities.find(id)?].what is .Interaction(box) { .Some(box.clone()) } else { .None }
+}
+
+/// The player with this id, if they are in this dimension.
+priv fn Game.player_named(game: Game, uuid: std.Uuid) -> Option<u32> {
+    for player in game.players {
+        if player.profile.id == uuid && player.is_here && !player.leaving { return .Some(player.entity) }
+    }
+    .None
+}
+
+pub fn Game.master_of(game: Game, id: u32) -> Option<u32> {
+    let slot = game.mob_named(id)?.slot
+    let pet_of = game.entities.mobs[slot].pet.owner
+    game.with_uuid(if pet_of is .Some(_) { pet_of } else { game.entities.mobs[slot].spirit.owner })
+}
+
+/// Who shot, threw or lit something.
+priv fn Game.sender_of(game: Game, id: u32) -> Option<u32> {
+    match game.entities.list[game.entities.find(id)?].what {
+        .Arrow(arrow) => arrow.shooter.id,
+        .Thrown(thrown) => thrown.shooter.id,
+        .Fireball(ball) => ball.shooter.id,
+        .Cloud(cloud) => cloud.owner,
+        .Tnt(tnt) => game.with_uuid(tnt.owner),
+        .Fangs(fangs) => game.with_uuid(fangs.owner),
+        _ => .None,
+    }
+}
+
+priv fn Game.mob_named(game: Game, id: u32) -> Option<Me> {
+    game.mob_at(game.entities.find(id)?)
+}

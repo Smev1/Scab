@@ -1,0 +1,172 @@
+namespace physics
+
+/// Stone below y 0, and some blocks on it.
+priv struct Yard { extra: Vec<(world.BlockPos, world.BlockState)> }
+
+impl Blocks for Yard {
+    fn state_at(blocks: Yard, pos: world.BlockPos) -> Option<world.BlockState> {
+        for (at, state) in blocks.extra {
+            if at == pos { return .Some(state) }
+        }
+        .Some(if pos.y < 0 { gamedata.state.STONE } else { world.AIR })
+    }
+}
+
+priv fn at(x: i32, y: i32, z: i32) -> world.BlockPos { world.BlockPos { x, y, z } }
+
+priv fn point(x: f64, y: f64, z: f64) -> world.Vec3 { world.Vec3 { x, y, z } }
+
+/// A zombie-sized body on the ground at the middle of block 0, 0.
+priv fn walker(velocity: world.Vec3) -> Body {
+    Body { velocity, step_height: 0.6, on_ground: true, ..Body.at(point(0.5, 0.0, 0.5), 0.6, 1.95) }
+}
+
+test "falling ends on the ground" {
+    let yard = Yard { extra: [] }
+    let body = Body { velocity: point(0.0, -3.0, 0.0), ..Body.at(point(0.5, 1.25, 0.5), 0.25, 0.25) }
+    body.advance(yard)
+    assert body.position == point(0.5, 0.0, 0.5)
+    assert body.on_ground && body.hit_vertically && !body.hit_side
+    assert body.velocity.y == 0.0
+}
+
+test "a wall stops one axis and leaves the other" {
+    let yard = Yard { extra: [(at(1, 0, 0), gamedata.state.STONE), (at(1, 1, 0), gamedata.state.STONE)] }
+    let body = walker(point(0.5, -0.08, 0.1))
+    body.advance(yard)
+    assert (body.position.x - 0.7).abs() < 0.000001
+    assert (body.position.z - 0.6).abs() < 0.000001
+    assert body.hit_side && body.velocity.x == 0.0 && body.velocity.z == 0.1
+}
+
+test "slabs are steps and full blocks are not" {
+    let slab = Yard { extra: [(at(1, 0, 0), gamedata.state.STONE_SLAB)] }
+    let body = walker(point(0.5, -0.08, 0.0))
+    body.advance(slab)
+    assert body.position == point(1.0, 0.5, 0.5)
+    let block = Yard { extra: [(at(1, 0, 0), gamedata.state.STONE)] }
+    let other = walker(point(0.5, -0.08, 0.0))
+    other.advance(block)
+    assert other.position.y == 0.0 && other.hit_side
+}
+
+test "a fence is higher than its block" {
+    let yard = Yard { extra: [(at(1, 0, 0), gamedata.state.OAK_FENCE)] }
+    let box = box_at(point(1.5, 1.2, 0.5), 0.25, 0.25)
+    assert !is_free(yard, box)
+    assert is_free(yard, shifted(box, point(0.0, 0.3, 0.0)))
+}
+
+test "scaffolding holds those above it and nobody else" {
+    let yard = Yard { extra: [(at(1, 0, 0), gamedata.state.SCAFFOLDING)] }
+    let above = box_at(point(1.5, 1.0, 0.5), 0.6, 1.8)
+    assert reach(yard, above, point(0.0, -0.5, 0.0), 0.6, true) == ZERO
+    let beside = walker(point(0.5, 0.0, 0.0))
+    beside.advance(yard)
+    assert beside.position.x == 1.0
+}
+
+test "who is stuck in a block may leave it but not enter another" {
+    let yard = Yard { extra: [(at(1, 0, 0), gamedata.state.STONE), (at(2, 0, 0), gamedata.state.STONE)] }
+    let stuck = box_at(point(0.9, 0.0, 0.5), 0.6, 1.8)
+    assert !enters_more(yard, stuck, box_at(point(0.5, 0.0, 0.5), 0.6, 1.8))
+    assert !enters_more(yard, stuck, box_at(point(1.2, 0.0, 0.5), 0.6, 1.8))
+    assert enters_more(yard, stuck, box_at(point(1.9, 0.0, 0.5), 0.6, 1.8))
+    assert enters_more(yard, box_at(point(0.5, 0.0, 0.5), 0.6, 1.8), stuck)
+}
+
+test "the nearest block below holds a body" {
+    let yard = Yard { extra: [(at(1, 0, 0), gamedata.state.OAK_FENCE)] }
+    assert support(yard, box_at(point(0.9, 0.0, 0.5), 0.6, 1.8)) == .Some(at(0, -1, 0))
+    // Beside its middle, and half a block above its top.
+    assert support(yard, box_at(point(1.1, 1.5, 0.5), 0.6, 1.8)) == .Some(at(1, 0, 0))
+    assert support(yard, box_at(point(1.1, 1.6, 0.5), 0.6, 1.8)) is .None
+}
+
+test "depth counts water above the feet" {
+    let yard = Yard { extra: [(at(0, 0, 0), gamedata.state.WATER)] }
+    let depth = Body.at(point(0.5, 0.0, 0.5), 0.6, 1.95).depth(yard, 1.74)
+    assert (depth.water - 8.0 / 9.0).abs() < 0.000001
+    assert depth.lava == 0.0 && !depth.eyes_in_water
+    yard.extra.push((at(0, 1, 0), gamedata.state.WATER))
+    assert Body.at(point(0.5, 0.0, 0.5), 0.6, 1.95).depth(yard, 1.74).eyes_in_water
+}
+
+test "a buried item leaves by the nearest open side" {
+    let yard = Yard { extra: [(at(0, 0, 0), gamedata.state.STONE), (at(1, 0, 0), gamedata.state.STONE)] }
+    let body = Body.at(point(0.9, 0.5, 0.5), 0.25, 0.25)
+    body.push_out(yard, 0.2)
+    // East is nearer but closed.
+    assert body.velocity == point(0.0, 0.2, 0.0)
+}
+
+test "walls block the view, and slabs only part of it" {
+    let yard = Yard { extra: [(at(3, 1, 0), gamedata.state.STONE), (at(3, 0, 2), gamedata.state.STONE_SLAB)] }
+    assert !is_clear(yard, point(0.5, 1.6, 0.5), point(6.5, 1.6, 0.5))
+    assert is_clear(yard, point(0.5, 1.6, 0.5), point(6.5, 1.6, 6.5))
+    assert is_clear(yard, point(0.5, 0.6, 2.5), point(6.5, 0.6, 2.5))
+    assert !is_clear(yard, point(0.5, 0.4, 2.5), point(6.5, 0.4, 2.5))
+    // Down into the ground, and along an edge between blocks.
+    assert !is_clear(yard, point(0.5, 1.6, 0.5), point(0.6, -1.0, 0.5))
+    assert is_clear(yard, point(2.0, 2.5, 0.0), point(5.0, 2.5, 0.0))
+}
+
+/// Fills a box with one block, up to but without its last corner.
+priv fn wall(
+    from_: world.BlockPos, to: world.BlockPos, state: world.BlockState,
+) -> Vec<(world.BlockPos, world.BlockState)> {
+    let filled: Vec<(world.BlockPos, world.BlockState)> = []
+    for x in from_.x..to.x {
+        for y in from_.y..to.y {
+            for z in from_.z..to.z { filled.push((at(x, y, z), state)) }
+        }
+    }
+    filled
+}
+
+test "blasts dig a hole, but not through obsidian or water" {
+    let random = std.rand.seeded(1)
+    let open_yard = Yard { extra: [] }
+    let hit = blasted_blocks(open_yard, point(0.5, 0.5, 0.5), 4.0, mut random)
+    let deepest = 0
+    let stones: u32 = 0
+    for pos in hit {
+        deepest = std.num.min(deepest, pos.y)
+        if pos.y < 0 { stones += 1 }
+    }
+    // Stone has a resistance of 6, so each step in it takes about 2.1 of a power of at most 5.2.
+    assert deepest == -1 && stones > 5 && stones < 60
+    let shielded = Yard { extra: wall(at(-4, -1, -4), at(0, 0, 5), gamedata.state.WATER) }
+    for each in wall(at(0, -1, -4), at(5, 0, 5), gamedata.state.OBSIDIAN) { shielded.extra.push(each) }
+    assert !blasted_blocks(shielded, point(0.5, 0.5, 0.5), 4.0, mut random).any { pos => pos.y < 0 }
+    assert blasted_blocks(open_yard, point(0.5, 0.5, 0.5), 0.0, mut random).is_empty()
+}
+
+test "a softened blast goes through obsidian, but not through bedrock" {
+    let random = std.rand.seeded(1)
+    for (state, breaks) in [(gamedata.state.OBSIDIAN, true), (gamedata.state.BEDROCK, false)] {
+        let floor = Yard { extra: wall(at(-4, -1, -4), at(5, 0, 5), state) }
+        let hit = blasted_blocks(floor, point(0.5, 0.5, 0.5), 1.0, mut random, false, true)
+        assert hit.any({ pos => pos.y < 0 }) == breaks
+    }
+}
+
+test "walls shield from blasts, in part or whole" {
+    let body = Body.at(point(4.5, 0.0, 0.5), 0.6, 1.8).bounds()
+    let center = point(0.5, 0.5, 0.5)
+    assert exposure(Yard { extra: [] }, center, body) == 1.0
+    let high = wall(at(2, 0, -3), at(3, 4, 4), gamedata.state.STONE)
+    assert exposure(Yard { extra: high }, center, body) == 0.0
+    let low = wall(at(2, 0, -3), at(3, 1, 4), gamedata.state.STONE)
+    let part = exposure(Yard { extra: low }, point(0.5, 1.5, 0.5), body)
+    assert part > 0.0 && part < 1.0
+}
+
+test "a line meets the side of a block that faces it" {
+    let stones = Yard { extra: [(at(0, 0, 0), gamedata.state.STONE)] }
+    let hit = cast(stones, point(-2.0, 0.5, 0.25), point(3.0, 0.5, 0.25))
+    assert hit is .Some(met) && met.face is .West && met.at == point(0.0, 0.5, 0.25)
+    let above = cast(stones, point(0.5, 4.0, 0.5), point(0.5, 0.0, 0.5))
+    assert above is .Some(met) && met.face is .Up && met.at.y == 1.0
+    assert cast(stones, point(-2.0, 1.5, 0.5), point(3.0, 1.5, 0.5)) is .None
+}

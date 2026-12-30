@@ -1,0 +1,383 @@
+namespace command
+
+/// Who a command is about, as typed: a name, an id, or `@e[type=pig,limit=1]`.
+pub struct Selector {
+    pub who: Who
+    /// The command only takes players, so it says so if there are none.
+    pub wants_players: bool
+    /// At most this many, in the order that `sort` gives.
+    pub limit: Option<u32>
+    pub sort: Sort
+    /// Where to measure from, instead of where the command runs.
+    pub x: Option<f64>
+    pub y: Option<f64>
+    pub z: Option<f64>
+    /// The far corner of a box, seen from that place.
+    pub dx: Option<f64>
+    pub dy: Option<f64>
+    pub dz: Option<f64>
+    pub distance: Option<Range>
+    pub level: Option<Range>
+    pub pitch: Option<Range>
+    pub yaw: Option<Range>
+    pub names: Vec<Test<str>>
+    pub tags: Vec<Test<str>>
+    pub teams: Vec<Test<str>>
+    /// Which scores they must have, by objective.
+    pub scores: Option<Vec<(str, Range)>>
+    /// What they must have reached.
+    pub advancements: Option<Vec<Reached>>
+    pub modes: Vec<Test<world.GameMode>>
+    pub kinds: Vec<Test<Kinds>>
+    /// What their data must have.
+    pub data: Vec<Test<nbt.Compound>>
+    /// Names of predicates in data packs.
+    pub predicates: Vec<Test<str>>
+}
+
+@derive(Eq, Show)
+pub enum Who {
+    Named { name: str }
+    Exactly { id: std.Uuid }
+    /// `@s`
+    Self_
+    /// `@a`, `@p` and `@r`
+    Players
+    /// `@e` and `@n`, which leave out players who are dead.
+    Entities
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Arbitrary, Nearest, Furthest, Random }
+
+/// An advancement that has to be done, or not. With `criteria`, only those count.
+pub struct Reached { pub advancement: str, pub done: bool, pub criteria: Option<Vec<(str, bool)>> }
+
+/// Something that must hold, or with `not`, must not.
+pub struct Test<T> { pub not: bool, pub value: T }
+
+@derive(Eq)
+pub enum Kinds {
+    One { kind: gamedata.EntityType }
+    Tagged { kinds: gamedata.Entries }
+}
+
+priv const MAX_NAME: u64 = 16
+
+pub fn Selector.new(move who: Who, limit: Option<u32>, sort: Sort) -> Selector {
+    Selector {
+        who, wants_players: false, limit, sort
+        x: .None, y: .None, z: .None, dx: .None, dy: .None, dz: .None
+        distance: .None, level: .None, pitch: .None, yaw: .None
+        names: [], tags: [], teams: [], scores: .None, advancements: .None, modes: [], kinds: [], data: []
+        predicates: []
+    }
+}
+
+pub fn parse_id(text: str) -> Option<std.Uuid> {
+    let id = std.Uuid.parse(text) catch { std.Malformed { .. } => return .None }
+    .Some(id)
+}
+
+/// Whether it can only ever find players.
+pub fn Selector.only_players(s: Selector) -> bool {
+    match s.who {
+        .Named(_) | .Exactly(_) | .Self_ | .Players => true,
+        .Entities => s.asks_advancements() || s.kinds.any { wanted => !wanted.not && wanted.value == .One(gamedata.entity.PLAYER) },
+    }
+}
+
+/// Whether it wants advancements, which only players have.
+pub fn Selector.asks_advancements(s: Selector) -> bool {
+    match s.advancements { .Some(wanted) => !wanted.is_empty(), .None => false }
+}
+
+/// Whether it can only ever find one.
+pub fn Selector.is_single(s: Selector) -> bool {
+    match s.who {
+        .Named(_) | .Exactly(_) | .Self_ => true,
+        .Players | .Entities => s.limit == .Some(1),
+    }
+}
+
+/// Whether it depends on more than who is asked for by name.
+pub fn Selector.is_pattern(s: Selector) -> bool { !(s.who is .Named(_) | .Exactly(_)) }
+
+pub fn Reader.selector(mut r: Reader, tags: gamedata.Tags = .{}) -> Selector fails { SyntaxError } {
+    let start = r.at
+    if r.eat('@') { return r.pattern(tags)? }
+    let name = r.string()?
+    if parse_id(name) is .Some(id) { return Selector.new(.Exactly(id), .None, .Arbitrary) }
+    if name.is_empty() || name.len() > MAX_NAME {
+        r.at = start
+        fail r.error("argument.entity.invalid")
+    }
+    Selector.new(.Named(name), .None, .Arbitrary)
+}
+
+priv fn Reader.pattern(mut r: Reader, tags: gamedata.Tags) -> Selector fails { SyntaxError } {
+    if r.is_done() { fail r.error("argument.entity.selector.missing") }
+    let letter = r.peek()
+    let selector = match letter {
+        'a' => Selector.new(.Players, .None, .Arbitrary),
+        'e' => Selector.new(.Entities, .None, .Arbitrary),
+        'n' => Selector.new(.Entities, .Some(1), .Nearest),
+        'p' => Selector.new(.Players, .Some(1), .Nearest),
+        'r' => Selector.new(.Players, .Some(1), .Random),
+        's' => Selector.new(.Self_, .None, .Arbitrary),
+        _ => {
+            let typed = std.text.from_utf8_lossy(['@', letter])
+            fail r.error("argument.entity.selector.unknown", [protocol.Text.literal(typed)])
+        }
+    }
+    r.at += 1
+    if !r.eat('[') { return selector }
+    r.skip_spaces()
+    while !r.is_done() && r.peek() != ']' {
+        r.skip_spaces()
+        let start = r.at
+        let option = r.string()?
+        r.skip_spaces()
+        if r.peek() != '=' {
+            r.at = start
+            fail r.error("argument.entity.options.valueless", [protocol.Text.literal(option)])
+        }
+        r.at += 1
+        r.skip_spaces()
+        r.selector_option(option, start, mut selector, tags)?
+        r.skip_spaces()
+        if r.is_done() { break }
+        if r.eat(',') { continue }
+        if r.peek() != ']' { fail r.error("argument.entity.options.unterminated") }
+    }
+    if !r.eat(']') { fail r.error("argument.entity.options.unterminated") }
+    selector
+}
+
+/// `start` is where the option's name is, for errors about the option as a whole.
+priv fn Reader.selector_option(mut r: Reader, option: str, start: u64, mut s: Selector, tags: gamedata.Tags) fails { SyntaxError } {
+    let value_at = r.at
+    match option {
+        "x" => { s.x = .Some(r.fraction()?) },
+        "y" => { s.y = .Some(r.fraction()?) },
+        "z" => { s.z = .Some(r.fraction()?) },
+        "dx" => { s.dx = .Some(r.fraction()?) },
+        "dy" => { s.dy = .Some(r.fraction()?) },
+        "dz" => { s.dz = .Some(r.fraction()?) },
+        "distance" => { s.distance = .Some(r.positive_range(false, "argument.entity.options.distance.negative")?) },
+        "level" => { s.level = .Some(r.positive_range(true, "argument.entity.options.level.negative")?) },
+        "x_rotation" => { s.pitch = .Some(r.range(false)?) },
+        "y_rotation" => { s.yaw = .Some(r.range(false)?) },
+        "limit" => {
+            if s.who is .Self_ { fail r.misplaced(option, start) }
+            let limit = r.integer()?
+            if limit < 1 {
+                r.at = value_at
+                fail r.error("argument.entity.options.limit.toosmall")
+            }
+            s.limit = .Some(limit.to_u32())
+        }
+        "sort" => {
+            if s.who is .Self_ { fail r.misplaced(option, start) }
+            let name = r.unquoted()
+            s.sort = match name {
+                "nearest" => .Nearest,
+                "furthest" => .Furthest,
+                "random" => .Random,
+                "arbitrary" => .Arbitrary,
+                _ => {
+                    r.at = value_at
+                    fail r.error("argument.entity.options.sort.irreversible", [protocol.Text.literal(name)])
+                }
+            }
+        }
+        "name" => {
+            let not = r.negation()
+            s.names.push(Test { not, value: r.string()? })
+        }
+        "tag" => {
+            let not = r.negation()
+            s.tags.push(Test { not, value: r.unquoted() })
+        }
+        "nbt" => {
+            let not = r.negation()
+            s.data.push(Test { not, value: r.compound()? })
+        }
+        "predicate" => {
+            let not = r.negation()
+            s.predicates.push(Test { not, value: r.identifier()? })
+        }
+        "team" => {
+            let not = r.negation()
+            s.teams.push(Test { not, value: r.unquoted() })
+        }
+        "scores" => {
+            if s.scores is .Some(_) { fail r.misplaced(option, start) }
+            s.scores = .Some(r.score_ranges()?)
+        }
+        "advancements" => {
+            if s.advancements is .Some(_) { fail r.misplaced(option, start) }
+            s.advancements = .Some(r.reached()?)
+        }
+        "gamemode" => {
+            let not = r.negation()
+            let name = r.unquoted()
+            let mode = mode_named(name) ?? {
+                r.at = value_at
+                fail r.error("argument.entity.options.mode.invalid", [protocol.Text.literal(name)])
+            }
+            s.modes.push(Test { not, value: mode })
+        }
+        "type" => {
+            let not = r.negation()
+            let tagged = r.eat('#')
+            let name = r.identifier()?
+            let found: Option<Kinds> = if tagged {
+                match tags.find(gamedata.registry.ENTITY_TYPE, name) {
+                    .Some(kinds) => .Some(.Tagged(kinds)),
+                    .None => .None,
+                }
+            } else {
+                match gamedata.EntityType.from_name(name) {
+                    .Some(kind) => .Some(.One(kind)),
+                    .None => .None,
+                }
+            }
+            let kinds = found ?? {
+                r.at = value_at
+                fail r.error("argument.entity.options.type.invalid", [protocol.Text.literal(name)])
+            }
+            s.kinds.push(Test { not, value: kinds })
+        }
+        _ => {
+            r.at = start
+            fail r.error("argument.entity.options.unknown", [protocol.Text.literal(option)])
+        }
+    }
+}
+
+/// `{kills=1..,deaths=0}`
+priv fn Reader.score_ranges(mut r: Reader) -> Vec<(str, Range)> fails { SyntaxError } {
+    let wanted: Vec<(str, Range)> = []
+    r.expect('{')?
+    r.skip_spaces()
+    while !r.is_done() && r.peek() != '}' {
+        r.skip_spaces()
+        let objective = r.unquoted()
+        r.skip_spaces()
+        r.expect('=')?
+        r.skip_spaces()
+        wanted.push((objective, r.range(true)?))
+        r.skip_spaces()
+        if !r.eat(',') { break }
+    }
+    r.expect('}')?
+    wanted
+}
+
+/// `{story/root=true,story/mine_stone={get_stone=false}}`
+priv fn Reader.reached(mut r: Reader) -> Vec<Reached> fails { SyntaxError } {
+    let wanted: Vec<Reached> = []
+    r.expect('{')?
+    r.skip_spaces()
+    while !r.is_done() && r.peek() != '}' {
+        r.skip_spaces()
+        let advancement = r.identifier()?
+        r.skip_spaces()
+        r.expect('=')?
+        r.skip_spaces()
+        if r.eat('{') {
+            let criteria: Vec<(str, bool)> = []
+            r.skip_spaces()
+            while !r.is_done() && r.peek() != '}' {
+                r.skip_spaces()
+                let criterion = r.unquoted()
+                r.skip_spaces()
+                r.expect('=')?
+                r.skip_spaces()
+                criteria.push((criterion, r.boolean()?))
+                r.skip_spaces()
+                let _ = r.eat(',')
+            }
+            r.skip_spaces()
+            r.expect('}')?
+            wanted.push(Reached { advancement, done: true, criteria: .Some(criteria) })
+        } else {
+            wanted.push(Reached { advancement, done: r.boolean()?, criteria: .None })
+        }
+        r.skip_spaces()
+        let _ = r.eat(',')
+    }
+    r.expect('}')?
+    wanted
+}
+
+priv fn Reader.misplaced(r: Reader, option: str, start: u64) -> SyntaxError {
+    SyntaxError {
+        reason: protocol.Text.translated("argument.entity.options.inapplicable", [protocol.Text.literal(option)])
+        at: start
+        placed: true
+    }
+}
+
+priv fn Reader.negation(mut r: Reader) -> bool {
+    r.skip_spaces()
+    let not = r.eat('!')
+    r.skip_spaces()
+    not
+}
+
+priv fn Reader.positive_range(mut r: Reader, whole: bool, key: str) -> Range fails { SyntaxError } {
+    let start = r.at
+    let range = r.range(whole)?
+    if (range.low ?? 0.0) < 0.0 || (range.high ?? 0.0) < 0.0 {
+        r.at = start
+        fail r.error(key)
+    }
+    range
+}
+
+pub fn mode_named(name: str) -> Option<world.GameMode> {
+    match name {
+        "survival" => .Some(.Survival),
+        "creative" => .Some(.Creative),
+        "adventure" => .Some(.Adventure),
+        "spectator" => .Some(.Spectator),
+        _ => .None,
+    }
+}
+
+/// A piece of a message, in which operators may use selectors.
+pub enum MessagePart {
+    Words { text: str }
+    Targets { selector: Selector }
+}
+
+/// Splits a message at its selectors. An `@` that starts none is just a character.
+pub fn message_parts(message: str, tags: gamedata.Tags = .{}) -> Vec<MessagePart> fails { SyntaxError } {
+    let r = Reader.new(message)
+    let parts: Vec<MessagePart> = []
+    let words_from: u64 = 0
+    while !r.is_done() {
+        if r.peek() != '@' || !starts_selector(message, r.at + 1) {
+            r.at += 1
+            continue
+        }
+        if r.at > words_from { parts.push(.Words(message[words_from..r.at].clone())) }
+        parts.push(.Targets(r.selector(tags)?))
+        words_from = r.at
+    }
+    if r.at > words_from { parts.push(.Words(message[words_from..r.at].clone())) }
+    parts
+}
+
+priv fn starts_selector(message: str, at: u64) -> bool {
+    at < message.len() && message.byte(at) is 'a' | 'e' | 'n' | 'p' | 'r' | 's'
+}
+
+/// Whether `text` is a selector and nothing else.
+pub fn is_selector(text: str, tags: gamedata.Tags = .{}) -> bool {
+    let r = Reader.new(text)
+    let read = try r.selector(tags)
+    read is .Ok(_) && r.is_done()
+}

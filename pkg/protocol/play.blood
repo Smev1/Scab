@@ -1,0 +1,445 @@
+/// The packets that start and steer a player's game.
+namespace protocol
+
+/// What a client must know to enter the game.
+pub struct Join {
+    pub entity: u32
+    /// The names of all dimensions, such as `minecraft:overworld`.
+    pub dimensions: Vec<str>
+    pub max_players: u32
+    /// Both in chunks.
+    pub view_distance: u32
+    pub simulation_distance: u32
+    pub online_mode: bool
+    /// Whether players can craft only what is in their recipe book.
+    pub limited_crafting: bool
+    /// Whether clients should expect a signature on all that players say.
+    pub only_signed_chat: bool = false
+    /// Clients leave places and the like out of their debug screen.
+    pub hides_debug: bool = false
+    pub arrival: Arrival
+}
+
+/// Where a player enters the world, on joining and after death.
+pub struct Arrival {
+    pub mode: world.GameMode
+    /// The name of the dimension.
+    pub dimension: str
+    /// The id of its entry in `minecraft:dimension_type`.
+    pub dimension_type: u16
+    /// A superflat world, whose horizon and fog sit lower.
+    pub flat: bool
+    pub sea_level: i32
+    /// The dimension and place where the player last died, for recovery compasses.
+    pub died_at: Option<(str, world.BlockPos)> = .None
+}
+
+/// The first packet of the game.
+pub fn Packets.join(mut out: Packets, join: Join) {
+    begin(mut out, id.PlayClientbound.Login.index())
+    out.body.push_u32_be(join.entity)
+    let hardcore = false
+    push_bool(mut out.body, hardcore)
+    push_length(mut out.body, join.dimensions.len())
+    for name in join.dimensions { push_text(mut out.body, name) }
+    push_var(mut out.body, join.max_players)
+    push_var(mut out.body, join.view_distance)
+    push_var(mut out.body, join.simulation_distance)
+    push_bool(mut out.body, join.hides_debug)
+    let show_death_screen = true
+    push_bool(mut out.body, show_death_screen)
+    push_bool(mut out.body, join.limited_crafting)
+    push_arrival(mut out.body, join.arrival)
+    push_bool(mut out.body, join.online_mode)
+    push_bool(mut out.body, join.only_signed_chat)
+    end(mut out)
+}
+
+/// Puts a player into a world, after death or on the way from another dimension. What the client knew
+/// about the player is gone, but for its effects and attributes if it `keeps` them, so follow it with
+/// their position, health and the like.
+pub fn Packets.respawn(mut out: Packets, arrival: Arrival, keeps: bool) {
+    begin(mut out, id.PlayClientbound.Respawn.index())
+    push_arrival(mut out.body, arrival)
+    let kept_data: u8 = if keeps { KEEP_ATTRIBUTES | KEEP_ENTITY_DATA } else { 0 }
+    out.body.push(kept_data)
+    end(mut out)
+}
+
+priv const KEEP_ATTRIBUTES: u8 = 1
+priv const KEEP_ENTITY_DATA: u8 = 2
+
+priv fn push_arrival(mut out: Vec<u8>, arrival: Arrival) {
+    push_var(mut out, arrival.dimension_type.to_u32())
+    push_text(mut out, arrival.dimension)
+    push_var(mut out, arrival.mode.id().to_u32())
+    // No previous game mode.
+    push_var(mut out, 0)
+    push_bool(mut out, arrival.flat)
+    push_bool(mut out, arrival.died_at is .Some(_))
+    if arrival.died_at is .Some((dimension, pos)) {
+        push_text(mut out, dimension)
+        push_block_pos(mut out, pos)
+    }
+    let portal_cooldown: u32 = 0
+    push_var(mut out, portal_cooldown)
+    push_var(mut out, arrival.sea_level.to_u32())
+}
+
+/// Shows the death screen. `message` is why the player died.
+pub fn Packets.death(mut out: Packets, entity: u32, message: Text) {
+    begin(mut out, id.PlayClientbound.PlayerCombatKill.index())
+    push_var(mut out.body, entity)
+    push_rich_text(mut out.body, message)
+    end(mut out)
+}
+
+/// What the player's game mode lets them do.
+pub fn Packets.abilities(mut out: Packets, mode: world.GameMode, flying: bool) {
+    let flags: u8 = match mode {
+        .Survival | .Adventure => 0,
+        // Invulnerable, may fly, breaks blocks at once.
+        .Creative => 0b1101,
+        .Spectator => 0b0101,
+    }
+    begin(mut out, id.PlayClientbound.PlayerAbilities.index())
+    out.body.push(if flying { flags | 0b10 } else { flags })
+    push_float(mut out.body, 0.05)
+    push_float(mut out.body, 0.1)
+    end(mut out)
+}
+
+/// How hard the world is, and whether the menu can change that. Clients only show it.
+pub fn Packets.difficulty(mut out: Packets, difficulty: world.Difficulty, locked: bool) {
+    begin(mut out, id.PlayClientbound.ChangeDifficulty.index())
+    push_var(mut out.body, difficulty.id().to_u32())
+    push_bool(mut out.body, locked)
+    end(mut out)
+}
+
+/// Game rules and their values, for the screen that shows them.
+pub fn Packets.game_rules(mut out: Packets, values: [(str, str)]) {
+    begin(mut out, id.PlayClientbound.GameRuleValues.index())
+    push_var(mut out.body, values.len().to_u32())
+    for (rule, value) in values {
+        push_text(mut out.body, rule)
+        push_text(mut out.body, value)
+    }
+    end(mut out)
+}
+
+/// What a player takes along when the server puts them somewhere else.
+@derive(Copy, Eq, Show)
+pub enum Keeps {
+    Nothing
+    /// The client knows best how fast the player moves.
+    Speed
+    /// The rotation in the packet adds to the client's own.
+    Look
+}
+
+/// Adds the speed in the packet to that of the client along each axis, and turns it with their look.
+priv const RELATIVE_SPEED: u32 = 0b1_1110_0000
+/// The same for yaw and pitch.
+priv const RELATIVE_LOOK: u32 = 0b0001_1000
+
+/// Moves the player. The client answers `TeleportAccepted` with `teleport`; until then, its own
+/// move packets are about where it was. The player stops unless they keep their speed.
+pub fn Packets.player_position(
+    mut out: Packets,
+    teleport: u32,
+    position: world.Vec3,
+    rotation: world.Rotation,
+    keeps: Keeps = Keeps.Nothing,
+) {
+    begin(mut out, id.PlayClientbound.PlayerPosition.index())
+    push_var(mut out.body, teleport)
+    push_vec3(mut out.body, position)
+    push_vec3(mut out.body, world.Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    push_float(mut out.body, rotation.yaw)
+    push_float(mut out.body, rotation.pitch)
+    out.body.push_u32_be(match keeps {
+        .Nothing => 0,
+        .Speed => RELATIVE_SPEED,
+        .Look => RELATIVE_LOOK,
+    })
+    end(mut out)
+}
+
+/// Where compasses point and players return after death.
+pub fn Packets.default_spawn(mut out: Packets, dimension: str, pos: world.BlockPos, turn: world.Rotation) {
+    begin(mut out, id.PlayClientbound.SetDefaultSpawnPosition.index())
+    push_text(mut out.body, dimension)
+    push_block_pos(mut out.body, pos)
+    push_float(mut out.body, turn.yaw)
+    push_float(mut out.body, turn.pitch)
+    end(mut out)
+}
+
+/// Keeps the loading screen up until the chunks around the player arrive.
+pub fn Packets.wait_for_chunks(mut out: Packets) { out.game_event(13, 0.0) }
+
+/// Whether the client asks to respawn at once instead of showing the death screen.
+pub fn Packets.skip_death_screen(mut out: Packets, skip: bool) {
+    out.game_event(11, if skip { 1.0 } else { 0.0 })
+}
+
+pub fn Packets.game_mode(mut out: Packets, mode: world.GameMode) {
+    out.game_event(3, mode.id().to_f32())
+}
+
+/// Starts or ends rain and snow. `rain_level` says how much of it.
+pub fn Packets.rain(mut out: Packets, falls: bool) { out.game_event(if falls { 1 } else { 2 }, 0.0) }
+
+/// How dark the sky is with rain, from 0 to 1.
+pub fn Packets.rain_level(mut out: Packets, level: f32) { out.game_event(7, level) }
+
+/// How dark the sky is with thunder, from 0 to 1.
+pub fn Packets.thunder_level(mut out: Packets, level: f32) { out.game_event(8, level) }
+
+/// Whether players can craft only what is in their recipe book, when that changes.
+pub fn Packets.limited_crafting(mut out: Packets, on: bool) { out.game_event(12, if on { 1.0 } else { 0.0 }) }
+
+/// The ding when a player's arrow hits another player.
+pub fn Packets.arrow_hits_player(mut out: Packets) { out.game_event(6, 0.0) }
+
+/// Shows on an item's picture that the player cannot use it for some ticks.
+pub fn Packets.cooldown(mut out: Packets, item: gamedata.Item, ticks: u32) {
+    begin(mut out, id.PlayClientbound.Cooldown.index())
+    push_text(mut out.body, item.name())
+    push_var(mut out.body, ticks)
+    end(mut out)
+}
+
+/// Tells a player who comes back to life that their bed is gone.
+pub fn Packets.no_respawn_block(mut out: Packets) { out.game_event(0, 0.0) }
+
+/// Plays the end of the game to the player, who answers with a request to respawn.
+pub fn Packets.win_game(mut out: Packets) { out.game_event(4, 0.0) }
+
+/// Plays the sting of a pufferfish to the player.
+pub fn Packets.sound_puffer_sting(mut out: Packets) { out.game_event(9, 0.0) }
+
+/// Has an elder guardian appear before the player's eyes, with its sound.
+pub fn Packets.show_elder_guardian(mut out: Packets) { out.game_event(10, 1.0) }
+
+priv fn Packets.game_event(mut out: Packets, event: u8, value: f32) {
+    begin(mut out, id.PlayClientbound.GameEvent.index())
+    out.body.push(event)
+    push_float(mut out.body, value)
+    end(mut out)
+}
+
+/// A clock of the world, such as the one that moves the overworld's sun.
+@derive(Copy)
+pub struct ClockState {
+    pub ticks: u64
+    /// The part of a tick that has passed since.
+    pub partial: f32
+    /// How far it moves in a tick of the game. 0 while it stands still.
+    pub rate: f32
+}
+
+/// The age of the world and its clocks, in the order of their registry. The client keeps counting by
+/// itself.
+pub fn Packets.time(mut out: Packets, age: u64, clocks: [ClockState]) {
+    begin(mut out, id.PlayClientbound.SetTime.index())
+    out.body.push_u64_be(age)
+    push_length(mut out.body, clocks.len)
+    for i in 0..clocks.len {
+        push_var(mut out.body, i.to_u32())
+        push_var_u64(mut out.body, clocks[i].ticks)
+        push_float(mut out.body, clocks[i].partial)
+        push_float(mut out.body, clocks[i].rate)
+    }
+    end(mut out)
+}
+
+pub fn Packets.select_slot(mut out: Packets, slot: u8) {
+    begin(mut out, id.PlayClientbound.SetHeldSlot.index())
+    push_var(mut out.body, slot.to_u32())
+    end(mut out)
+}
+
+pub fn Packets.health(mut out: Packets, health: f32, food: u32, saturation: f32) {
+    begin(mut out, id.PlayClientbound.SetHealth.index())
+    push_float(mut out.body, health)
+    push_var(mut out.body, food)
+    push_float(mut out.body, saturation)
+    end(mut out)
+}
+
+/// Shows a line in the chat.
+pub fn Packets.message(mut out: Packets, text: Text) { out.system_chat(text, false) }
+
+/// How clients show and narrate what somebody says: an entry of the registry `chat_type`. Players
+/// can hide such lines, but not those of `Packets.message`.
+@derive(Copy, Eq, Show)
+pub enum ChatKind { Chat, Say, Emote, Whisper, WhisperSent, Team, TeamSent }
+
+priv fn ChatKind.name(kind: ChatKind) -> str {
+    match kind {
+        .Chat => "minecraft:chat",
+        .Say => "minecraft:say_command",
+        .Emote => "minecraft:emote_command",
+        .Whisper => "minecraft:msg_command_incoming",
+        .WhisperSent => "minecraft:msg_command_outgoing",
+        .Team => "minecraft:team_msg_command_incoming",
+        .TeamSent => "minecraft:team_msg_command_outgoing",
+    }
+}
+
+/// Shows what `name` says. `target` is who hears a whisper, or the team. Clients take this for words of
+/// the server, so what a player wrote goes out with `Packets.player_chat`.
+pub fn Packets.chat(mut out: Packets, kind: ChatKind, name: Text, message: Text, target: Option<Text>) {
+    begin(mut out, id.PlayClientbound.DisguisedChat.index())
+    push_rich_text(mut out.body, message)
+    push_chat_kind(mut out.body, kind, name, target)
+    end(mut out)
+}
+
+priv fn push_chat_kind(mut out: Vec<u8>, kind: ChatKind, name: Text, target: Option<Text>) {
+    let .Some(entry) = gamedata.registry.CHAT_TYPE.id_of(kind.name()) else { assert false }
+    push_var(mut out, entry.to_u32() + 1)
+    push_rich_text(mut out, name)
+    push_bool(mut out, target is .Some(_))
+    if target is .Some(text) { push_rich_text(mut out, text) }
+}
+
+/// Sends the client to another server, which it joins by itself.
+pub fn Packets.transfer(mut out: Packets, host: str, port: u16) {
+    begin(mut out, id.PlayClientbound.Transfer.index())
+    push_text(mut out.body, host)
+    push_var(mut out.body, port.to_u32())
+    end(mut out)
+}
+
+/// Which effects change the whole picture, by the names that a client or its resource pack knows.
+pub fn Packets.post_effects(mut out: Packets, names: [str]) {
+    begin(mut out, id.PlayClientbound.PostEffects.index())
+    push_length(mut out.body, names.len)
+    for name in names { push_text(mut out.body, name) }
+    end(mut out)
+}
+
+/// Shows text above the hotbar for a moment.
+pub fn Packets.action_bar(mut out: Packets, text: Text) { out.system_chat(text, true) }
+
+priv fn Packets.system_chat(mut out: Packets, text: Text, overlay: bool) {
+    begin(mut out, id.PlayClientbound.SystemChat.index())
+    push_rich_text(mut out.body, text)
+    push_bool(mut out.body, overlay)
+    end(mut out)
+}
+
+/// Shows large text in the middle of the screen, for as long as `title_times` last said.
+pub fn Packets.title(mut out: Packets, text: Text) {
+    begin(mut out, id.PlayClientbound.SetTitleText.index())
+    push_rich_text(mut out.body, text)
+    end(mut out)
+}
+
+/// The smaller text under the next title.
+pub fn Packets.subtitle(mut out: Packets, text: Text) {
+    begin(mut out, id.PlayClientbound.SetSubtitleText.index())
+    push_rich_text(mut out.body, text)
+    end(mut out)
+}
+
+/// How many ticks titles take to appear, stay and fade.
+pub fn Packets.title_times(mut out: Packets, appear: u32, stay: u32, fade: u32) {
+    begin(mut out, id.PlayClientbound.SetTitlesAnimation.index())
+    for ticks in [appear, stay, fade] { out.body.push_u32_be(ticks) }
+    end(mut out)
+}
+
+/// Hides the title. With `reset`, the client also forgets the subtitle and the times.
+pub fn Packets.clear_title(mut out: Packets, reset: bool) {
+    begin(mut out, id.PlayClientbound.ClearTitles.index())
+    push_bool(mut out.body, reset)
+    end(mut out)
+}
+
+/// The client must answer with the same token, or it is gone.
+pub fn Packets.keep_alive(mut out: Packets, token: u64) {
+    begin(mut out, id.PlayClientbound.KeepAlive.index())
+    out.body.push_u64_be(token)
+    end(mut out)
+}
+
+pub fn Packets.pong(mut out: Packets, token: u64) {
+    begin(mut out, id.PlayClientbound.PongResponse.index())
+    out.body.push_u64_be(token)
+    end(mut out)
+}
+
+/// The last packet of a connection. The client shows `reason`.
+pub fn Packets.disconnect(mut out: Packets, reason: Text) {
+    begin(mut out, id.PlayClientbound.Disconnect.index())
+    push_rich_text(mut out.body, reason)
+    end(mut out)
+}
+
+/// How many ticks a second has, and whether the world stands still.
+pub fn Packets.tick_rate(mut out: Packets, rate: f32, frozen: bool) {
+    begin(mut out, id.PlayClientbound.TickingState.index())
+    push_float(mut out.body, rate)
+    push_bool(mut out.body, frozen)
+    end(mut out)
+}
+
+/// Statistics that changed: the ids of the kind and of what it counts, and the count.
+pub fn Packets.statistics(mut out: Packets, news: [(u32, u32, i32)]) {
+    begin(mut out, id.PlayClientbound.AwardStats.index())
+    push_var(mut out.body, news.len().to_u32())
+    for (kind, what, count) in news {
+        push_var(mut out.body, kind)
+        push_var(mut out.body, what)
+        push_var(mut out.body, count.to_u32())
+    }
+    end(mut out)
+}
+
+/// How many ticks a frozen world still does.
+pub fn Packets.tick_steps(mut out: Packets, ticks: u32) {
+    begin(mut out, id.PlayClientbound.TickingStep.index())
+    push_var(mut out.body, ticks)
+    end(mut out)
+}
+
+priv fn push_float(mut out: Vec<u8>, value: f32) { out.push_u32_be(std.f32.to_bits(value)) }
+
+priv fn push_double(mut out: Vec<u8>, value: f64) { out.push_u64_be(std.f64.to_bits(value)) }
+
+priv fn push_vec3(mut out: Vec<u8>, value: world.Vec3) {
+    push_double(mut out, value.x)
+    push_double(mut out, value.y)
+    push_double(mut out, value.z)
+}
+
+priv fn push_var_u64(mut out: Vec<u8>, value: u64) {
+    let left = value
+    while left >= 0x80 {
+        out.push((left & 0x7F | 0x80).to_u8())
+        left >>= 7
+    }
+    out.push(left.to_u8())
+}
+
+/// Turns the player whose client this is, without moving them.
+/// Has a client show the world through an entity's eyes, or through its own player's again.
+pub fn Packets.camera(mut out: Packets, entity: u32) {
+    begin(mut out, id.PlayClientbound.SetCamera.index())
+    push_var(mut out.body, entity)
+    end(mut out)
+}
+
+pub fn Packets.turn_player(mut out: Packets, rotation: world.Rotation) {
+    begin(mut out, id.PlayClientbound.PlayerRotation.index())
+    push_float(mut out.body, rotation.yaw)
+    // Whether to add it to where they look now.
+    push_bool(mut out.body, false)
+    push_float(mut out.body, rotation.pitch)
+    push_bool(mut out.body, false)
+    end(mut out)
+}

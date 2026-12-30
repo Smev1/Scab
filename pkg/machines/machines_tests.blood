@@ -1,0 +1,159 @@
+namespace machines
+
+priv fn stack(item: gamedata.Item, count: u8 = 1) -> Option<items.ItemStack> { .Some(items.ItemStack.new(item, count)) }
+
+/// Runs a furnace until it has nothing to do. Answers after how many ticks.
+priv fn run(
+    mut furnace: Furnace, mut slots: Vec<Option<items.ItemStack>>, mut fallen: Vec<items.ItemStack>,
+) -> u32 {
+    let ticks = 0u32
+    while ticks < 50_000 && furnace.tick(mut slots, mut fallen) { ticks += 1 }
+    ticks
+}
+
+test "a piece of coal smelts eight items in a furnace" {
+    let furnace = Furnace.new(.Furnace)
+    let slots: Vec<Option<items.ItemStack>> = [stack(gamedata.item.RAW_IRON, 9), stack(gamedata.item.COAL), .None]
+    let fallen: Vec<items.ItemStack> = []
+    for _ in 0..199 { assert furnace.tick(mut slots, mut fallen) }
+    assert slots[2] is .None && furnace.numbers() == [1402, 1600, 199, 200]
+    assert furnace.tick(mut slots, mut fallen)
+    assert slots[2] == stack(gamedata.item.IRON_INGOT) && slots[0] == stack(gamedata.item.RAW_IRON, 8)
+
+    let _ = run(mut furnace, mut slots, mut fallen)
+    assert !furnace.is_lit() && furnace.cooked == 0
+    assert slots == [stack(gamedata.item.RAW_IRON, 1), .None, stack(gamedata.item.IRON_INGOT, 8)]
+
+    // 0.7 for each ingot.
+    let random = std.rand.seeded(3)
+    let gained = furnace.take_experience(mut random)
+    assert gained == [5] || gained == [6]
+    assert furnace.take_experience(mut random).is_empty()
+}
+
+test "blast furnaces are twice as fast, on as much fuel for each item" {
+    let furnace = Furnace.new(.BlastFurnace)
+    let slots: Vec<Option<items.ItemStack>> = [stack(gamedata.item.RAW_IRON, 9), stack(gamedata.item.COAL), .None]
+    let fallen: Vec<items.ItemStack> = []
+    assert furnace.tick(mut slots, mut fallen) && furnace.numbers() == [800, 800, 1, 100]
+    let _ = run(mut furnace, mut slots, mut fallen)
+    assert slots[2] == stack(gamedata.item.IRON_INGOT, 8)
+    // Only food goes in a smoker.
+    let smoker = Furnace.new(.Smoker)
+    slots = [stack(gamedata.item.RAW_IRON), stack(gamedata.item.COAL), .None]
+    assert !smoker.tick(mut slots, mut fallen) && slots[1] == stack(gamedata.item.COAL)
+}
+
+test "fuel leaves its bucket, and wet sponges fill one" {
+    let furnace = Furnace.new(.Furnace)
+    let slots: Vec<Option<items.ItemStack>> = [stack(gamedata.item.WET_SPONGE), stack(gamedata.item.LAVA_BUCKET), .None]
+    let fallen: Vec<items.ItemStack> = []
+    assert furnace.tick(mut slots, mut fallen) && slots[1] == stack(gamedata.item.BUCKET)
+    for _ in 0..199 { let _ = furnace.tick(mut slots, mut fallen) }
+    assert slots == [.None, stack(gamedata.item.WATER_BUCKET), stack(gamedata.item.SPONGE)]
+    assert fallen.is_empty()
+}
+
+test "a furnace stops for a full or different result, and cools down without fuel" {
+    let furnace = Furnace.new(.Furnace)
+    let slots: Vec<Option<items.ItemStack>> = [stack(gamedata.item.RAW_IRON), stack(gamedata.item.COAL), stack(gamedata.item.IRON_INGOT, 64)]
+    let fallen: Vec<items.ItemStack> = []
+    assert !furnace.tick(mut slots, mut fallen)
+    slots[2] = stack(gamedata.item.GLASS)
+    assert !furnace.tick(mut slots, mut fallen) && slots[1] == stack(gamedata.item.COAL)
+
+    // A sapling burns for half of an item.
+    slots = [stack(gamedata.item.RAW_IRON), stack(gamedata.item.OAK_SAPLING), .None]
+    for _ in 0..100 { assert furnace.tick(mut slots, mut fallen) }
+    assert furnace.cooked == 100
+    assert furnace.tick(mut slots, mut fallen) && furnace.cooked == 98
+    // Other items start from the beginning.
+    slots[0] = stack(gamedata.item.RAW_GOLD)
+    let _ = furnace.tick(mut slots, mut fallen)
+    assert furnace.cooked == 0 && slots[2] is .None
+}
+
+priv fn potion(contents: u16, item: gamedata.Item = gamedata.item.POTION) -> Option<items.ItemStack> {
+    let made = items.ItemStack.new(item)
+    made.components.set(.Potion(items.PotionContents { potion: .Some(contents) }))
+    .Some(made)
+}
+
+test "nether wart turns water into awkward potions" {
+    let stand = BrewingStand.new()
+    let water = potion(gamedata.potion.WATER)
+    let slots: Vec<Option<items.ItemStack>> = [water.clone(), .None, water, stack(gamedata.item.NETHER_WART, 2), stack(gamedata.item.BLAZE_POWDER)]
+    let fallen: Vec<items.ItemStack> = []
+    assert stand.tick(mut slots, mut fallen) == .Busy
+    assert stand.numbers() == [400, 19, 400, 20] && slots[4] is .None
+    for _ in 0..399 { assert stand.tick(mut slots, mut fallen) == .Busy }
+    assert stand.tick(mut slots, mut fallen) == .Done
+    let awkward = potion(gamedata.potion.AWKWARD)
+    assert slots == [awkward.clone(), .None, awkward, stack(gamedata.item.NETHER_WART), .None]
+    assert stand.tick(mut slots, mut fallen) == .Idle
+
+    // Taking out what brews stops it, and the fuel is lost.
+    slots[3] = stack(gamedata.item.GUNPOWDER)
+    assert stand.tick(mut slots, mut fallen) == .Busy
+    slots[3] = .None
+    let _ = stand.tick(mut slots, mut fallen)
+    assert stand.numbers() == [0, 18, 400, 20]
+}
+
+test "hoppers reach the slots that vanilla lets them reach" {
+    let furnace: Shape = .Furnace
+    let slots: Vec<Option<items.ItemStack>> = Vec.filled(3, .None)
+    let coal = items.ItemStack.new(gamedata.item.COAL, 1)
+    // From above, anything goes in to cook. From the side, only fuel goes in.
+    assert furnace.insert(mut slots, coal.clone(), .Above) is .None && slots[0] is .Some(_)
+    assert furnace.insert(mut slots, coal.clone(), .Beside) is .None && slots[1] is .Some(_)
+    assert furnace.insert(mut slots, items.ItemStack.new(gamedata.item.STONE, 1), .Beside) is .Some(_)
+    assert furnace.reach(3, .Below) == [2u64, 1]
+    assert !furnace.gives(1, coal) && furnace.gives(1, items.ItemStack.new(gamedata.item.BUCKET, 1))
+
+    let stand: Shape = .BrewingStand
+    let bottles: Vec<Option<items.ItemStack>> = Vec.filled(5, .None)
+    // One bottle for each slot, and the rest waits.
+    for _ in 0..3 {
+        assert stand.insert(mut bottles, items.ItemStack.new(gamedata.item.GLASS_BOTTLE, 1), .Beside) is .None
+    }
+    assert stand.insert(mut bottles, items.ItemStack.new(gamedata.item.GLASS_BOTTLE, 1), .Beside) is .Some(_)
+    assert stand.insert(mut bottles, items.ItemStack.new(gamedata.item.BLAZE_POWDER, 1), .Beside) is .None
+    assert bottles[4] is .Some(_)
+
+    let box: Shape = .ShulkerBox
+    let inside: Vec<Option<items.ItemStack>> = Vec.filled(27, .None)
+    assert box.insert(mut inside, items.ItemStack.new(gamedata.item.SHULKER_BOX, 1), .Above) is .Some(_)
+}
+
+test "a full stack goes to the next slot, and what is too much comes back" {
+    let plain: Shape = .Plain
+    let slots: Vec<Option<items.ItemStack>> = [.Some(items.ItemStack.new(gamedata.item.STONE, 60)), .None]
+    assert plain.insert(mut slots, items.ItemStack.new(gamedata.item.STONE, 64), .Above) is .None
+    assert slots == [Option.Some(items.ItemStack.new(gamedata.item.STONE, 64)), Option.Some(items.ItemStack.new(gamedata.item.STONE, 60))]
+    assert plain.insert(mut slots, items.ItemStack.new(gamedata.item.STONE, 6), .Above)
+        == .Some(items.ItemStack.new(gamedata.item.STONE, 2))
+    assert !has_space(slots)
+}
+
+test "a crafter fills its cells evenly, but for those that are shut" {
+    let slots: Vec<Option<items.ItemStack>> = Vec.filled(CRAFTER_SLOTS, .None)
+    let crafter = Crafter.new()
+    for i in 3..CRAFTER_SLOTS { crafter.set_open(i, false, slots) }
+    let shape: Shape = .Crafter(crafter.shut)
+    let stone = items.ItemStack.new(gamedata.item.STONE, 1)
+    for _ in 0..4 { assert shape.insert(mut slots, stone.clone(), .Above) is .None }
+    let counts: Vec<u8> = [if slot is .Some(stack) { stack.count } else { 0 } for slot in slots]
+    assert counts == [2, 1, 1, 0, 0, 0, 0, 0, 0]
+    // Shut cells count for a comparator, and one with something in it does not shut.
+    assert crafter.signal(slots) == 9
+    crafter.set_open(0, false, slots)
+    crafter.set_open(8, true, slots)
+    assert !crafter.is_shut(0) && crafter.signal(slots) == 8
+
+    let saved = nbt.Compound.new()
+    crafter.add_fields(mut saved)
+    let shut: [i32] = if saved.get_view("disabled_slots") is .Some(tag) { tag.as_ints_view() ?? [] } else { [] }
+    assert shut == [3i32, 4, 5, 6, 7]
+    assert Crafter.from_saved(saved, slots).shut == crafter.shut
+}

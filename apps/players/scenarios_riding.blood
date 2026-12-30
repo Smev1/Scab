@@ -1,0 +1,318 @@
+/// Players on the back of animals.
+namespace players
+
+/// An operator puts a player on a cow. The player leaves with it, comes back on it and gets off.
+priv fn riding(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let chief = stage.join_as(OPERATOR)?
+    let bob = stage.join("bob")?
+    let name = stage.players[bob].name.clone()
+    let ground = stage.workshop(bob)?
+    let known = stage.players[bob].entity_ids()
+    stage.players[chief].command("tp @s $name")
+    stage.players[chief].command("summon cow ${ground.x}.5 ${ground.y + 1} ${ground.z}.5")
+    let cow = stage.find(bob, "the cow to appear") { player => player.newcomer(gamedata.entity.COW, known) }?
+    let before = stage.players[bob].teleports
+    let rider = stage.players[bob].entity
+    stage.wait(chief, "others to see the cow and the rider") { player =>
+        player.entity(cow.id) is .Some(_) && player.entity(rider) is .Some(_)
+    }?
+    stage.players[chief].command("ride $name mount ${cow.uuid.text()}")
+    stage.wait(chief, "others to see who rides") { player => player.seats(cow.id, rider) }?
+    stage.wait(bob, "the ride") { player => player.rides(cow.id) && player.teleports > before }?
+    let .Some(now) = stage.players[bob].entity(cow.id) else { fail .Unmet { why: "the cow is gone" } }
+    let seat = stage.players[bob].at.y - now.at.y
+    expect((seat - 0.76875).abs() < 0.6, "the rider sits $seat above the cow")?
+    stage.settle(1000)?
+
+    stage.leave(bob)
+    stage.wait(chief, "the cow to leave with its rider") { player => player.entity(cow.id) is .None }?
+    let again = stage.join_as(name)?
+    let back = stage.find(again, "the ride to go on") { player => player.vehicle() }?
+    let below = stage.find(again, "the cow to be back") { player => player.entity(back) }?
+    expect(below.uuid == cow.uuid, "the player sits on another ${below.kind.name()}")?
+    stage.get_off(again)?
+    let at = stage.players[again].at
+    let place = if stage.players[again].entity(back) is .Some(it) { it.at } else { below.at }
+    let aside = std.num.max((at.x - place.x).abs(), (at.z - place.z).abs())
+    expect(aside < 3.0, "the rider got off $aside blocks away")?
+    stage.players[chief].command("kill ${cow.uuid.text()}")
+    stage.wait(again, "the cow to vanish") { player => player.entity(back) is .None }?
+}
+
+/// The fields of a horse's looks, and what `FLAGS` holds.
+priv const HORSE_HEALTH: u8 = 9
+priv const FLAGS: u8 = 18
+priv const HORSE_COAT: u8 = 19
+priv const IS_TAME: i32 = 2
+/// Whether a donkey or a llama carries a chest.
+priv const HAS_CHEST: u8 = 19
+/// Of a llama, and the place where it wears a carpet.
+priv const STRENGTH: u8 = 20
+priv const LLAMA_COAT: u8 = 21
+pub const BODY: u8 = 6
+/// Of a camel: whether it is in a dash.
+priv const DASHES: u8 = 19
+priv const REARS: i32 = 32
+/// Where animals wear their saddle.
+priv const SADDLE: u8 = 7
+
+/// How often someone may be thrown off by a horse that is as calm as can be.
+priv const MOST_FALLS: u32 = 12
+
+/// A new horse or the like that lets its rider sit on it, which they still do. Answers its number.
+priv fn Stage.tame_horse(mut stage: Stage, rider: u64, egg: gamedata.Item, kind: gamedata.EntityType, food: gamedata.Item) -> i32
+    needs { Outside } fails { Trouble }
+{
+    let ground = stage.workshop(rider)?
+    stage.paddock(rider, ground)?
+    let horse = stage.hatch(rider, egg, kind, ground)?.id
+    expect(!stage.players[rider].is_tame(horse), "a wild ${kind.name()} is tame")?
+    stage.players[rider].hold(food)
+    let _ = stage.hover_over(rider, horse)?
+    for _ in 0..20 {
+        stage.players[rider].use_on_entity(horse)
+        stage.settle(100)?
+    }
+    stage.players[rider].hold_nothing()
+    for _ in 0..MOST_FALLS {
+        stage.get_on(rider, horse)?
+        stage.wait(rider, "the ${kind.name()} to decide", { player => player.is_tame(horse) || !player.rides(horse) }, 60)?
+        if stage.players[rider].is_tame(horse) { return horse }
+    }
+    fail .Unmet { why: "the ${kind.name()} never accepted its rider" }
+}
+
+/// Clicks on an animal until the player sits on it. They must have nothing in their hand.
+priv fn Stage.get_on(mut stage: Stage, who: u64, animal: i32) needs { Outside } fails { Trouble } {
+    stage.click_until(who, animal, "nobody can get on") { player => player.rides(animal) }?
+}
+
+priv fn Player.is_tame(player: Player, horse: i32) -> bool { player.horse_flags(horse) & IS_TAME != 0 }
+
+priv fn Player.horse_flags(player: Player, horse: i32) -> i32 {
+    if player.entity(horse) is .Some(it) { it.look(FLAGS) ?? 0 } else { 0 }
+}
+
+/// A horse throws its rider off until it is calm enough to be theirs. They saddle it and steer it.
+priv fn horses(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let watcher = stage.join("watcher")?
+    let rider = stage.join_as(OPERATOR)?
+    let horse = stage.tame_horse(rider, gamedata.item.HORSE_SPAWN_EGG, gamedata.entity.HORSE, gamedata.item.GOLDEN_CARROT)?
+    let .Some(it) = stage.players[rider].entity(horse) else { fail .Unmet { why: "the horse is gone" } }
+    let coat = it.look(HORSE_COAT) ?? 0
+    expect(coat & 0xFF < 7 && coat >> 8 < 5, "the horse has the unknown looks $coat")?
+    let health = it.gauge(HORSE_HEALTH) ?? 0.0
+    expect(health >= 15.0 && health <= 30.0, "the horse has $health health")?
+    stage.get_off(rider)?
+
+    stage.players[rider].command("tp ${stage.players[watcher].name} @s")
+    stage.players[rider].hold(gamedata.item.SADDLE)
+    stage.click_until(rider, horse, "the horse takes no saddle") { player => player.wears(horse, SADDLE, gamedata.item.SADDLE) }?
+    stage.wait(watcher, "others to see the saddle") { player => player.wears(horse, SADDLE, gamedata.item.SADDLE) }?
+    stage.players[rider].hold_nothing()
+    stage.get_on(rider, horse)?
+    let from_ = stage.players[rider].place_of(horse)?
+    // A little up, so that it does not matter how even the ground is.
+    for step in 1..5i32 {
+        stage.players[rider].steer(world.Vec3 { y: from_.y + step.to_f64() / 5.0, ..from_ }, 0.0)
+        stage.settle(100)?
+    }
+    let up = from_.y + 0.8
+    stage.wait(watcher, "others to see the horse move") { player =>
+        player.entity(horse) is .Some(it) && (it.at.y - up).abs() < 0.01
+    }?
+    expect(stage.players[rider].vehicle_resets.is_empty(), "the server put the horse back")?
+    stage.players[rider].steer(world.Vec3 { x: from_.x + 40.0, ..from_ }, 0.0)
+    stage.wait(rider, "the server to refuse a jump of 40 blocks") { player => !player.vehicle_resets.is_empty() }?
+    let back = stage.players[rider].vehicle_resets[0]
+    expect((back.y - up).abs() < 0.01, "the server put the horse at $back")?
+    stage.players[rider].leap(80)
+    stage.wait(watcher, "the horse to rise for a leap") { player => player.horse_flags(horse) & REARS != 0 }?
+    stage.get_off(rider)?
+}
+
+/// Waits for the window of an animal, and for what is in it.
+priv fn Stage.see_ridden_window(mut stage: Stage, who: u64, animal: i32, columns: i32) needs { Outside } fails { Trouble } {
+    stage.wait(who, "the window of an animal with $columns columns") { player =>
+        player.ridden_window == .Some((animal, columns)) && player.has_window()
+    }?
+    // The slot for the saddle, the one for armor, the chest, and those of the player.
+    let slots = stage.players[who].slot_count()
+    let wanted = (2 + 3 * columns + 36).to_u64()
+    expect(slots == wanted, "the window has $slots slots instead of $wanted")?
+}
+
+/// A donkey carries a chest and wears a saddle, which its rider puts on in its window.
+priv fn donkeys(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let carter = stage.join_as(OPERATOR)?
+    let donkey = stage.tame_horse(carter, gamedata.item.DONKEY_SPAWN_EGG, gamedata.entity.DONKEY, gamedata.item.GOLDEN_CARROT)?
+    stage.clear(carter)?
+    stage.players[carter].open_ridden()
+    stage.see_ridden_window(carter, donkey, 0)?
+    stage.players[carter].close_window()
+    stage.get_off(carter)?
+    stage.players[carter].hold(gamedata.item.CHEST)
+    stage.use_until(carter, donkey, "the donkey takes no chest") { it => it.look(HAS_CHEST) == .Some(1) }?
+    stage.players[carter].hold_nothing()
+
+    let pocket: Vec<(i16, Stack)> = [(37, stack(gamedata.item.SADDLE)), (38, stack(gamedata.item.SADDLE)), (39, stack(gamedata.item.COD, 5))]
+    for (slot, it) in pocket { stage.players[carter].set_creative_stack(slot, it) }
+    stage.get_on(carter, donkey)?
+    stage.players[carter].open_ridden()
+    stage.see_ridden_window(carter, donkey, 5)?
+    let hotbar: i16 = 2 + 15 + 27
+    for nth in 1i16..4 { stage.players[carter].send_over(hotbar + nth) }
+    stage.wait(carter, "the saddle on the donkey") { player => player.wears(donkey, SADDLE, gamedata.item.SADDLE) }?
+    // One saddle is worn, and the other goes in the chest before the fish.
+    stage.expect_slots(carter, [(0, stack(gamedata.item.SADDLE)), (2, stack(gamedata.item.SADDLE)), (3, stack(gamedata.item.COD, 5))])?
+    stage.players[carter].close_window()
+    stage.get_off(carter)?
+    // Whoever sneaks opens the window from beside the donkey.
+    stage.players[carter].sneak(true)
+    stage.click_until(carter, donkey, "no window from the ground") { player => player.ridden_window == .Some((donkey, 5)) }?
+    stage.players[carter].close_window()
+    stage.players[carter].sneak(false)
+}
+
+/// Hay calms a llama until it accepts a rider. It wears a carpet, and its chest fits its strength.
+priv fn llamas(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let herder = stage.join_as(OPERATOR)?
+    let llama = stage.tame_horse(herder, gamedata.item.LLAMA_SPAWN_EGG, gamedata.entity.LLAMA, gamedata.item.HAY_BLOCK)?
+    let .Some(it) = stage.players[herder].entity(llama) else { fail .Unmet { why: "the llama is gone" } }
+    let strength = it.look(STRENGTH) ?? 0
+    expect(strength >= 1 && strength <= 5, "the llama has the strength $strength")?
+    let coat = it.look(LLAMA_COAT) ?? 0
+    expect(coat >= 0 && coat < 4, "the llama has the unknown looks $coat")?
+    let health = it.gauge(HORSE_HEALTH) ?? 0.0
+    expect(health >= 15.0 && health <= 30.0, "the llama has $health health")?
+    stage.get_off(herder)?
+
+    stage.players[herder].hold(gamedata.item.RED_CARPET)
+    stage.click_until(herder, llama, "the llama takes no carpet") { player => player.wears(llama, BODY, gamedata.item.RED_CARPET) }?
+    stage.players[herder].hold(gamedata.item.CHEST)
+    stage.use_until(herder, llama, "the llama takes no chest") { it => it.look(HAS_CHEST) == .Some(1) }?
+    stage.players[herder].hold_nothing()
+    stage.players[herder].sneak(true)
+    stage.click_until(herder, llama, "no window from the ground") { player => player.ridden_window is .Some(_) }?
+    stage.see_ridden_window(herder, llama, strength)?
+    stage.players[herder].close_window()
+    stage.players[herder].sneak(false)
+}
+
+/// A camel carries anyone at once. It dashes with a rider who saddled it, and heals from cactus.
+priv fn camels(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let rider = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(rider)?
+    stage.paddock(rider, ground)?
+    let camel = stage.hatch(rider, gamedata.item.CAMEL_SPAWN_EGG, gamedata.entity.CAMEL, ground)?
+    let health = camel.gauge(HORSE_HEALTH)
+    expect(health == .Some(32.0), "the camel has $health health")?
+    let camel = camel.id
+    stage.players[rider].hold_nothing()
+    stage.get_on(rider, camel)?
+    stage.get_off(rider)?
+    stage.players[rider].hold(gamedata.item.SADDLE)
+    stage.click_until(rider, camel, "the camel takes no saddle") { player => player.wears(camel, SADDLE, gamedata.item.SADDLE) }?
+    stage.players[rider].hold_nothing()
+    stage.get_on(rider, camel)?
+    stage.players[rider].leap(80)
+    stage.wait(rider, "the camel to dash") { player => player.dashes(camel) == .Some(1) }?
+    stage.wait(rider, "the dash to end") { player => player.dashes(camel) == .Some(0) }?
+    stage.get_off(rider)?
+
+    let .Some(it) = stage.players[rider].entity(camel) else { fail .Unmet { why: "the camel is gone" } }
+    stage.players[rider].command("damage ${it.uuid.text()} 10")
+    stage.wait(rider, "the camel to be hurt") { player => player.health_of(camel) <= 22.0 }?
+    stage.players[rider].hold(gamedata.item.CACTUS)
+    stage.click_until(rider, camel, "the camel does not eat") { player => player.health_of(camel) >= 24.0 }?
+}
+
+priv fn Player.dashes(player: Player, camel: i32) -> Option<i32> {
+    if player.entity(camel) is .Some(it) { it.look(DASHES) } else { .None }
+}
+
+priv fn Player.health_of(player: Player, animal: i32) -> f32 {
+    if player.entity(animal) is .Some(it) { it.gauge(HORSE_HEALTH) ?? 0.0 } else { 0.0 }
+}
+
+/// A skeleton horse that lightning left waits for a player, and then gets company.
+priv fn skeleton_trap(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let hero = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(hero)?
+    stage.paddock(hero, ground)?
+    let known = stage.players[hero].entity_ids()
+    let place = "${ground.x}.5 ${ground.y + 1} ${ground.z}.5"
+    stage.players[hero].command("summon skeleton_horse $place {SkeletonTrap:1b}")
+    let horse = stage.find(hero, "the horse to appear") { player => player.newcomer(gamedata.entity.SKELETON_HORSE, known) }?
+    stage.wait(hero, "the horse to be tame") { player => player.is_tame(horse.id) }?
+    // Those of the skeletons that do not exist in peace.
+    let wanted: u64 = if stage.players[hero].difficulty == .Some(0) { 1 } else { 4 }
+    stage.settle(500)?
+    stage.wait(hero, "$wanted horses in all") { player =>
+        [each.id for each in player.entities if each.kind == gamedata.entity.SKELETON_HORSE && !known.contains(each.id)].len() == wanted
+    }?
+}
+
+/// Of a happy ghast: whether it holds still, and how high it is.
+priv const HOLDS_STILL: u8 = 19
+priv const GHAST_HEIGHT: f64 = 4.0
+
+/// A happy ghast takes a harness and then a rider, who gets off on its back. It holds still under them, and a pig
+/// can stand there with them.
+priv fn happy_ghasts(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let watcher = stage.join("watcher")?
+    let pilot = stage.join_as(OPERATOR)?
+    stage.players[pilot].command("gamemode creative")
+    stage.wait(pilot, "creative mode") { player => player.mode == 1 }?
+    let start = stage.players[pilot].at
+    stage.fly_to(pilot, world.Vec3 { x: start.x + 40.0, y: start.y + 60.0, z: start.z })?
+    let known = stage.players[pilot].entity_ids()
+    stage.players[pilot].command("summon happy_ghast ~ ~-6 ~")
+    let ghast = stage.find(pilot, "the happy ghast to appear") { player => player.newcomer(gamedata.entity.HAPPY_GHAST, known) }?.id
+    // Not above the ghast, which would hold still for them.
+    stage.players[pilot].command("execute at @s run tp ${stage.players[watcher].name} ~12 ~ ~")
+    stage.players[pilot].hold(gamedata.item.WHITE_HARNESS)
+    stage.click_from_above(pilot, ghast, "the ghast takes no harness") { player => player.wears(ghast, BODY, gamedata.item.WHITE_HARNESS) }?
+    stage.wait(watcher, "others to see the harness") { player => player.wears(ghast, BODY, gamedata.item.WHITE_HARNESS) }?
+    stage.players[pilot].hold_nothing()
+    stage.click_from_above(pilot, ghast, "nobody can get on") { player => player.rides(ghast) }?
+    // It may hold still for a moment, because the pilot was above it.
+    stage.wait(pilot, "the ghast to obey") { player => player.entity(ghast) is .Some(it) && (it.look(HOLDS_STILL) ?? 0) == 0 }?
+    let from_ = stage.players[pilot].place_of(ghast)?
+    for step in 1..5i32 {
+        stage.players[pilot].steer(world.Vec3 { y: from_.y + step.to_f64() / 2.0, ..from_ }, 0.0)
+        stage.settle(100)?
+    }
+    let up = from_.y + 2.0
+    stage.wait(watcher, "others to see the ghast rise") { player =>
+        player.entity(ghast) is .Some(it) && (it.at.y - up).abs() < 0.01
+    }?
+    stage.get_off(pilot)?
+    let height = stage.players[pilot].at.y - stage.players[pilot].place_of(ghast)?.y
+    expect((height - GHAST_HEIGHT).abs() < 0.1, "the pilot got off $height above the feet of the ghast")?
+    stage.wait(watcher, "the ghast to hold still") { player => player.entity(ghast) is .Some(it) && it.look(HOLDS_STILL) == .Some(1) }?
+    // Then it holds up mobs, too.
+    let before = stage.players[pilot].entity_ids()
+    stage.players[pilot].command("summon pig ~1 ~1 ~")
+    let pig = stage.find(pilot, "the pig to appear") { player => player.newcomer(gamedata.entity.PIG, before) }?.id
+    stage.settle(1500)?
+    let above = stage.players[pilot].place_of(pig)?.y - stage.players[pilot].place_of(ghast)?.y
+    expect((above - GHAST_HEIGHT).abs() < 0.1, "the pig is $above above the feet of the ghast")?
+}
+
+/// Clicks on a happy ghast from just above it, since nobody can fly through one that holds still.
+priv fn Stage.click_from_above(mut stage: Stage, who: u64, ghast: i32, what: str, done: Player -> bool)
+    needs { Outside } fails { Trouble }
+{
+    for _ in 0..40 {
+        let at = stage.players[who].place_of(ghast)?
+        if stage.try_walk(who, world.Vec3 { y: at.y + GHAST_HEIGHT + 0.5, ..at })? {
+            stage.players[who].use_on_entity(ghast)
+            stage.settle(500)?
+            if done(stage.players[who]) { return }
+        } else {
+            stage.settle(500)?
+        }
+    }
+    fail .Unmet { why: "$what" }
+}

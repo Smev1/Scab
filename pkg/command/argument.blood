@@ -1,0 +1,621 @@
+namespace command
+
+/// What clients call the registry of recipes, which `gamedata` keeps in a table of its own.
+pub const RECIPES: str = "minecraft:recipe"
+/// The same for advancements, which data packs can add.
+pub const ADVANCEMENTS: str = "minecraft:advancement"
+
+priv const DIALOGS: str = "minecraft:dialog"
+
+/// What world generation is made of, by its registries in data packs. Which there are depends on the server.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Worldgen { Structure, Pool, Feature }
+
+/// What clients call the registry.
+pub fn Worldgen.registry(what: Worldgen) -> str {
+    match what {
+        .Structure => "minecraft:worldgen/structure",
+        .Pool => "minecraft:worldgen/template_pool",
+        .Feature => "minecraft:worldgen/feature",
+    }
+}
+
+/// The message about a name that is none of these.
+pub fn Worldgen.unknown(what: Worldgen) -> str {
+    if what is .Feature { "argument.resource_or_id.no_such_element" } else { "argument.resource.not_found" }
+}
+
+/// What an argument of a command may be. The names in usage lines are in `kind_named`.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Bool
+    Integer { min: Option<i32>, max: Option<i32> }
+    Float { min: Option<f64>, max: Option<f64> }
+    Double { min: Option<f64>, max: Option<f64> }
+    /// One word of plain characters.
+    Word
+    /// A word, or anything in quotes.
+    Quoted
+    /// The rest of the line.
+    Greedy
+    /// The rest of the line, in which operators may use selectors.
+    Message
+    /// Text with a style, as `protocol.read_markup` takes it.
+    RichText
+    Entities { single: bool, players: bool }
+    /// Players by name, whether they are here or not.
+    Profiles
+    /// Whoever can be on a team or have a score: selectors, players, and any made-up name.
+    Holders { single: bool }
+    Team
+    TeamColor
+    /// A color as three or six hexadecimal digits.
+    HexColor
+    Objective
+    /// What an objective counts.
+    Criterion
+    /// A place that shows an objective.
+    DisplaySlot
+    /// What to do to a score with another, such as `+=`.
+    Operation
+    /// A particle with what its kind needs, such as `dust{color:255,scale:1}`.
+    Particle
+    /// How a text looks, such as `{color:"red"}`.
+    Style
+    BlockPos
+    ColumnPos
+    Vec2
+    Vec3
+    /// Like `Vec3`, but whole numbers stay as they are.
+    Offset
+    Rotation
+    BlockState
+    BlockPredicate
+    Item
+    ItemPredicate
+    GameMode
+    Anchor
+    Axes
+    Dimension
+    IntRange
+    FloatRange
+    /// How an arm swings: `none`, `whack` or `stab`.
+    Swing
+    Heightmap
+    /// A length of time in ticks, such as `10`, `3s` or `1d`.
+    Time { min: Option<i32> }
+    Identifier
+    Resource { registry: gamedata.Registry }
+    ResourceOrTag { registry: gamedata.Registry }
+    /// One that a recipe book can show. The others are refused only when the command runs.
+    Recipe
+    /// One that `Tree.know_advancements` heard of.
+    Advancement
+    /// One that `Tree.know_worldgen` heard of.
+    Worldgen { of: Worldgen }
+    /// How far a building turns, such as `clockwise_90`.
+    TemplateTurn
+    TemplateMirror
+    Slots
+    /// Names one slot, unlike `Slots`.
+    OneSlot
+    /// The name of a file of data packs, or what such a file holds in the text form of NBT.
+    PackFile { file: PackFile }
+    /// The name of a dialog, or a whole one in the text form of NBT.
+    Dialog
+    /// Data in the text form of NBT, in curly brackets.
+    Compound
+    /// Any value in the text form of NBT.
+    Nbt
+    /// A path to values inside NBT, such as `Inventory[0].id`.
+    NbtPath
+    /// The name of a function, or of a tag of functions after a `#`.
+    Function
+    Uuid
+    /// A structure or, with a `#`, a tag of structures.
+    Structure
+}
+
+/// What someone typed for an argument.
+pub enum Value {
+    Flag { on: bool }
+    Integer { value: i32 }
+    Fraction { value: f64 }
+    Text { text: str }
+    Markup { tag: nbt.Tag }
+    Path { path: nbt.Path }
+    Targets { selector: Selector }
+    Place { place: Place }
+    Turn { turn: Turn }
+    Block { block: BlockPattern }
+    Stack { stack: items.ItemStack }
+    Items { pattern: ItemPattern }
+    Mode { mode: world.GameMode }
+    Color { color: protocol.Color }
+    Particle { particle: protocol.Particle }
+    /// Whether to measure from the eyes rather than the feet.
+    Anchor { eyes: bool }
+    Axes { x: bool, y: bool, z: bool }
+    Range { range: Range }
+    Entry { id: u16 }
+    Tag { name: str, entries: gamedata.Entries }
+    Slots { slots: Slots }
+    Function { name: str, is_tag: bool }
+    Uuid { id: std.Uuid }
+    /// Worlds differ in what structures they have, so whoever runs the command looks for the name.
+    /// `end` is where the argument ends in the line.
+    Structure { name: str, is_tag: bool, end: u64 }
+    /// A name is a string here, with its namespace. Only the server knows which there are, so it needs the
+    /// byte `end` of the line, where the argument ends, to say what is wrong.
+    PackFile { content: nbt.Tag, end: u64 }
+}
+
+/// What packs have in files and commands may spell out. The numbers come in three forms, for clients to
+/// know what they can ask about.
+@derive(Copy, Eq, Show)
+pub enum PackFile {
+    ChestLoot, FishingLoot
+    Modifier
+    Predicate
+    Whole { about: Asked }
+    Fraction { about: Asked }
+}
+
+/// What a number can depend on.
+@derive(Copy, Eq, Show)
+pub enum Asked { Nothing, Block, Entity }
+
+/// A block, or any with a tag, with the properties that were named.
+pub struct BlockPattern {
+    pub blocks: gamedata.Entries
+    /// The block's default state with those properties. Air for a tag.
+    pub state: world.BlockState
+    pub properties: Vec<(str, str)>
+    /// What the block keeps besides its state, from `{...}` behind it.
+    pub data: Option<nbt.Compound> = .None
+}
+
+/// Whether a block with this state fits, whatever `data` says.
+pub fn BlockPattern.matches(pattern: BlockPattern, state: world.BlockState) -> bool {
+    if !pattern.blocks.has(gamedata.block_of(state).id) { return false }
+    pattern.properties.all { wanted => gamedata.property(state, wanted.0) == .Some(wanted.1.clone()) }
+}
+
+pub fn Reader.boolean(mut r: Reader) -> bool fails { SyntaxError } {
+    let start = r.at
+    let word = r.unquoted()
+    if word == "true" || word == "false" { return word == "true" }
+    r.at = start
+    if word.is_empty() { fail r.error("parsing.bool.expected") }
+    fail r.error("parsing.bool.invalid", [protocol.Text.literal(word)])
+}
+
+/// Six hexadecimal digits as a number.
+priv fn parse_hex(digits: str) -> Option<i32> {
+    if digits.len() != 6 { return .None }
+    let value: i32 = 0
+    for b in std.bytes.of_str(digits) { value = value * 16 + std.enc.hex_nibble(b)?.to_i32() }
+    .Some(value)
+}
+
+/// Reads one argument, for which `tags` says what the tags of the world hold. Stops at the first character that cannot belong to it.
+pub fn Reader.argument(mut r: Reader, kind: Kind, tags: gamedata.Tags = .{}) -> Value fails { SyntaxError } {
+    let start = r.at
+    match kind {
+        .Bool => .Flag(r.boolean()?),
+        .Integer { min, max } => {
+            let value = r.integer()?
+            r.check_bounds(value.to_f64(), whole_bound(min), whole_bound(max), "integer", start)?
+            .Integer(value)
+        }
+        .Float { min, max } => {
+            let value = r.fraction("float")?
+            r.check_bounds(value, min, max, "float", start)?
+            .Fraction(value)
+        }
+        .Double { min, max } => {
+            let value = r.fraction()?
+            r.check_bounds(value, min, max, "double", start)?
+            .Fraction(value)
+        }
+        .Word => .Text(r.unquoted()),
+        .Quoted => .Text(r.string()?),
+        .Greedy | .Message => {
+            let text = r.rest()
+            r.at = r.line.len()
+            .Text(text)
+        }
+        .RichText => {
+            let typed = r.value()?
+            let markup = protocol.read_markup(typed, { text => is_selector(text, tags) }) ?? {
+                r.at = start
+                fail r.error("argument.component.invalid", [protocol.Text.literal("this is no text")])
+            }
+            .Markup(markup)
+        }
+        .Entities { single, players } => {
+            let selector = r.selector(tags)?
+            // Vanilla blames the whole line for these.
+            if single && !selector.is_single() {
+                r.at = 0
+                fail r.error(if players { "argument.player.toomany" } else { "argument.entity.toomany" })
+            }
+            if players && !selector.only_players() {
+                r.at = 0
+                fail r.error("argument.player.entities")
+            }
+            selector.wants_players = players
+            .Targets(selector)
+        }
+        .Profiles => {
+            let selector = if r.peek() == '@' { r.selector(tags)? } else {
+                let name = r.word()
+                match parse_id(name) {
+                    .Some(id) => Selector.new(.Exactly(id), .None, .Arbitrary),
+                    .None => Selector.new(.Named(name), .None, .Arbitrary),
+                }
+            }
+            if !selector.only_players() { fail r.error("argument.player.entities") }
+            .Targets(selector)
+        }
+        .Holders { single } => {
+            if r.peek() != '@' { return .Text(r.word()) }
+            let selector = r.selector(tags)?
+            if single && !selector.is_single() {
+                r.at = 0
+                fail r.error("argument.entity.toomany")
+            }
+            .Targets(selector)
+        }
+        .Team | .Objective => .Text(r.unquoted()),
+        .Operation => .Text(r.word()),
+        .Criterion => {
+            let name = r.word()
+            if !scores.is_criterion(name) {
+                r.at = start
+                fail r.error("argument.criteria.invalid", [protocol.Text.literal(name)])
+            }
+            .Text(name)
+        }
+        .DisplaySlot => {
+            let name = r.unquoted()
+            if scores.slot_named(name) is .None {
+                fail r.error("argument.scoreboardDisplaySlot.invalid", [protocol.Text.literal(name)])
+            }
+            .Text(name)
+        }
+        .Particle => {
+            let name = r.identifier()?
+            let kind = gamedata.registry.PARTICLE_TYPE.id_of(name) ?? {
+                fail r.error("particle.notFound", [protocol.Text.literal(name)])
+            }
+            let typed = if !r.is_done() && r.peek() == '{' { r.value()? } else { nbt.Tag.Compound(nbt.Compound.new()) }
+            let .Compound(options) = typed else { fail r.error("particle.notFound", [protocol.Text.literal(name)]) }
+            let particle = protocol.read_particle(kind, options) ?? {
+                let why = protocol.Text.literal("they do not fit $name")
+                fail SyntaxError { placed: false, ..r.error("particle.invalidOptions", [why]) }
+            }
+            .Particle(particle)
+        }
+        .Style => {
+            let typed = r.value()?
+            let style: Option<nbt.Compound> = match typed {
+                .Compound(fields) => protocol.read_text_style(fields),
+                _ => .None,
+            }
+            let known = style ?? {
+                r.at = start
+                fail r.error("argument.style.invalid", [protocol.Text.literal("this is no style")])
+            }
+            .Markup(.Compound(known))
+        }
+        .HexColor => {
+            let word = r.unquoted()
+            let digits = word.clone()
+            // Each of three digits stands for two.
+            if word.len() == 3 { digits = "${word[0..1]}${word[0..1]}${word[1..2]}${word[1..2]}${word[2..3]}${word[2..3]}" }
+            let color = parse_hex(digits) ?? { fail r.error("argument.hexcolor.invalid", [protocol.Text.literal(word)]) }
+            .Integer(color)
+        }
+        .TeamColor => {
+            let word = r.unquoted()
+            let color = protocol.Color.from_name(word) ?? {
+                fail r.error("argument.color.invalid", [protocol.Text.literal(word)])
+            }
+            .Color(color)
+        }
+        .BlockPos => .Place(r.block_place()?),
+        .ColumnPos => .Place(r.column(true)?),
+        .Vec2 => .Place(r.column(false)?),
+        .Vec3 => .Place(r.place(true)?),
+        .Offset => .Place(r.place(false)?),
+        .Rotation => .Turn(r.turn()?),
+        .BlockState => .Block(r.block(false, tags)?),
+        .BlockPredicate => .Block(r.block(true, tags)?),
+        .Item => .Stack(r.stack()?),
+        .ItemPredicate => .Items(r.item_pattern(tags)?),
+        .GameMode => {
+            let word = r.unquoted()
+            let mode = mode_named(word) ?? {
+                fail r.error("argument.gamemode.invalid", [protocol.Text.literal(word)])
+            }
+            .Mode(mode)
+        }
+        .Anchor => {
+            let word = r.unquoted()
+            if word == "eyes" || word == "feet" { return .Anchor(word == "eyes") }
+            r.at = start
+            fail r.error("argument.anchor.invalid", [protocol.Text.literal(word)])
+        }
+        .Axes => r.axes()?,
+        .TemplateTurn | .TemplateMirror => {
+            let word = r.unquoted()
+            let known = if kind is .TemplateTurn { TURN_NAMES.any({ name => name == word }) } else { MIRROR_NAMES.any({ name => name == word }) }
+            if !known { fail r.error("argument.enum.invalid", [protocol.Text.literal(word)]) }
+            .Text(word)
+        }
+        .Dimension | .Identifier | .Advancement | .Worldgen(_) => .Text(r.identifier()?),
+        .IntRange => .Range(r.range(true)?),
+        .FloatRange => .Range(r.range(false)?),
+        .Swing => {
+            let word = r.unquoted()
+            if word != "none" && word != "whack" && word != "stab" {
+                fail r.error("argument.swing_animation.invalid", [protocol.Text.literal(word)])
+            }
+            .Text(word)
+        }
+        .Heightmap => {
+            let word = r.unquoted()
+            if !HEIGHTMAPS.any({ each => each == word }) { fail r.error("argument.enum.invalid", [protocol.Text.literal(word)]) }
+            .Text(word)
+        }
+        .Time { min } => {
+            let amount = r.fraction("float")?
+            let ticks: f64 = match r.unquoted() {
+                "" | "t" => 1.0,
+                "s" => 20.0,
+                "d" => 24000.0,
+                _ => fail r.error("argument.time.invalid_unit"),
+            }
+            let total = (amount * ticks + 0.5).floor()
+            let least = min ?? std.i32.MIN
+            if total < least.to_f64() || total > std.i32.MAX.to_f64() {
+                fail r.error("argument.time.tick_count_too_low", [number(least.to_f64(), true), number(total, true)])
+            }
+            .Integer(total.to_i32())
+        }
+        .Resource(registry) => .Entry(r.entry(registry, tags.added)?),
+        .Slots => match r.known_slots() { .Some(slots) => .Slots(slots), .None => r.pack_file()? },
+        .OneSlot => .Slots(r.one_slot()?),
+        .PackFile(_) => r.pack_file()?,
+        .Dialog => .Markup(r.dialog()?),
+        .Compound => .Markup(.Compound(r.compound()?)),
+        .Nbt => .Markup(r.value()?),
+        .NbtPath => .Path(r.path()?),
+        .Function => {
+            let is_tag = r.eat('#')
+            .Function { name: r.identifier()?, is_tag }
+        }
+        .Uuid => .Uuid(r.uuid()?),
+        .Structure => {
+            let is_tag = r.eat('#')
+            let name = r.identifier()?
+            .Structure { name, is_tag, end: r.at }
+        }
+        .Recipe => {
+            let name = r.identifier()?
+            let recipe = gamedata.Recipe.from_name(name) ?? { fail r.not_found(name, RECIPES) }
+            if recipe.display_count() == 0 { fail SyntaxError { placed: false, ..r.not_found(name, RECIPES) } }
+            .Entry(recipe.index)
+        }
+        .ResourceOrTag(registry) => {
+            if !r.eat('#') { return .Entry(r.entry(registry, tags.added)?) }
+            let name = r.identifier()?
+            let entries = tags.find(registry, name) ?? {
+                fail r.error("argument.resource_tag.not_found", [
+                    protocol.Text.literal(name), protocol.Text.literal(registry.name()),
+                ])
+            }
+            .Tag { name, entries }
+        }
+    }
+}
+
+priv fn Reader.pack_file(mut r: Reader) -> Value fails { SyntaxError } {
+    let content: nbt.Tag = if r.peek() == '{' || r.peek() == '[' { r.value()? } else { .String(r.identifier()?) }
+    .PackFile { content, end: r.at }
+}
+
+priv fn whole_bound(bound: Option<i32>) -> Option<f64> {
+    match bound {
+        .Some(v) => .Some(v.to_f64()),
+        .None => .None,
+    }
+}
+
+priv fn Reader.check_bounds(
+    mut r: Reader,
+    value: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+    kind: str,
+    start: u64,
+) fails { SyntaxError } {
+    let whole = kind == "integer"
+    if min is .Some(least) && value < least {
+        r.at = start
+        fail r.error("argument.$kind.low", [number(least, whole), number(value, whole)])
+    }
+    if max is .Some(most) && value > most {
+        r.at = start
+        fail r.error("argument.$kind.big", [number(most, whole), number(value, whole)])
+    }
+}
+
+/// A number as Java writes it: `5` if it is `whole`, or else `5.0`.
+priv fn number(value: f64, whole: bool) -> protocol.Text {
+    if value != value.floor() || value.abs() >= 1e7 && !whole { return protocol.Text.literal("$value") }
+    protocol.Text.literal(if whole { "${value.to_i64()}" } else { "${value.to_i64()}.0" })
+}
+
+priv fn Reader.dialog(mut r: Reader) -> nbt.Tag fails { SyntaxError } {
+    if r.peek() != '{' {
+        let name = r.identifier()?
+        if !protocol.is_dialog(name) {
+            fail r.error("argument.resource_or_id.no_such_element", [
+                protocol.Text.literal(name), protocol.Text.literal(DIALOGS),
+            ])
+        }
+        return .String(name)
+    }
+    let saved = r.compound()?
+    let dialog = protocol.read_dialog(saved) catch {
+        e => fail r.error("argument.resource_or_id.failed_to_parse", [protocol.Text.literal(e.problem)])
+    }
+    .Compound(dialog)
+}
+
+priv fn Reader.axes(mut r: Reader) -> Value fails { SyntaxError } {
+    let x = false
+    let y = false
+    let z = false
+    while !r.is_done() && r.peek() != ' ' {
+        let repeated = match r.peek() {
+            'x' => x,
+            'y' => y,
+            'z' => z,
+            _ => true,
+        }
+        if repeated { fail r.error("arguments.swizzle.invalid") }
+        match r.peek() {
+            'x' => { x = true },
+            'y' => { y = true },
+            _ => { z = true },
+        }
+        r.at += 1
+    }
+    .Axes { x, y, z }
+}
+
+priv fn Reader.entry(mut r: Reader, registry: gamedata.Registry, added: gamedata.Additions) -> u16 fails { SyntaxError } {
+    let name = r.identifier()?
+    added.id_of(registry, name) ?? { fail r.not_found(name, registry.name()) }
+}
+
+pub fn Reader.not_found(r: Reader, name: str, registry: str) -> SyntaxError {
+    r.error("argument.resource.not_found", [protocol.Text.literal(name), protocol.Text.literal(registry)])
+}
+
+/// `chest[facing=east]{Lock:...}`, or with `takes_tags`, also `#logs[axis=x]`.
+priv fn Reader.block(mut r: Reader, takes_tags: bool, tags: gamedata.Tags) -> BlockPattern fails { SyntaxError } {
+    let pattern = r.block_state(takes_tags, tags)?
+    if !r.is_done() && r.peek() == '{' { pattern.data = .Some(r.compound()?) }
+    pattern
+}
+
+priv fn Reader.block_state(mut r: Reader, takes_tags: bool, tags: gamedata.Tags) -> BlockPattern fails { SyntaxError } {
+    let start = r.at
+    if r.peek() == '#' {
+        if !takes_tags { fail r.error("argument.block.tag.disallowed") }
+        r.at += 1
+        let name = r.identifier()?
+        let blocks = tags.find(gamedata.registry.BLOCK, name) ?? {
+            r.at = start
+            fail r.error("arguments.block.tag.unknown", [protocol.Text.literal(name)])
+        }
+        let pattern = BlockPattern { blocks, state: world.AIR, properties: [] }
+        if r.eat('[') {
+            while !r.at_end_of_properties(pattern.properties.is_empty())? {
+                // Not every block with the tag has the property, so vanilla takes any name and value.
+                let property = r.string()?
+                r.property_value(name, property)?
+                pattern.properties.push((property, r.string()?))
+            }
+        }
+        return pattern
+    }
+    let name = r.identifier()?
+    let block = gamedata.Block.from_name(name) ?? {
+        r.at = start
+        fail r.error("argument.block.id.invalid", [protocol.Text.literal(name)])
+    }
+    let pattern = BlockPattern { blocks: .Listed([block.id]), state: block.default_state(), properties: [] }
+    if !r.eat('[') { return pattern }
+    while !r.at_end_of_properties(pattern.properties.is_empty())? {
+        let property_at = r.at
+        let property = r.string()?
+        if gamedata.property(pattern.state, property) is .None {
+            r.at = property_at
+            fail r.error("argument.block.property.unknown", [
+                protocol.Text.literal(name), protocol.Text.literal(property),
+            ])
+        }
+        if pattern.properties.any({ known => known.0 == property }) {
+            r.at = property_at
+            fail r.error("argument.block.property.duplicate", [
+                protocol.Text.literal(property), protocol.Text.literal(name),
+            ])
+        }
+        r.property_value(name, property)?
+        let value_at = r.at
+        let value = r.string()?
+        pattern.state = gamedata.with_property(pattern.state, property, value) ?? {
+            r.at = value_at
+            fail r.error("argument.block.property.invalid", [
+                protocol.Text.literal(name), protocol.Text.literal(value), protocol.Text.literal(property),
+            ])
+        }
+        pattern.properties.push((property, value))
+    }
+    pattern
+}
+
+/// Steps over the closing bracket, or the comma that every property but the `first` needs before it.
+/// Vanilla also lets a comma stand before the bracket.
+priv fn Reader.at_end_of_properties(mut r: Reader, first: bool) -> bool fails { SyntaxError } {
+    r.skip_spaces()
+    if r.eat(']') { return true }
+    if r.is_done() || !first && !r.eat(',') { fail r.error("argument.block.property.unclosed") }
+    r.skip_spaces()
+    r.eat(']')
+}
+
+priv fn Reader.property_value(mut r: Reader, block: str, property: str) fails { SyntaxError } {
+    r.skip_spaces()
+    if !r.eat('=') {
+        fail r.error("argument.block.property.novalue", [
+            protocol.Text.literal(property), protocol.Text.literal(block),
+        ])
+    }
+    r.skip_spaces()
+}
+
+/// A value in the text form of NBT.
+pub fn Reader.value(mut r: Reader) -> nbt.Tag fails { SyntaxError } {
+    let (tag, end) = nbt.read_snbt(r.line, r.at) catch {
+        nbt.SyntaxError { key, args, at } => {
+            r.at = at
+            fail r.error(key, [protocol.Text.literal(arg) for arg in args])
+        }
+    }
+    r.at = end
+    tag
+}
+
+/// What commands call the ways to turn and to mirror a building.
+pub const TURN_NAMES: [str; 4] = ["none", "clockwise_90", "180", "counterclockwise_90"]
+pub const MIRROR_NAMES: [str; 3] = ["none", "left_right", "front_back"]
+
+/// The kinds of heightmap that commands know.
+priv const HEIGHTMAPS: [str; 4] = ["world_surface", "ocean_floor", "motion_blocking", "motion_blocking_no_leaves"]
+
+priv fn Reader.uuid(mut r: Reader) -> std.Uuid fails { SyntaxError } {
+    let start = r.at
+    while r.peek() == '-' || is_hex(r.peek()) { r.at += 1 }
+    parse_id(r.line[start..r.at].clone()) ?? {
+        r.at = start
+        fail r.error("argument.uuid.invalid")
+    }
+}
+
+priv fn is_hex(byte: u8) -> bool { byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'f' || byte >= 'A' && byte <= 'F' }

@@ -1,0 +1,137 @@
+/// What arrows and thrown items do to the blocks that they hit.
+namespace blocks
+
+@derive(Copy)
+pub struct Shot {
+    pub pos: world.BlockPos
+    /// The side that it hits, and where, seen from the corner of the block.
+    pub face: world.Face
+    pub cursor: world.Vec3
+    /// Arrows hold targets down for longer than snowballs.
+    pub is_arrow: bool
+    pub burns: bool
+    /// Whether who shot it may break and light things here. Bells and targets react in any case.
+    pub may_change: bool = true
+    /// Whether it may also break what is fragile, which not every projectile can.
+    pub may_break: bool = false
+    /// A trident in full flight breaks spikes of stone and ice as well.
+    pub is_trident: bool = false
+}
+
+/// The block that a projectile hits reacts, if it is one that does.
+pub fn Rules.take_shot<L: Level>(mut rules: Rules, mut level: L, shot: Shot) {
+    let state = level.get_block(shot.pos)
+    match kind_of(state) {
+        .Target => rules.hit_target(mut level, shot.pos, state, shot.target_power(), shot.is_arrow),
+        .Bell => {
+            if is_bell_hit(state, shot.face, shot.cursor) {
+                rules.effects.push(.Ring { pos: shot.pos, face: shot.face })
+                note_act(mut rules, gamedata.game_event.BLOCK_CHANGE, shot.pos)
+            }
+        }
+        .Tnt => {
+            if shot.burns && shot.may_change && rules.options.tnt_explodes && rules.set_block(mut level, shot.pos, world.AIR, CHANGE) {
+                rules.effects.push(.Prime { pos: shot.pos })
+                note_act(mut rules, gamedata.game_event.PRIME_FUSE, shot.pos)
+            }
+        }
+        .Campfire => {
+            if shot.burns && shot.may_change && shot.is_arrow && !is_on(state, .Lit) && !is_waterlogged(state) {
+                let _ = rules.set_block(mut level, shot.pos, with_on(state, .Lit, true), CHANGE)
+            }
+        }
+        .ChorusFlower => {
+            // Only what breaks it itself gets the flower: without its plant it is just gone.
+            if shot.may_break && rules.destroy(mut level, shot.pos, false) {
+                rules.effects.push(.Pop { pos: shot.pos, item: gamedata.item.CHORUS_FLOWER })
+            }
+        }
+        .DecoratedPot => {
+            if shot.may_break {
+                let _ = rules.set_block(mut level, shot.pos, with_on(state, .Cracked, true), SILENT)
+                let _ = rules.destroy(mut level, shot.pos, true)
+            }
+        }
+        .PointedDripstone | .SulfurSpike | .Icicle => {
+            if shot.may_break && shot.is_trident { let _ = rules.destroy(mut level, shot.pos, true) }
+        }
+        _ => (),
+    }
+}
+
+/// The signal of a target block that is hit there, from 1 to 15.
+pub fn Shot.target_power(shot: Shot) -> i32 {
+    let closeness = std.num.clamp((0.5 - off_center(shot)) / 0.5, 0.0, 1.0)
+    std.num.max(1, (15.0 * closeness).ceil().to_i32())
+}
+
+/// How far from the middle of the side it hits, on the axis where that is more.
+priv fn off_center(shot: Shot) -> f64 {
+    let x = (shot.cursor.x - 0.5).abs()
+    let y = (shot.cursor.y - 0.5).abs()
+    let z = (shot.cursor.z - 0.5).abs()
+    match shot.face {
+        .Up | .Down => std.f64.max(x, z),
+        .North | .South => std.f64.max(x, y),
+        .West | .East => std.f64.max(y, z),
+    }
+}
+
+/// Water breaks out of a bottle at the side of a block, and puts out what burns there.
+pub fn Rules.splash<L: Level>(mut rules: Rules, mut level: L, hit: world.BlockPos, face: world.Face) {
+    let middle = hit.neighbor(face)
+    for pos in [middle, hit, middle.neighbor(.North), middle.neighbor(.East), middle.neighbor(.South), middle.neighbor(.West)] {
+        let state = level.get_block(pos)
+        match kind_of(state) {
+            .Fire | .SoulFire => { let _ = rules.destroy(mut level, pos, false) }
+            .Candle | .CandleCake => {
+                if is_on(state, .Lit) {
+                    put_out(mut rules, mut level, pos, state, gamedata.sound.BLOCK_CANDLE_EXTINGUISH)
+                }
+            }
+            .Campfire => {
+                if is_on(state, .Lit) {
+                    rules.effects.push(.Show { event: .Extinguish, pos, data: 0 })
+                    let _ = rules.set_block(mut level, pos, with_on(state, .Lit, false), CHANGE)
+                    note_act(mut rules, gamedata.game_event.BLOCK_CHANGE, pos)
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+/// A burst of wind sets off what a hand can, except for iron doors, and blows out candles.
+pub fn Rules.gust<L: Level>(mut rules: Rules, mut level: L, pos: world.BlockPos) {
+    let state = level.get_block(pos)
+    match kind_of(state) {
+        .Door | .CopperDoor => {
+            // The other half follows.
+            if index_of(state, .Half) == LOWER && row_of(state).opens_by_hand && !is_on(state, .Powered) {
+                toggle(mut rules, mut level, pos, state)
+            }
+        }
+        .TrapDoor | .CopperTrapDoor => {
+            if row_of(state).opens_by_hand && !is_on(state, .Powered) { toggle(mut rules, mut level, pos, state) }
+        }
+        .FenceGate => if !is_on(state, .Powered) { toggle(mut rules, mut level, pos, state) }
+        .Button => {
+            if !is_on(state, .Powered) {
+                rules.press(mut level, pos, state)
+                rules.effects.push(.Click { pos, state, on: true })
+                note_act(mut rules, gamedata.game_event.BLOCK_ACTIVATE, pos)
+            }
+        }
+        .Lever => rules.pull_lever(mut level, pos, state),
+        .Bell => {
+            rules.effects.push(.Ring { pos, face: facing_of(state) })
+            note_act(mut rules, gamedata.game_event.BLOCK_CHANGE, pos)
+        }
+        .Candle | .CandleCake => {
+            if is_on(state, .Lit) {
+                put_out(mut rules, mut level, pos, state, gamedata.sound.BLOCK_CANDLE_EXTINGUISH)
+            }
+        }
+        _ => (),
+    }
+}

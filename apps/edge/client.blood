@@ -1,0 +1,226 @@
+/// One Eaglercraft connection: HTTP upgrade, WebSocket frames, the Eaglercraft handshake and its close paths.
+namespace edge
+
+/// How long a closing client may take to read what waits for it.
+priv const CLOSING_TIME: u64 = 5_000_000_000
+
+/// Stages of a client on the Eaglercraft port.
+/// 0: waiting for `accept: motd` or CSLogin. 1: waiting for CSUsername. 2: waiting for CSSetSkin and CSReady.
+/// 3: handshake done, waiting for the Java handshake. 4: waiting for Java Login Start.
+/// 5: the game bridge is running. 6: the bridge ended and a disconnect was sent.
+pub linear struct Client {
+    id: u64
+    fd: std.os.Fd
+    /// Raw TCP bytes that did not make a full HTTP request or WebSocket frame yet.
+    buffer: Vec<u8>
+    outbox: std.bytes.Bytes
+    sent: u64
+    awaits_room: bool
+    closing: bool
+    deadline: u64
+    last_seen: u64
+    upgraded: bool
+    stage: u8
+    name: str
+    uuid: std.Uuid
+    got_skin: bool
+    got_ready: bool
+    /// A fragmented WebSocket message: its opcode while fragments are open, 0 when none is.
+    fragment_kind: u8
+    fragment: Vec<u8>
+    /// Bridge fields: the core connection and where the player is in its world.
+    wants_core: bool
+    core_fd: Option<std.os.Fd>
+    core_frames: editions.CoreFrames
+    /// 0: none, 1: core login, 2: core configuration, 3: core play, 4: bridge ended.
+    core_state: u8
+    placed: bool
+    player_x: f64
+    player_y: f64
+    player_z: f64
+    player_yaw: f32
+    player_pitch: f32
+    chunk_x: i32
+    chunk_z: i32
+    core_token: u64
+    next_tick: u64
+}
+
+/// The WebSocket and Eaglercraft work of one connection. It only touches the client's buffers; the caller sends them.
+pub fn Client.process(mut client: Client) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    if !client.upgraded {
+        let end = match header_end(client.buffer) { .Some(end) => end, .None => {
+            if client.buffer.len() > 16384 { client.kick_ws(1009, "request too big") }
+            return
+        } }
+        let request = std.text.from_utf8(client.buffer[0..end].to_vec()) catch {
+            std.Malformed { .. } => { client.kick_ws(1002, "bad request"); return }
+        }
+        match editions.ws_upgrade_response(request) {
+            .Some(response) => {
+                client.queue(response)
+                client.upgraded = true
+                client.buffer = client.buffer[end..].to_vec()
+            }
+            .None => {
+                client.queue(http_426())
+                client.begin_close(std.sys.Clock.now())
+                client.buffer = []
+                return
+            }
+        }
+    }
+    while !client.closing && client.buffer.len() > 0 {
+        match editions.ws_read_frame(client.buffer.view_of()) {
+            .More => return,
+            .Bad => { client.kick_ws(1002, "protocol error"); return }
+            .Frame { frame } => {
+                client.buffer = client.buffer[frame.end..].to_vec()
+                client.take_frame(move frame)
+            }
+        }
+    }
+}
+
+priv fn Client.take_frame(mut client: Client, move frame: editions.Frame) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    match frame.opcode {
+        0x8 => {
+            client.queue(editions.ws_close(1000, "bye"))
+            client.begin_close(std.sys.Clock.now())
+        }
+        0x9 => client.queue(editions.ws_frame(true, editions.WS_PONG, frame.payload)),
+        0xA => (),
+        0x0 => {
+            if client.fragment_kind == 0 { client.kick_ws(1002, "unexpected continuation"); return }
+            client.fragment.push_bytes(frame.payload)
+            if client.fragment.len() > editions.WS_MAX_FRAME { client.kick_ws(1009, "message too big"); return }
+            if frame.fin {
+                let kind = client.fragment_kind
+                client.fragment_kind = 0
+                let payload = std.mem.replace(mut client.fragment, [])
+                client.dispatch(kind, payload)
+            }
+        }
+        0x1 | 0x2 => {
+            if client.fragment_kind != 0 { client.kick_ws(1002, "fragment in progress"); return }
+            if frame.fin {
+                client.dispatch(frame.opcode, frame.payload)
+            } else {
+                client.fragment_kind = frame.opcode
+                client.fragment = frame.payload
+            }
+        }
+        _ => client.kick_ws(1002, "unknown opcode"),
+    }
+}
+
+/// Handles one complete WebSocket message: the MOTD request, the Eagler handshake, or a Java frame after it.
+priv fn Client.dispatch(mut client: Client, kind: u8, payload: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    if kind == editions.WS_TEXT && !std.bytes.is_valid_utf8(payload) {
+        client.kick_ws(1007, "invalid text")
+        return
+    }
+    if client.stage == 0 && editions.eagler_is_motd_request(payload) {
+        let motd = editions.eagler_motd_json(editions.Motd {
+            name: editions.SCAB_NAME, line1: editions.SCAB_MOTD_LINE1, line2: editions.SCAB_MOTD_LINE2,
+            online: 0, max: editions.SCAB_MAX_PLAYERS, time_ms: now_ms(),
+            uuid: editions.SCAB_MOTD_UUID, brand: editions.SCAB_NAME, version: editions.SCAB_VERSION,
+        })
+        client.queue(editions.ws_frame(true, editions.WS_TEXT, std.bytes.of_str(motd)))
+        client.queue(editions.ws_close(1000, "status only"))
+        client.begin_close(std.sys.Clock.now())
+        return
+    }
+    if client.stage <= 2 {
+        if kind != editions.WS_BINARY { client.kick_eagler("Binary Eaglercraft packet expected."); return }
+        client.handshake(payload)
+        return
+    }
+    client.java_frame(payload)
+}
+
+priv fn Client.handshake(mut client: Client, payload: [u8]) needs { std.sys.Clock } {
+    if client.stage == 0 {
+        let .Some(login) = editions.eagler_login(payload) else { client.kick_eagler("Bad EaglercraftX login packet."); return }
+        if !editions.eagler_accepts(login) {
+            client.kick_eagler("Scab speaks EaglercraftX 1.8.8 (network 3, game 47), not network ${login.network_version}, game ${login.game_version}.")
+            return
+        }
+        if !editions.eagler_name_ok(login.username) { client.kick_eagler("Invalid username."); return }
+        client.name = login.username.clone()
+        client.uuid = editions.eagler_offline_uuid(login.username)
+        client.stage = 1
+        client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.eagler_identify(editions.SCAB_NAME, editions.SCAB_VERSION)))
+        return
+    }
+    if client.stage == 1 {
+        let .Some(name) = editions.eagler_username(payload) else {
+            client.kick_eagler("Failed to complete handshake.")
+            return
+        }
+        if name != client.name { client.kick_eagler("Failed to complete handshake."); return }
+        client.stage = 2
+        client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.eagler_sync_uuid(client.name, client.uuid)))
+        return
+    }
+    // Stage 2: CSSetSkin (0x07, ignored here) and CSReady (0x08) arrive in either order.
+    if payload.len() == 0 { client.kick_eagler("Empty Eaglercraft packet."); return }
+    let first = payload[0]
+    if first == editions.EAGLER_CS_SET_SKIN {
+        client.got_skin = true
+    } else if first == editions.EAGLER_CS_READY {
+        client.got_ready = true
+    } else {
+        client.kick_eagler("Unexpected Eaglercraft handshake packet.")
+        return
+    }
+    if client.got_skin && client.got_ready {
+        client.stage = 3
+        client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.eagler_sc_ready()))
+    }
+}
+
+priv fn Client.kick_eagler(mut client: Client, message: str) needs { std.sys.Clock } {
+    client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.eagler_disconnect(message)))
+    client.kick_ws(1000, "kicked")
+}
+
+pub fn Client.kick_ws(mut client: Client, code: u16, reason: str) needs { std.sys.Clock } {
+    if client.closing { return }
+    client.queue(editions.ws_close(code, reason))
+    client.begin_close(std.sys.Clock.now())
+}
+
+pub fn Client.begin_close(mut client: Client, now: u64) {
+    if !client.closing {
+        client.closing = true
+        client.deadline = now + CLOSING_TIME
+    }
+}
+
+pub fn Client.queue(mut client: Client, bytes: [u8]) { client.outbox.push_bytes(bytes) }
+
+/// The offset just past the HTTP header block, `\r\n\r\n`.
+priv fn header_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 4 { return .None }
+    for i in 0u64..bytes.len() - 3 {
+        if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn http_426() -> Vec<u8> {
+    let page = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Scab - Upgrade Required</title></head><body><h1>426 - Upgrade Required</h1><p>This port serves EaglercraftX over WebSocket. Connect with an EaglercraftX 1.8.8 client to this address.</p></body></html>"
+    let w = editions.writer()
+    w.raw(std.bytes.of_str(
+        "HTTP/1.1 426 Upgrade Required\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nConnection: close\r\n\r\n$page"
+    ))
+    w.bytes
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1_000_000).to_u64() } else { 0 }
+}

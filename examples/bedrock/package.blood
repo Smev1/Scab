@@ -1,0 +1,9 @@
+/// `bedrock`: a plugin that makes a Bloodcraft server answer Bedrock server-list pings. Bedrock clients and
+/// scanners send a RakNet unconnected ping over UDP; this plugin answers it with the server's name and counts.
+/// Joining from Bedrock needs the full Bedrock login and transport, which this plugin does not do.
+Package {
+    name: "bedrock"
+    caps: []
+    ffi: Ffi { symbols: ["bloodcraft_handle", "bloodcraft_packet"] }
+    deps: [Dep { name: "plugin", allow_ffi: true }, Dep { name: "plugin_wire" }, Dep { name: "editions" }]
+}

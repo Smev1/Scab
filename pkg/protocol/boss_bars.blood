@@ -1,0 +1,76 @@
+/// The bars at the top of the screen.
+namespace protocol
+
+/// In vanilla's order.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum BarColor { Pink, Blue, Red, Green, Yellow, Purple, White }
+
+/// Into how many pieces notches divide a bar. In vanilla's order.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum BarStyle { Whole, Notched6, Notched10, Notched12, Notched20 }
+
+pub struct BarLook {
+    pub title: nbt.Tag
+    /// From 0 to 1.
+    pub filled: f32
+    pub color: BarColor
+    pub style: BarStyle
+    /// Whether the dragon's music plays, and whether fog closes in, while the bar shows.
+    pub has_music: bool = false
+    pub has_fog: bool = false
+    /// Whether the sky darkens.
+    pub is_dark: bool = false
+}
+
+priv const BAR_ADD: u32 = 0
+priv const BAR_REMOVE: u32 = 1
+priv const BAR_FILL: u32 = 2
+priv const BAR_TITLE: u32 = 3
+priv const BAR_STYLE: u32 = 4
+priv const BAR_DARK: u8 = 1
+priv const BAR_MUSIC: u8 = 2
+priv const BAR_FOG: u8 = 4
+
+pub fn Packets.add_boss_bar(mut out: Packets, bar: std.Uuid, look: BarLook) {
+    begin_boss_bar(mut out, bar, BAR_ADD)
+    push_tag(mut out.body, look.title)
+    push_float(mut out.body, look.filled)
+    push_bar_style(mut out.body, look)
+    let sky = if look.is_dark { BAR_DARK } else { 0 }
+    out.body.push(sky | (if look.has_music { BAR_MUSIC } else { 0 }) | (if look.has_fog { BAR_FOG } else { 0 }))
+    end(mut out)
+}
+
+pub fn Packets.remove_boss_bar(mut out: Packets, bar: std.Uuid) {
+    begin_boss_bar(mut out, bar, BAR_REMOVE)
+    end(mut out)
+}
+
+pub fn Packets.fill_boss_bar(mut out: Packets, bar: std.Uuid, look: BarLook) {
+    begin_boss_bar(mut out, bar, BAR_FILL)
+    push_float(mut out.body, look.filled)
+    end(mut out)
+}
+
+pub fn Packets.title_boss_bar(mut out: Packets, bar: std.Uuid, look: BarLook) {
+    begin_boss_bar(mut out, bar, BAR_TITLE)
+    push_tag(mut out.body, look.title)
+    end(mut out)
+}
+
+pub fn Packets.style_boss_bar(mut out: Packets, bar: std.Uuid, look: BarLook) {
+    begin_boss_bar(mut out, bar, BAR_STYLE)
+    push_bar_style(mut out.body, look)
+    end(mut out)
+}
+
+priv fn begin_boss_bar(mut out: Packets, bar: std.Uuid, action: u32) {
+    begin(mut out, id.PlayClientbound.BossEvent.index())
+    push_uuid(mut out.body, bar)
+    push_var(mut out.body, action)
+}
+
+priv fn push_bar_style(mut out: Vec<u8>, look: BarLook) {
+    push_var(mut out, look.color.index().to_u32())
+    push_var(mut out, look.style.index().to_u32())
+}

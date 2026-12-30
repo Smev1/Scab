@@ -1,0 +1,7 @@
+/// `editions`: wire codecs for the protocols that Scab speaks beside Java 26.4.1: EaglercraftX (1.8.8 over
+/// WebSocket) and Bedrock (RakNet discovery). Pure functions over bytes; no sockets, no I/O. A plugin or an edge
+/// task supplies the transport.
+Package {
+    name: "editions"
+    caps: []
+}

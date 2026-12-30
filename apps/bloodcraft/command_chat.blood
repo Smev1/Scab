@@ -1,0 +1,95 @@
+/// Commands that say something.
+namespace bloodcraft
+
+/// Whether vanilla allows a text in chat: no control characters, nor the section sign, which clients
+/// also refuse to type because it colors text.
+pub fn is_allowed_text(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if b < ' ' || b == 0x7F { return false }
+    }
+    !text.contains("§")
+}
+
+/// The message that an argument holds. Operators may name players in it with selectors.
+pub fn Game.said_text(
+    mut game: Game,
+    source: Source,
+    stage: command.Stage,
+    name: str,
+) -> protocol.Text fails { Refusal } {
+    game.remark(source, stage, name)?.text
+}
+
+/// The same with who wrote it, to be said.
+pub fn Game.remark(mut game: Game, source: Source, stage: command.Stage, name: str) -> Remark fails { Refusal } {
+    let message = typed_text(stage, name)
+    let spoken: Option<Spoken> = .None
+    for argument in game.spoken {
+        if argument.name == name { spoken = .Some(argument.spoken.clone()) }
+    }
+    if source.level < OPERATOR { return Remark { text: protocol.Text.literal(message), spoken } }
+    let parts = command.message_parts(message, game.commands.tree.tags) catch { error => fail Refusal { reason: error.reason.clone() } }
+    let said = protocol.Text.literal("")
+    let is_changed = false
+    for part in parts {
+        match part {
+            .Words(words) => { said = said.then(protocol.Text.literal(words)) }
+            .Targets(selector) => {
+                let who = game.select_players(source, selector)?
+                said = said.then(game.names(who))
+                is_changed = true
+            }
+        }
+    }
+    Remark { text: said, is_changed, spoken }
+}
+
+/// Lets everybody hear something, the console included.
+pub fn Game.say(mut game: Game, kind: protocol.ChatKind, name: protocol.Text, remark: Remark) {
+    let key = match kind {
+        .Say => "chat.type.announcement",
+        .Emote => "chat.type.emote",
+        _ => "chat.type.text",
+    }
+    let line = protocol.Text.translated(key, [name.clone(), remark.text.clone()])
+    game.log(if remark.is_secure(game.now * 1000) { line } else { protocol.Text.literal("[Not Secure] ").then(line) })
+    for i in 0..game.players.len() { game.let_hear(i, kind, name, remark, .None) }
+}
+
+pub fn Game.command_say(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let message = game.remark(source, stage, "message")?
+    game.say(.Say, game.speaker(source), message)
+}
+
+pub fn Game.command_me(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let action = game.remark(source, stage, "action")?
+    game.say(.Emote, game.speaker(source), action)
+}
+
+/// Whispers to players, and shows the sender what went out.
+pub fn Game.command_message(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let who = game.targets(source, stage, "targets")?
+    let message = game.remark(source, stage, "message")?
+    let from_ = game.speaker(source)
+    game.counted(who.len())
+    for i in who {
+        let to = game.name_text(.Player(i))
+        if source.who is .Some(.Player(sender)) {
+            game.let_hear(sender, .WhisperSent, from_, message, .Some(to))
+        } else {
+            game.tell(source, protocol.Text.translated("commands.message.display.outgoing", [to, message.text.clone()]))
+        }
+        game.let_hear(i, .Whisper, from_, message, .None)
+    }
+}
+
+pub fn Game.command_help(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let lines = if stage.has("command") {
+        let name = typed_text(stage, "command").split(" ")[0].clone()
+        game.commands.tree.usage_of(name, source.level) ?? { fail Refusal.new("commands.help.failed") }
+    } else {
+        game.commands.tree.usage(source.level)
+    }
+    game.counted(lines.len())
+    for line in lines { game.answer(source, protocol.Text.literal(line)) }
+}

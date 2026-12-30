@@ -1,0 +1,295 @@
+/// One chunk's NBT, in the layout of Minecraft 26.4.
+namespace anvil
+
+/// The version of Minecraft's save format that this package reads and writes.
+pub const DATA_VERSION: i32 = 5141
+
+/// The status of a chunk that world generation has finished.
+priv const FULL: str = "minecraft:full"
+
+/// The fewest bits that a palette index takes on disk.
+priv const BLOCK_MIN_BITS: u64 = 4
+priv const BIOME_MIN_BITS: u64 = 1
+
+/// A chunk as it is stored.
+pub struct SavedChunk {
+    pub chunk: world.Chunk
+    pub heightmaps: world.Heightmaps
+    /// `.None` if light was never finished, so it has to be worked out again.
+    pub light: Option<world.ChunkLight>
+    /// `.None` if the save does not say; see `recall_structures`.
+    pub structures: Option<Vec<world.StructureHere>>
+    /// Every other field, such as block entities and scheduled ticks. A chunk that is
+    /// loaded and saved again keeps what this server does not understand.
+    pub rest: nbt.Compound
+    /// The same for the fields of each section, from the bottom up.
+    pub section_rest: Vec<nbt.Compound>
+}
+
+/// A freshly generated chunk, which has nothing but blocks and light.
+pub fn SavedChunk.from_generated(
+    move chunk: world.Chunk, move heightmaps: world.Heightmaps, move light: Option<world.ChunkLight>,
+) -> SavedChunk {
+    let section_rest = [nbt.Compound.new() for _ in 0..chunk.sections().len]
+    SavedChunk { chunk, heightmaps, light, structures: .None, rest: nbt.Compound.new(), section_rest }
+}
+
+/// Whether Minecraft never finished generating the chunk, so that nobody was there and nothing is lost
+/// without it. Chunks from before Minecraft 1.18 keep this elsewhere and count as finished.
+priv fn is_unfinished(root: nbt.Compound) -> bool {
+    // Its name before and since Minecraft 26.
+    let name = if root.contains("status") { "status" } else { "Status" }
+    let .Some(status) = root.get_str_view(name) else { return false }
+    status != FULL && status != "full"
+}
+
+/// Reads a chunk of a dimension with `height`. `.None` means that Minecraft stopped before it finished
+/// generating the chunk, so there is nothing to keep.
+pub fn decode_chunk(raw: [u8], pos: world.ChunkPos, height: world.Height, added: gamedata.Additions = .{}) -> Option<SavedChunk> fails { Error } {
+    let decoded = nbt.decode_named(raw) catch { e => fail .BadNbt { error: e } }
+    let root = move decoded.value
+    let version = (root.get_i64("DataVersion") ?? 0).to_i32()
+    // Minecraft sets the status of a finished chunk back when it has yet to add what is new, and notes
+    // it in one of these.
+    let is_half_upgraded = root.contains("retrogen") || root.contains("below_zero_retrogen")
+    if is_unfinished(root) && !is_half_upgraded { return .None }
+    if version != DATA_VERSION { fail .WrongVersion { data_version: version } }
+    if root.get_str_view("status") != .Some(FULL) {
+        if is_half_upgraded { fail .HalfUpgraded }
+        return .None
+    }
+    if root.get_i64("xPos") != .Some(pos.x.to_i64()) { fail .BadField { name: "xPos" } }
+    if root.get_i64("zPos") != .Some(pos.z.to_i64()) { fail .BadField { name: "zPos" } }
+
+    // Our own fallback for a section that is missing; Minecraft uses plains too.
+    let chunk = world.Chunk.empty(pos, height, gamedata.biome.PLAINS)
+    let count = height.sections.to_u64()
+    let section_rest = [nbt.Compound.new() for _ in 0..count]
+    // Light has a section more at each end.
+    let sky: Vec<Option<world.LightCells>> = [.None for _ in 0..count + 2]
+    let block: Vec<Option<world.LightCells>> = [.None for _ in 0..count + 2]
+
+    let .Some(.List(sections)) = root.remove("sections") else { fail .BadField { name: "sections" } }
+    for tag in move sections {
+        let .Compound(section) = move tag else { fail .BadField { name: "sections" } }
+        let y = section.remove("Y")
+        let .Some(at) = light_index(y, height) else { continue }
+        sky[at] = take_light(mut section, "SkyLight")?
+        block[at] = take_light(mut section, "BlockLight")?
+        if at == 0 || at > count { continue }
+        let blocks = take_blocks(mut section)?
+        let biomes = take_biomes(mut section, added)?
+        chunk.set_section(at - 1, world.Section.from_cells(move blocks, move biomes))
+        section_rest[at - 1] = move section
+    }
+
+    let lit = root.get_bool("isLightOn") ?? false
+    let light: Option<world.ChunkLight> = if lit {
+        // Where there is no sky, Minecraft writes no light of it.
+        let from_above = if height.has_sky { fill_sky(sky, chunk) } else { fill_block(sky) }
+        .Some(world.ChunkLight.from_sections(from_above, fill_block(block)))
+    } else {
+        .None
+    }
+    let heightmaps = take_heightmaps(mut root, chunk)
+    let structures = take_here(mut root)
+    for name in ["DataVersion", "status", "xPos", "yPos", "zPos", "isLightOn"] { let _ = root.remove(name) }
+    .Some(SavedChunk { chunk, heightmaps, light, structures, rest: root, section_rest })
+}
+
+/// The uncompressed NBT of a chunk. `game_time` is the world's age in ticks.
+pub fn encode_chunk(saved: SavedChunk, game_time: i64, added: gamedata.Additions = .{}) -> Vec<u8> fails { Error } {
+    let chunk = saved.chunk
+    let height = chunk.height()
+    let root = nbt.Compound.new()
+    root.push("DataVersion", .Int(DATA_VERSION))
+    root.push("xPos", .Int(chunk.pos.x))
+    root.push("yPos", .Int(height.min_section))
+    root.push("zPos", .Int(chunk.pos.z))
+    root.push("status", .String(FULL.clone()))
+    root.push("LastUpdate", .Long(game_time))
+    root.push("sections", .List(encode_sections(saved, added)))
+    if saved.light is .Some(_) { root.push("isLightOn", nbt.Tag.from_bool(true)) }
+
+    let maps = nbt.Compound.new()
+    for kind in world.HEIGHTMAP_KINDS {
+        maps.push(heightmap_name(kind), .LongArray(saved.heightmaps.packed(kind)))
+    }
+    root.push("Heightmaps", .Compound(move maps))
+    for entry in saved.rest.entries_view() {
+        if !root.contains(entry.name) { root.push(entry.name.clone(), entry.tag.clone()) }
+    }
+    if saved.structures is .Some(all) {
+        root.push(HERE.clone(), write_here(all))
+        add_references(mut root, all)
+    }
+    add_missing_fields(mut root)
+
+    encode_tree(root)?
+}
+
+/// What Minecraft always writes, for a chunk that did not come from a save.
+priv fn add_missing_fields(mut root: nbt.Compound) {
+    if !root.contains("InhabitedTime") { root.push("InhabitedTime", .Long(0)) }
+    for name in ["block_entities", "block_ticks", "fluid_ticks", "PostProcessing"] {
+        if !root.contains(name) { root.push(name.clone(), .List([])) }
+    }
+    if !root.contains("structures") {
+        let structures = nbt.Compound.new()
+        structures.push("starts", .Compound(nbt.Compound.new()))
+        structures.push("References", .Compound(nbt.Compound.new()))
+        root.push("structures", .Compound(move structures))
+    }
+}
+
+priv fn encode_sections(saved: SavedChunk, added: gamedata.Additions) -> Vec<nbt.Tag> {
+    let sections = saved.chunk.sections()
+    let below = saved.chunk.height().min_section - 1
+    let out: Vec<nbt.Tag> = []
+    for at in 0..sections.len + 2 {
+        let tag = nbt.Compound.new()
+        if at > 0 && at <= sections.len {
+            let section = sections[at - 1]
+            tag.push("block_states", .Compound(encode_cells(section.blocks(), BLOCK_MIN_BITS, block_state_tag)))
+            tag.push("biomes", .Compound(encode_cells(section.biomes(), BIOME_MIN_BITS, { id => .String(added.entry_name(gamedata.registry.BIOME, id)) })))
+            for entry in saved.section_rest[at - 1].entries_view() {
+                tag.push(entry.name.clone(), entry.tag.clone())
+            }
+        }
+        if saved.light is .Some(light) {
+            if light.block()[at].uniform_level() != .Some(0) {
+                tag.push("BlockLight", light_tag(light.block()[at]))
+            }
+            if saved.chunk.height().has_sky && !open_sky_from(light.sky(), sections, at) { tag.push("SkyLight", light_tag(light.sky()[at])) }
+        }
+        if !tag.is_empty() {
+            tag.push("Y", .Byte((below + at.to_i32()).to_i8()))
+            out.push(.Compound(move tag))
+        }
+    }
+    out
+}
+
+/// Minecraft takes missing sky light above all blocks to be full, so it need not be written. In a
+/// section with blocks, even ones as clear as a flower, it takes missing light to be none.
+priv fn open_sky_from(sky: [world.LightCells], sections: [world.Section], at: u64) -> bool {
+    for i in at..sky.len {
+        if sky[i].uniform_level() != .Some(15) || has_blocks(sections, i) { return false }
+    }
+    true
+}
+
+priv fn light_tag(cells: world.LightCells) -> nbt.Tag {
+    let raw: Vec<u8> = Vec.with_capacity(world.LIGHT_BYTES)
+    cells.write_packed(mut raw)
+    .ByteArray(move raw)
+}
+
+/// Where the section at `y` belongs in arrays with one section more at each end.
+priv fn light_index(y: Option<nbt.Tag>, height: world.Height) -> Option<u64> {
+    let .Some(tag) = y else { return .None }
+    let .Some(section_y) = tag.as_i64() else { return .None }
+    let at = section_y - (height.min_section.to_i64() - 1)
+    if at < 0 || at >= height.sections.to_i64() + 2 { return .None }
+    .Some(at.to_u64())
+}
+
+priv fn take_light(mut section: nbt.Compound, name: str) -> Option<world.LightCells> fails { Error } {
+    let .Some(tag) = section.remove(name) else { return .None }
+    let .ByteArray(raw) = move tag else { fail .BadField { name: name.clone() } }
+    // Minecraft writes an empty array where a section has no light.
+    if raw.is_empty() { return .None }
+    let .Some(cells) = world.LightCells.from_packed(move raw) else { fail .BadField { name: name.clone() } }
+    .Some(move cells)
+}
+
+priv fn fill_block(stored: Vec<Option<world.LightCells>>) -> Vec<world.LightCells> {
+    [(if cells is .Some(c) { c.clone() } else { world.LightCells.filled(0) }) for cells in stored]
+}
+
+/// Minecraft leaves out sky light in two cases. A section with blocks in it was dark throughout. An
+/// empty one has the light at the bottom of the next stored section above it, or full light if there
+/// is none.
+priv fn fill_sky(stored: Vec<Option<world.LightCells>>, chunk: world.Chunk) -> Vec<world.LightCells> {
+    let sections = chunk.sections()
+    let out: Vec<world.LightCells> = []
+    let above = world.LightCells.filled(15)
+    let i = stored.len()
+    while i > 0 {
+        i -= 1
+        if stored[i] is .Some(cells) {
+            above = cells.clone()
+        } else if has_blocks(sections, i) {
+            above = world.LightCells.filled(0)
+        } else {
+            above = bottom_layer_throughout(above)
+        }
+        out.push(above.clone())
+    }
+    out.reverse()
+    out
+}
+
+/// Whether section `at` has a block, counted from the one under the dimension.
+priv fn has_blocks(sections: [world.Section], at: u64) -> bool {
+    at > 0 && at <= sections.len && sections[at - 1].solid_count() > 0
+}
+
+priv fn bottom_layer_throughout(cells: world.LightCells) -> world.LightCells {
+    if cells.uniform_level() is .Some(level) { return world.LightCells.filled(level) }
+    let out = world.LightCells.filled(cells.at(0))
+    for i in 0..world.SECTION_CELLS { out.set(i, cells.at(i & 255)) }
+    out
+}
+
+priv fn heightmap_name(kind: world.HeightmapKind) -> str {
+    match kind {
+        .WorldSurface => "WORLD_SURFACE"
+        .OceanFloor => "OCEAN_FLOOR"
+        .MotionBlocking => "MOTION_BLOCKING"
+        .MotionBlockingNoLeaves => "MOTION_BLOCKING_NO_LEAVES"
+    }
+}
+
+/// The stored heightmaps, or new ones if any is missing or damaged.
+priv fn take_heightmaps(mut root: nbt.Compound, chunk: world.Chunk) -> world.Heightmaps {
+    let stored = world.Heightmaps.empty(chunk.height())
+    let complete = false
+    if root.get_compound_view("Heightmaps") is .Some(maps) {
+        complete = true
+        for kind in world.HEIGHTMAP_KINDS {
+            let ok = if maps.get_longs_view(heightmap_name(kind)) is .Some(words) {
+                stored.set_packed(kind, words)
+            } else {
+                false
+            }
+            complete = complete && ok
+        }
+    }
+    let _ = root.remove("Heightmaps")
+    if complete { stored } else { world.Heightmaps.from_chunk(chunk, stops_heightmap) }
+}
+
+/// Reads the chunk at `pos` from the region files in `dir`. `.None` means that it has to be generated.
+pub fn load_chunk(dir: str, pos: world.ChunkPos, height: world.Height, added: gamedata.Additions = .{}) -> Option<SavedChunk>
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let .Some(raw) = read_region_chunk(dir, pos)? else { return .None }
+    decode_chunk(raw, pos, height, added)?
+}
+
+/// Whether the saved chunk at `pos` may hold a block of this name. A quick look at its bytes, without
+/// making sense of them.
+pub fn mentions_block(dir: str, pos: world.ChunkPos, name: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let .Some(raw) = read_region_chunk(dir, pos)? else { return false }
+    std.bytes.rfind(raw, std.bytes.of_str(name)) is .Some(_)
+}
+
+/// Writes a chunk to the region files in `dir`, which must exist.
+pub fn save_chunk(dir: str, saved: SavedChunk, game_time: i64, epoch_seconds: u32, added: gamedata.Additions = .{})
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    write_region_chunk(dir, saved.chunk.pos, encode_chunk(saved, game_time, added)?, epoch_seconds)?
+}

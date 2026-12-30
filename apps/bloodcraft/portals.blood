@@ -1,0 +1,373 @@
+/// Nether portals: who stands in one, which portals there are, and where one leads.
+namespace bloodcraft
+
+/// How far around the place that a portal leads to vanilla looks for another, in blocks.
+priv const SEARCH_IN_NETHER: i32 = 16
+priv const SEARCH_ELSEWHERE: i32 = 128
+/// How many blocks of the overworld one block of the Nether spans.
+priv const NETHER_SCALE: f64 = 8.0
+/// Ticks until a player who came through a portal can take the next, counted from when they left it.
+pub const PLAYER_COOLDOWN: u32 = 10
+/// How fast a player who steps out of a portal forgets the time spent in it.
+priv const FORGETTING: u32 = 4
+
+/// The portals of a dimension, so that nobody has to search the disk twice. Every chunk that was loaded
+/// or searched since the server started is in `known`.
+pub struct PortalIndex {
+    known: Map<world.ChunkPos, Vec<world.BlockPos>>
+    /// Chunks that a worker searches now.
+    searching: Set<world.ChunkPos>
+    /// End gateways that just took someone, and when they take the next.
+    pub resting: Map<world.BlockPos, i64>
+}
+
+pub fn PortalIndex.new() -> PortalIndex { PortalIndex { known: [], searching: [], resting: [] } }
+
+pub fn PortalIndex.learn(mut index: PortalIndex, chunk: world.ChunkPos, portals: Vec<world.BlockPos>) {
+    let _ = index.searching.remove(chunk)
+    index.known.insert(chunk, portals.clone())
+}
+
+/// What a worker found, unless the chunk was loaded meanwhile: what the game knows is newer.
+pub fn PortalIndex.finish_search(mut index: PortalIndex, chunk: world.ChunkPos, portals: Vec<world.BlockPos>) {
+    if index.searching.remove(chunk) && !index.known.contains(chunk) { index.known.insert(chunk, portals.clone()) }
+}
+
+/// Follows the change of a block in a loaded chunk.
+pub fn PortalIndex.follow(mut index: PortalIndex, pos: world.BlockPos, old: world.BlockState, new: world.BlockState) {
+    let was = blocks.is_nether_portal(old)
+    let is_one = blocks.is_nether_portal(new)
+    if was == is_one { return }
+    let portals = index.known.get_cloned(pos.chunk()) ?? []
+    if is_one { portals.push(pos) } else { portals.retain { other => other != pos } }
+    index.known.insert(pos.chunk(), portals)
+}
+
+/// Every Nether portal block of a chunk.
+pub fn portals_in(chunk: world.Chunk) -> Vec<world.BlockPos> { places_in(chunk, { state => blocks.is_nether_portal(state) }) }
+
+/// Every block of a chunk that is `wanted`, apart from sections that are full of it.
+pub fn places_in(chunk: world.Chunk, wanted: |world.BlockState| -> bool) -> Vec<world.BlockPos> {
+    let found: Vec<world.BlockPos> = []
+    let sections = chunk.sections()
+    for nth in 0..sections.len {
+        let cells = sections[nth].blocks()
+        if cells.uniform_id() is .Some(_) { continue }
+        // Most blocks are the same as the one before.
+        let last = cells.at(0)
+        let is_wanted = wanted(world.BlockState { id: last })
+        for i in 0..cells.len() {
+            let id = cells.at(i)
+            if id != last {
+                last = id
+                is_wanted = wanted(world.BlockState { id })
+            }
+            if !is_wanted { continue }
+            found.push(world.BlockPos {
+                x: chunk.pos.x * 16 + (i & 15).to_i32()
+                y: chunk.height.min_y() + nth.to_i32() * 16 + (i >> 8).to_i32()
+                z: chunk.pos.z * 16 + ((i >> 4) & 15).to_i32()
+            })
+        }
+    }
+    found
+}
+
+/// The portal blocks around `at` that vanilla would find there, or `.None` while a worker still searches
+/// chunks that nobody loaded lately.
+priv fn Game.portals_near(mut game: Game, at: world.BlockPos) -> Option<Vec<world.BlockPos>> {
+    let reach = if game.here is .Nether { SEARCH_IN_NETHER } else { SEARCH_ELSEWHERE }
+    let portals = game.chunks.portals
+    let unknown: Vec<world.ChunkPos> = []
+    let is_waiting = false
+    let found: Vec<world.BlockPos> = []
+    for x in (at.x - reach) >> 4..((at.x + reach) >> 4) + 1 {
+        for z in (at.z - reach) >> 4..((at.z + reach) >> 4) + 1 {
+            let chunk = world.ChunkPos { x, z }
+            if portals.known.get_cloned(chunk) is .Some(list) {
+                for pos in list {
+                    if (pos.x - at.x).abs() <= reach && (pos.z - at.z).abs() <= reach { found.push(pos) }
+                }
+            } else {
+                is_waiting = true
+                if !portals.searching.contains(chunk) { unknown.push(chunk) }
+            }
+        }
+    }
+    if !unknown.is_empty() {
+        for chunk in unknown { let _ = game.chunks.portals.searching.insert(chunk) }
+        game.chunks.jobs.push(.FindPortals(unknown))
+    }
+    if is_waiting { .None } else { .Some(found) }
+}
+
+/// The portal at which someone comes out who should arrive at `at`. `.None` while the search goes on,
+/// and inside that if there is no portal.
+pub fn Game.closest_portal(mut game: Game, at: world.BlockPos) -> Option<Option<world.BlockPos>> {
+    let found = game.portals_near(at)?
+    let best: Option<world.BlockPos> = .None
+    let least: i64 = 0
+    for pos in found {
+        if !game.border.holds(pos) { continue }
+        let far = blocks.distance_between(pos, at)
+        if best is .Some(other) && (far > least || far == least && pos.y >= other.y) { continue }
+        best = .Some(pos)
+        least = far
+    }
+    .Some(best)
+}
+
+/// How long someone has been in a portal, and when they may use the next.
+@derive(Copy)
+pub struct Passage {
+    /// Ticks until portals work again.
+    pub cooldown: u32
+    /// Ticks in the portal so far.
+    time: u32
+    /// The portal block that they were in when they last came into one.
+    entry: Option<world.BlockPos>
+    inside: bool
+    /// Whether the end of the game was shown to them, which happens once.
+    pub seen_credits: bool
+    /// Whether an entity is on a journey. It stays in its portal until then, and nothing else happens to it.
+    pub is_leaving: bool
+    /// Whether an entity was put somewhere else in this tick, so that it passed nothing on the way.
+    pub has_jumped: bool
+}
+
+pub fn Passage.new() -> Passage {
+    Passage { cooldown: 0, time: 0, entry: .None, inside: false, seen_credits: false, is_leaving: false, has_jumped: false }
+}
+
+/// Forgets everything but the credits, for someone who died.
+pub fn Passage.start_over(mut passage: Passage) {
+    passage = Passage { seen_credits: passage.seen_credits, ..Passage.new() }
+}
+
+/// Goes on by a tick. Answers the portal block through which they leave now, if they have been in it for
+/// `needed` ticks. Whoever rides goes where that goes, and sleepers stay in bed, so their time in
+/// the portal does not count.
+pub fn Passage.tick(mut passage: Passage, needed: u32, stays: bool) -> Option<world.BlockPos> {
+    if passage.cooldown > 0 { passage.cooldown -= 1 }
+    let entry = passage.entry?
+    if passage.inside {
+        passage.inside = false
+        if stays { return .None }
+        passage.time += 1
+        if passage.time > needed { return .Some(entry) }
+        return .None
+    }
+    passage.time -= std.num.min(passage.time, FORGETTING)
+    if passage.time == 0 { passage.entry = .None }
+    .None
+}
+
+/// They touch the portal block at `pos`. Whoever just came out of it has to leave it first.
+pub fn Passage.touch(mut passage: Passage, pos: world.BlockPos, cooldown: u32) {
+    if passage.cooldown > 0 {
+        passage.cooldown = cooldown
+        return
+    }
+    if !passage.inside { passage.entry = .Some(pos) }
+    passage.inside = true
+}
+
+/// Sends players through the portal that they stand in.
+pub fn Game.use_portals(mut game: Game, who: u64) {
+    let passage = game.players[who].passage
+    let is_slow = passage.entry is .Some(entry) && game.chunks.block(entry) is .Some(state)
+        && blocks.is_nether_portal(state)
+    let is_free = game.players[who].mode is .Creative | .Spectator
+    let rule: world.GameRule = if is_free { .PlayersNetherPortalCreativeDelay } else { .PlayersNetherPortalDefaultDelay }
+    // Only Nether portals keep anyone waiting.
+    let needed = if is_slow { std.num.max(game.rules.number(rule), 0).to_u32() } else { 0 }
+    // Neither riders nor sleepers go through, even if they reached the portal before.
+    let stays = game.players[who].vehicle is .Some(_) || game.players[who].posture.bed is .Some(_)
+    if game.players[who].passage.tick(needed, stays) is .Some(entry) {
+        game.players[who].passage.cooldown = PLAYER_COOLDOWN
+        let traveler = game.players[who].as_traveler()
+        let _ = game.leave_through(traveler, entry)
+    }
+    if stays { return }
+    let box = game.players[who].bounds()
+    let pos = game.portal_around(box) ?? return
+    let block = game.chunks.block(pos)
+    if block == .Some(gamedata.state.END_GATEWAY) && !game.use_gateway(pos) { return }
+    let is_exit = game.here is .End && block == .Some(gamedata.state.END_PORTAL)
+    if is_exit && !game.players[who].passage.seen_credits {
+        game.show_credits(who)
+    } else {
+        game.players[who].passage.touch(pos, PLAYER_COOLDOWN)
+    }
+}
+
+/// The first portal block that a box reaches into.
+pub fn Game.portal_around(game: Game, box: gamedata.Box) -> Option<world.BlockPos> {
+    let low = box.min.block()
+    let high = box.max.block()
+    for y in low.y..high.y + 1 {
+        for z in low.z..high.z + 1 {
+            for x in low.x..high.x + 1 {
+                let pos = world.BlockPos { x, y, z }
+                let state = game.chunks.block(pos) ?? continue
+                if portal_shape(pos, state) is .Some(shape) && physics.overlaps(box, shape) { return .Some(pos) }
+            }
+        }
+    }
+    .None
+}
+
+/// The part of a portal block that takes along whoever reaches into it. `.None` for other blocks.
+priv fn portal_shape(pos: world.BlockPos, state: world.BlockState) -> Option<gamedata.Box> {
+    let min = physics.corner(pos)
+    let max = physics.add(min, world.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    if state == gamedata.state.END_PORTAL {
+        max.y = min.y + 0.75
+        min.y += 0.375
+        return .Some(gamedata.Box { min, max })
+    }
+    if state == gamedata.state.END_GATEWAY { return .Some(gamedata.Box { min, max }) }
+    if !blocks.is_nether_portal(state) { return .None }
+    if blocks.portal_runs_along_x(state) {
+        min.z += 0.375
+        max.z -= 0.375
+    } else {
+        min.x += 0.375
+        max.x -= 0.375
+    }
+    .Some(gamedata.Box { min, max })
+}
+
+/// What to multiply x and z with to get from one dimension to the same place in another.
+pub fn scale_between(from_: world.Dimension, to: world.Dimension) -> f64 {
+    if from_ is .Nether == (to is .Nether) { return 1.0 }
+    if to is .Nether { 1.0 / NETHER_SCALE } else { NETHER_SCALE }
+}
+
+/// Starts a journey from the portal block at `entry` to its other end. Answers whether it leads anywhere.
+pub fn Game.leave_through(mut game: Game, traveler: Traveler, entry: world.BlockPos) -> bool {
+    let state = game.chunks.block(entry) ?? return false
+    if state == gamedata.state.END_PORTAL { return game.leave_by_end_portal(traveler) }
+    if state == gamedata.state.END_GATEWAY {
+        let search = game.gateway_exit(entry) ?? return false
+        return game.set_out(traveler, game.here, entry, .Gateway { search })
+    }
+    game.leave_by_nether_portal(traveler, entry)
+}
+
+priv fn Game.leave_by_nether_portal(mut game: Game, traveler: Traveler, entry: world.BlockPos) -> bool {
+    let to: world.Dimension = if game.here is .Nether { .Overworld } else { .Nether }
+    if to is .Nether && !game.rules.on(.AllowEnteringNetherUsingPortals) { return false }
+    // `.None` if the portal went out in this very tick.
+    let area = blocks.portal_area(game, entry) ?? return false
+    let scale = scale_between(game.here, to)
+    let wanted = world.Vec3 { x: traveler.at.x * scale, y: traveler.at.y, z: traveler.at.z * scale }
+    let back = game.here
+    game.enter(to)
+    let at = game.border.clamp(wanted).block()
+    game.enter(back)
+    game.set_out(traveler, to, at, .NetherPortal { along_x: area.along_x, place: place_in(area, traveler), exit: .None })
+}
+
+/// Where in a portal someone is: `x` and `y` from 0 to 1 over the room that their size leaves, and `z` how
+/// far they are from its middle. As in vanilla, everything alive comes out in the middle.
+priv fn place_in(area: blocks.PortalArea, traveler: Traveler) -> world.Vec3 {
+    let Traveler { at, width, height, .. } = traveler
+    let corner = physics.corner(area.corner)
+    let off = if area.along_x { at.z - corner.z - 0.5 } else { at.x - corner.x - 0.5 }
+    let along = if area.along_x { at.x - corner.x } else { at.z - corner.z }
+    let wide = area.width.to_f64() - width
+    let high = area.height.to_f64() - height
+    world.Vec3 {
+        x: if wide > 0.0 { std.f64.clamp((along - width / 2.0) / wide, 0.0, 1.0) } else { 0.5 }
+        y: if high > 0.0 { std.f64.clamp((at.y - corner.y) / high, 0.0, 1.0) } else { 0.0 }
+        z: if traveler.is_alive { 0.0 } else { off }
+    }
+}
+
+/// The reverse of `place_in`.
+priv fn place_out(area: blocks.PortalArea, place: world.Vec3, width: f64, height: f64) -> world.Vec3 {
+    let corner = physics.corner(area.corner)
+    let along = width / 2.0 + (area.width.to_f64() - width) * place.x
+    world.Vec3 {
+        x: corner.x + (if area.along_x { along } else { 0.5 + place.z })
+        y: corner.y + (area.height.to_f64() - height) * place.y
+        z: corner.z + (if area.along_x { 0.5 + place.z } else { along })
+    }
+}
+
+/// Builds a portal near `at`, whose surroundings are loaded.
+priv fn Game.build_portal(mut game: Game, at: world.BlockPos, along_x: bool) -> Option<blocks.PortalArea> {
+    let top = game.here.highest_exit()
+    let columns: Vec<blocks.Column> = []
+    let (dx, dz) = if along_x { (1i32, 0i32) } else { (0i32, 1i32) }
+    // Outwards in rings. Of two places equally far away, vanilla takes the first in a spiral.
+    for (x, z) in spiral(blocks.PORTAL_SEARCH) {
+        let pos = world.BlockPos { x: at.x + x, y: at.y, z: at.z + z }
+        if !game.border.holds(pos) || !game.border.holds(.{ x: pos.x + dx, y: pos.y, z: pos.z + dz }) { continue }
+        let surface = game.chunks.surface(pos.x, pos.z, .MotionBlocking) ?? continue
+        columns.push(blocks.Column { x: pos.x, z: pos.z, surface })
+    }
+    let beside = world.BlockPos { x: at.x - dx, y: at.y, z: at.z - dz }
+    let fallback = game.border.clamp(physics.corner(beside)).block()
+    let rules = game.chunks.lend_rules()
+    let area = rules.build_portal(mut game, at, along_x, columns, top, fallback)
+    game.finish_rules(rules)
+    area
+}
+
+/// The places in a square around 0, 0, in the order that vanilla walks them: outwards, first to the east,
+/// then turning south.
+priv fn spiral(radius: i32) -> Vec<(i32, i32)> {
+    let places: Vec<(i32, i32)> = [(0, 0)]
+    let (x, z, dx, dz) = (0i32, 0i32, 1i32, 0i32)
+    let wanted = ((2 * radius + 1) * (2 * radius + 1)).to_u64()
+    let leg: i32 = 0
+    while places.len() < wanted {
+        for _ in 0..leg / 2 + 1 {
+            x += dx
+            z += dz
+            if places.len() < wanted { places.push((x, z)) }
+        }
+        let turned = -dz
+        dz = dx
+        dx = turned
+        leg += 1
+    }
+    places
+}
+
+/// Where someone comes out of a Nether portal, and which way they look then. The portal there is found or
+/// built. `.None` while that takes time, and inside it if the journey ends where it began.
+pub fn Game.find_exit(
+    mut game: Game, mut journey: Journey, look: world.Rotation,
+) -> Option<Option<(world.Vec3, world.Rotation)>> {
+    let .NetherPortal { along_x, place, exit } = journey.way else { return .Some(.None) }
+    if exit is .None {
+        exit = game.closest_portal(journey.at)?
+        if exit is .None && !journey.traveler.creates { return .Some(.None) }
+        journey.way = .NetherPortal { along_x, place, exit }
+    }
+    let (target, reach) = match exit {
+        // From one corner of the largest portal to the other.
+        .Some(pos) => (pos, 21i32),
+        .None => (journey.at, blocks.PORTAL_SEARCH + 3),
+    }
+    if !game.hold_around(mut journey, target, reach) { return .None }
+    let area: Option<blocks.PortalArea> = .None
+    if exit is .Some(pos) {
+        area = blocks.portal_area(game, pos)
+        if area is .None {
+            // It went out meanwhile, so look again.
+            journey.way = .NetherPortal { along_x, place, exit: .None }
+            return .None
+        }
+    } else {
+        area = game.build_portal(journey.at, along_x)
+    }
+    let .Some(there) = area else { return .Some(.None) }
+    let (width, height) = (journey.traveler.width, journey.traveler.height)
+    let to = physics.free_place(game.chunks, place_out(there, place, width, height), width, height)
+    let turn: f32 = if there.along_x == along_x { 0.0 } else { 90.0 }
+    .Some(.Some((to, world.Rotation { yaw: look.yaw + turn, ..look })))
+}

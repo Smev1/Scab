@@ -1,0 +1,369 @@
+/// Tools and clothes that do more than others.
+namespace players
+
+priv const SOUL_SPEED_CHANGE: str = "enchantment.soul_speed/feet"
+
+/// Experience repairs what has Mending, and only the rest goes to the player.
+priv fn mending(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    stage.clear(who)?
+    stage.players[who].select(0)
+    stage.players[who].command("experience set @s 0 levels")
+    stage.players[who].command("experience set @s 0 points")
+    stage.players[who].command("item replace entity @s weapon with iron_pickaxe[damage=30,enchantments={mending:1}]")
+    stage.wait(who, "the worn pickaxe") { player => player.pocket(HAND) is .Some(it) && it.damage == 30 }?
+    stage.players[who].command("execute at @s run summon experience_orb ~ ~ ~ {Value:7s}")
+    stage.wait(who, "the pickaxe to be repaired by 14") { player => player.pocket(HAND) is .Some(it) && it.damage == 16 }?
+    expect(stage.players[who].levels == 0, "the player got the experience too")?
+    // Eight points do the rest. The nine that are left make a level and some.
+    stage.players[who].command("execute at @s run summon experience_orb ~ ~ ~ {Value:17s}")
+    stage.wait(who, "a whole pickaxe") { player => player.pocket(HAND) is .Some(it) && it.damage == 0 }?
+    stage.wait(who, "the rest of the experience") { player => player.levels == 1 }?
+    stage.players[who].command("experience set @s 0 levels")
+}
+
+priv const HAND: u64 = 36
+
+/// Soul Speed works on soul soil and in jumps from it, and Frost Walker makes ice of water.
+priv fn enchanted_boots(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    // Water with a slime in it does not freeze.
+    let before = stage.make_peace(who)?
+    let outcome = try stage.walk_in_boots(who)
+    stage.finish(who, before, outcome)?
+}
+
+priv fn Stage.walk_in_boots(mut stage: Stage, who: u64) needs { Outside } fails { Trouble } {
+    let ground = stage.workshop(who)?
+    stage.clear(who)?
+    // The first two rows are souls, the next two stone, and the rest is a pool with a stone in it.
+    stage.fill(who, ground, (-1, 1, -1), (9, 4, 1), "air")
+    stage.fill(who, ground, (-1, 0, -1), (0, 0, 1), "soul_soil")
+    stage.fill(who, ground, (1, 0, -1), (2, 0, 1), "stone")
+    stage.fill(who, ground, (3, -1, -1), (9, 0, 1), "stone")
+    stage.fill(who, ground, (4, 0, -1), (8, 0, 1), "water")
+    stage.wait(who, "the pool") { player => player.sees(gamedata.state.WATER, world.BlockPos { x: ground.x + 8, z: ground.z + 1, ..ground }) }?
+    stage.players[who].command("item replace entity @s armor.feet with iron_boots[enchantments={soul_speed:3}]")
+
+    stage.walk(who, over(ground, 1.5), 0.4)?
+    stage.players[who].land()
+    stage.walk(who, over(ground, 1.0), 0.4, true)?
+    stage.wait(who, "Soul Speed to add 0.0615") { player => (player.soul_speed() - 0.0615).abs() < 0.00001 }?
+    let ease = stage.players[who].change_of(gamedata.attribute.MOVEMENT_EFFICIENCY, SOUL_SPEED_CHANGE)
+    expect(ease == .Some(1.0), "Soul Speed adds $ease to the efficiency")?
+    let on_stone = over(world.BlockPos { x: ground.x + 1, ..ground }, 1.0)
+    stage.walk(who, world.Vec3 { y: on_stone.y + 1.0, ..on_stone })?
+    stage.settle(500)?
+    expect(stage.players[who].soul_speed() > 0.0, "Soul Speed ended in the air")?
+    stage.walk(who, on_stone, 0.4, true)?
+    stage.wait(who, "Soul Speed to end on stone") { player => player.soul_speed() == 0.0 }?
+
+    stage.players[who].command("item replace entity @s armor.feet with iron_boots[enchantments={frost_walker:1}]")
+    // A block in each step, so that the one which ends on the ground also gets to another block.
+    stage.walk(who, over(world.BlockPos { x: ground.x + 3, ..ground }, 1.0), 1.0, true)?
+    for dx in [4i32, 5i32] {
+        let pos = world.BlockPos { x: ground.x + dx, ..ground }
+        stage.wait(who, "the ice at $pos") { player =>
+            player.block(pos) is .Some(state) && gamedata.block_of(state) == gamedata.block.FROSTED_ICE
+        }?
+    }
+    let far = world.BlockPos { x: ground.x + 6, ..ground }
+    expect(stage.players[who].sees(gamedata.state.WATER, far), "the water three blocks away froze")?
+}
+
+priv fn Player.soul_speed(player: Player) -> f64 {
+    player.change_of(gamedata.attribute.MOVEMENT_SPEED, SOUL_SPEED_CHANGE) ?? 0.0
+}
+
+/// Restores what later scenarios count on, whatever happened in this one, and only then answers with the
+/// `outcome`. The inventory comes last: an answer about that says that the server has done all that was asked
+/// before. It drops the commands that wait when a player leaves.
+pub fn Stage.finish(mut stage: Stage, who: u64, before: i32, move outcome: Result<(), Trouble>) needs { Outside } fails { Trouble } {
+    let restored = try stage.end_peace(who, before)
+    let tidied = try stage.clean_up(who)
+    outcome?
+    restored?
+    tidied?
+}
+
+/// Empties an operator's inventory for the next scenario, and keeps it empty: a tall flower that lost its
+/// other half to `fill` drops an item, which they would pick up.
+pub fn Stage.clean_up(mut stage: Stage, who: u64) needs { Outside } fails { Trouble } {
+    stage.players[who].command("kill @e[type=item,distance=..32]")
+    stage.clear(who)?
+}
+
+/// Has an operator fill a box, whose corners are so far from `ground`.
+pub fn Stage.fill(mut stage: Stage, who: u64, ground: world.BlockPos, from_: (i32, i32, i32), to: (i32, i32, i32), block: str) {
+    let low = "${ground.x + from_.0} ${ground.y + from_.1} ${ground.z + from_.2}"
+    let high = "${ground.x + to.0} ${ground.y + to.1} ${ground.z + to.2}"
+    stage.players[who].command("fill $low $high $block")
+}
+
+/// The side of a block that faces west.
+priv const WEST: i32 = 4
+
+/// A brush uncovers what sand hides, gravel closes again when it is left alone, and armadillos give
+/// a scute.
+priv fn brushes(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let before = stage.make_peace(who)?
+    let outcome = try stage.brush_everything(who)
+    stage.finish(who, before, outcome)?
+}
+
+/// Takes the slimes away, and lets no more come. On flat worlds they are everywhere, and would kill an operator in
+/// survival mode, or get in the way of other mobs in an arena. Answers the old difficulty.
+pub fn Stage.make_peace(mut stage: Stage, who: u64) -> i32 needs { Outside } fails { Trouble } {
+    let before = stage.find(who, "the difficulty") { player => player.difficulty }?
+    stage.set_difficulty(who, PEACEFUL)?
+    before
+}
+
+/// Restores what later scenarios count on.
+priv fn Stage.end_peace(mut stage: Stage, who: u64, before: i32) needs { Outside } fails { Trouble } {
+    stage.players[who].command("gamemode creative")
+    stage.wait(who, "creative mode") { player => player.mode == 1 }?
+    stage.set_difficulty(who, before)?
+}
+
+priv fn Stage.brush_everything(mut stage: Stage, who: u64) needs { Outside } fails { Trouble } {
+    let ground = stage.workshop(who)?
+    // The server remembers which slot an earlier scenario chose. Commands may overtake this on Mojang's, so it goes
+    // before the round trip.
+    stage.players[who].select(0)
+    stage.clear(who)?
+    stage.fill(who, ground, (-1, 0, -1), (2, 0, 1), "stone")
+    stage.fill(who, ground, (-1, 1, -1), (2, 4, 1), "air")
+    let spot = world.BlockPos { x: ground.x + 1, y: ground.y + 1, z: ground.z }
+    let place = "setblock ${spot.x} ${spot.y} ${spot.z}"
+    stage.players[who].command("$place suspicious_sand")
+    stage.players[who].command("data merge block ${spot.x} ${spot.y} ${spot.z} {item:{id:\"minecraft:diamond\",count:1}}")
+    // An earlier scenario may have turned to another slot, and the brush goes to the one in hand.
+    stage.players[who].select(0)
+    stage.settle(200)?
+    stage.players[who].command("item replace entity @s weapon with brush")
+    stage.players[who].command("gamemode survival")
+    stage.wait(who, "survival mode") { player => player.mode == 0 }?
+    stage.walk(who, over(ground, 1.0), 0.4, true)?
+    stage.players[who].look(-90.0, 66.0)
+    stage.settle(200)?
+
+    let _ = stage.players[who].touch(spot, WEST, 0.0, 0.5, 0.5)
+    stage.wait(who, "a first trace") { player => player.property(spot, "dusted") == "1" }?
+    stage.wait(who, "the diamond in the sand") { player => player.hides(spot, "minecraft:diamond") }?
+    stage.wait(who, "the side that was brushed") { player => player.brushed_side(spot) == .Some(WEST.to_i64()) }?
+    stage.wait(who, "half of it") { player => player.property(spot, "dusted") == "2" }?
+    stage.wait(who, "most of it") { player => player.property(spot, "dusted") == "3" }?
+    stage.wait(who, "plain sand") { player => player.sees(gamedata.state.SAND, spot) }?
+    stage.wait(who, "the diamond") { player => player.pocket(HAND + 1) is .Some(it) && it.item == gamedata.item.DIAMOND }?
+    stage.wait(who, "a mark on the brush") { player => player.pocket(HAND) is .Some(it) && it.damage == 1 }?
+    stage.players[who].release()
+
+    stage.players[who].command("$place suspicious_gravel")
+    stage.players[who].command("data merge block ${spot.x} ${spot.y} ${spot.z} {LootTable:\"minecraft:archaeology/desert_well\"}")
+    stage.wait(who, "the gravel") { player => player.property(spot, "dusted") == "0" }?
+    stage.settle(200)?
+    expect(!stage.players[who].names_loot(spot), "the server gave the loot table away")?
+    let _ = stage.players[who].touch(spot, WEST, 0.0, 0.5, 0.5)
+    stage.wait(who, "a hole in the gravel") { player => player.property(spot, "dusted") == "2" }?
+    stage.players[who].release()
+    stage.settle(1500)?
+    expect(stage.players[who].property(spot, "dusted") == "2", "the gravel closed too early")?
+    stage.wait(who, "the gravel to close", { player => player.property(spot, "dusted") == "0" }, 3)?
+
+    stage.players[who].command("$place air")
+    let known = stage.players[who].entity_ids()
+    stage.players[who].command("summon armadillo ${over(spot, 0.0).x} ${spot.y} ${over(spot, 0.0).z} {NoAI:1b,Tags:[brushed]}")
+    let armadillo = stage.find(who, "the armadillo") { player =>
+        match player.newcomer(gamedata.entity.ARMADILLO, known) { .Some(entity) => .Some(entity.id), .None => .None }
+    }?
+    stage.players[who].use_on_entity(armadillo)
+    // It may bounce out of the player's reach.
+    stage.wait(who, "the scute") { player => player.dropped(gamedata.item.ARMADILLO_SCUTE, known) == 1 }?
+    stage.wait(who, "a brush with 16 more marks") { player => player.pocket(HAND) is .Some(it) && it.damage == 17 }?
+    stage.players[who].command("kill @e[tag=brushed,distance=0..9]")
+}
+
+priv fn Player.hides(player: Player, pos: world.BlockPos, item: str) -> bool {
+    player.data_of(pos) is .Some(data) && data.get("item") is .Some(inside) && text_of(inside, "id") == item
+}
+
+priv fn Player.brushed_side(player: Player, pos: world.BlockPos) -> Option<i64> {
+    if player.data_of(pos) is .Some(data) && data.get("hit_direction") is .Some(.Whole { value }) { .Some(value) } else { .None }
+}
+
+priv fn Player.names_loot(player: Player, pos: world.BlockPos) -> bool {
+    player.data_of(pos) is .Some(data) && data.get("LootTable") is .Some(_)
+}
+
+/// Others hear a horn and see a player look through a spyglass, whose own client does both by itself.
+priv fn horns_and_spyglasses(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let guest = stage.join("listener")?
+    let body = stage.players[who].entity
+    stage.clear(who)?
+    stage.players[who].select(0)
+    stage.players[who].command("tp ${stage.players[guest].name} @s")
+    stage.wait(guest, "the operator") { player => player.entity(body) is .Some(_) }?
+    stage.players[who].command("item replace entity @s weapon with goat_horn[instrument=feel_goat_horn]")
+    stage.wait(who, "the horn") { player => player.pocket(HAND) is .Some(it) && it.item == gamedata.item.GOAT_HORN }?
+    stage.players[who].use_towards(0.0, 0.0)
+    stage.wait(guest, "the horn") { player => player.times_heard(gamedata.sound.ITEM_GOAT_HORN_SOUND_3) == 1 }?
+    stage.wait(guest, "a raised horn") { player => player.raises_hand(body) }?
+    stage.players[who].release()
+    stage.wait(guest, "a lowered horn") { player => !player.raises_hand(body) }?
+    // Seven seconds have to pass first.
+    stage.players[who].use_towards(0.0, 0.0)
+    stage.settle(500)?
+    expect(stage.players[guest].times_heard(gamedata.sound.ITEM_GOAT_HORN_SOUND_3) == 1, "the horn sounded again at once")?
+    expect(stage.players[who].times_heard(gamedata.sound.ITEM_GOAT_HORN_SOUND_3) == 0, "the player hears their horn twice")?
+
+    stage.players[who].command("item replace entity @s weapon with spyglass")
+    stage.wait(who, "the spyglass") { player => player.pocket(HAND) is .Some(it) && it.item == gamedata.item.SPYGLASS }?
+    stage.players[who].use_towards(0.0, 0.0)
+    stage.wait(guest, "the spyglass") { player => player.times_heard(gamedata.sound.ITEM_SPYGLASS_USE) == 1 }?
+    stage.wait(guest, "a raised spyglass") { player => player.raises_hand(body) }?
+    stage.settle(300)?
+    expect(stage.players[guest].times_heard(gamedata.sound.ITEM_SPYGLASS_STOP_USING) == 0, "the spyglass went down by itself")?
+    stage.players[who].release()
+    stage.wait(guest, "the end of it") { player => player.times_heard(gamedata.sound.ITEM_SPYGLASS_STOP_USING) == 1 }?
+    expect(stage.players[who].times_heard(gamedata.sound.ITEM_SPYGLASS_USE) == 0, "the player hears their spyglass twice")?
+    stage.clear(who)?
+}
+
+pub fn Player.times_heard(player: Player, sound: u16) -> u64 { player.sounds.count { each => each == sound } }
+
+priv fn Player.raises_hand(player: Player, entity: i32) -> bool {
+    player.entity(entity) is .Some(it) && it.look(8) is .Some(flags) && flags & 1 == 1
+}
+
+/// A compass points to the lodestone that it touched, until that is gone.
+priv fn lodestones(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let before = stage.make_peace(who)?
+    let outcome = try stage.tie_compasses(who)
+    stage.finish(who, before, outcome)?
+}
+
+priv fn Stage.tie_compasses(mut stage: Stage, who: u64) needs { Outside } fails { Trouble } {
+    let ground = stage.workshop(who)?
+    stage.clear(who)?
+    let place = "setblock ${ground.x} ${ground.y} ${ground.z}"
+    stage.players[who].command("$place lodestone")
+    stage.wait(who, "the lodestone") { player => player.sees(gamedata.state.LODESTONE, ground) }?
+    stage.players[who].hold(gamedata.item.COMPASS)
+    stage.settle(200)?
+    // In creative mode, the plain compass stays and a tied one joins it.
+    let _ = stage.players[who].place_on(ground)
+    stage.wait(who, "a second compass that is tied") { player => player.is_tied(HAND + 1, .Some(ground)) }?
+    expect(stage.players[who].times_heard(gamedata.sound.ITEM_LODESTONE_COMPASS_LOCK) == 1, "the lock was not heard")?
+    stage.players[who].command("gamemode survival")
+    stage.wait(who, "survival mode") { player => player.mode == 0 }?
+    let _ = stage.players[who].place_on(ground)
+    stage.wait(who, "the compass in the hand to be tied") { player => player.is_tied(HAND, .Some(ground)) }?
+    stage.players[who].command("$place stone")
+    stage.wait(who, "both to lose their way") { player => player.is_tied(HAND, .None) && player.is_tied(HAND + 1, .None) }?
+}
+
+priv fn Player.is_tied(player: Player, slot: u64, to: Option<world.BlockPos>) -> bool {
+    player.pocket(slot) is .Some(it) && it.item == gamedata.item.COMPASS && it.tie is .Some(tie) && tie.lodestone == to
+}
+
+/// A debug stick goes through the properties of a block and changes the one that is chosen.
+priv fn debug_sticks(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let ground = stage.workshop(who)?
+    stage.clear(who)?
+    let place = "setblock ${ground.x} ${ground.y} ${ground.z}"
+    stage.players[who].command("$place oak_stairs[facing=west]")
+    stage.wait(who, "the stairs") { player => player.property(ground, "facing") == "west" }?
+    stage.players[who].hold(gamedata.item.DEBUG_STICK)
+    stage.settle(200)?
+    let _ = stage.players[who].place_on(ground)
+    stage.wait(who, "the first property to change") { player => player.heard("debug_stick.update facing east") == 1 }?
+    stage.wait(who, "stairs to the east") { player => player.property(ground, "facing") == "east" }?
+    for choice in ["facing east", "half bottom", "shape straight", "waterlogged false", "facing east", "half bottom"] {
+        let before = stage.players[who].chat.len()
+        let _ = stage.players[who].dig(ground)
+        stage.wait(who, "the choice of $choice") { player =>
+            player.chat.len() > before && player.chat[player.chat.len() - 1].text.contains("debug_stick.select $choice")
+        }?
+    }
+    // Creative clients send it back when they move the stick.
+    stage.wait(who, "a stick that remembers") { player =>
+        player.pocket(HAND) is .Some(stick) && stick.stairs_choice == .Some("half")
+    }?
+    let _ = stage.players[who].place_on(ground)
+    stage.wait(who, "stairs upside down") { player => player.property(ground, "half") == "top" }?
+    stage.players[who].command("$place stone")
+    stage.wait(who, "the stone") { player => player.sees(gamedata.state.STONE, ground) }?
+    let _ = stage.players[who].dig(ground)
+    stage.wait(who, "nothing to choose") { player => player.heard("debug_stick.empty minecraft:stone") == 1 }?
+    stage.settle(200)?
+    expect(stage.players[who].sees(gamedata.state.STONE, ground), "the stick broke the stone")?
+    stage.clear(who)?
+}
+
+/// The number of the event that shows how a charge hits.
+priv const CHARGE_HITS: i8 = 2
+
+/// A spear stabs everyone in a row, Lunge carries its owner along, and a charge hurts by its speed.
+priv fn spears(mut stage: Stage) needs { Outside } fails { Trouble } {
+    let who = stage.join_as(OPERATOR)?
+    let me = stage.players[who].entity
+    let ground = stage.workshop(who)?
+    stage.players[who].select(0)
+    stage.clear(who)?
+    stage.fill(who, ground, (-1, 0, -1), (10, 0, 1), "stone")
+    stage.fill(who, ground, (-1, 1, -1), (10, 4, 1), "air")
+    stage.players[who].command("item replace entity @s weapon with iron_spear")
+    stage.walk(who, over(ground, 1.0), 0.4, true)?
+    let row: Vec<i32> = []
+    for dx in [3i32, 4, 9] { row.push(stage.sentry(who, world.BlockPos { x: ground.x + dx, y: ground.y + 1, ..ground })?) }
+    stage.players[who].look(-90.0, 0.0)
+    // It takes a second to recover.
+    stage.settle(1200)?
+    stage.players[who].stab()
+    for victim in [row[0], row[1]] {
+        stage.wait(who, "a stab at $victim") { player => player.hits_on(victim, "spear", me) == 1 }?
+    }
+    expect(stage.players[who].hits_on(row[2], "spear", me) == 0, "the spear is too long")?
+    stage.wait(who, "the sound of the hit") { player => player.times_heard(gamedata.sound.ITEM_SPEAR_HIT) == 1 }?
+    stage.settle(100)?
+    expect(stage.players[who].times_heard(gamedata.sound.ITEM_SPEAR_ATTACK) == 0, "the server repeats the player's own stab")?
+    stage.players[who].command("execute as @e[tag=sentry,distance=..32] run data get entity @s Health")
+    stage.wait(who, "two sentries that lost 3 health") { player => player.heard("17.0f") == 2 && player.heard("20.0f") == 1 }?
+
+    stage.players[who].command("item replace entity @s weapon with iron_spear[enchantments={lunge:1}]")
+    stage.settle(1200)?
+    stage.players[who].pushes.clear()
+    stage.players[who].stab()
+    stage.wait(who, "Lunge") { player => !player.pushes.is_empty() }?
+    // Nothing pulls down who flies.
+    let push = stage.players[who].pushes[0]
+    expect(is_near(push, world.Vec3 { x: 0.458, y: 0.0, z: 0.0 }, 0.001), "Lunge pushes by $push")?
+    stage.wait(who, "the sound of it") { player => player.times_heard(gamedata.sound.ITEM_SPEAR_LUNGE_1) == 1 }?
+
+    // The last one stands 9 blocks away.
+    let last = row[2]
+    stage.players[who].use_towards(-90.0, 0.0)
+    stage.settle(900)?
+    expect(stage.players[who].hits_on(last, "spear", me) == 0, "a spear hurts at rest")?
+    stage.walk(who, over(world.BlockPos { x: ground.x + 5, ..ground }, 1.0), 0.4, true)?
+    stage.wait(who, "the charge to hit") { player => player.hits_on(last, "spear", me) == 1 }?
+    stage.wait(who, "the sign of it") { player => player.happened.contains((me, CHARGE_HITS)) }?
+    stage.players[who].release()
+    stage.players[who].command("execute as @e[tag=sentry,distance=..32] run data get entity @s Health")
+    stage.wait(who, "a sentry that lost 8 health") { player => player.heard("12.0f") == 1 }?
+    stage.players[who].command("kill @e[tag=sentry,distance=..32]")
+    stage.clean_up(who)?
+}
+
+/// Puts a villager in a place who does not move.
+pub fn Stage.sentry(mut stage: Stage, who: u64, pos: world.BlockPos) -> i32 needs { Outside } fails { Trouble } {
+    let known = stage.players[who].entity_ids()
+    let at = over(pos, 0.0)
+    stage.players[who].command("summon villager ${at.x} ${pos.y} ${at.z} {NoAI:1b,Tags:[sentry]}")
+    stage.find(who, "a sentry") { player => player.newcomer(gamedata.entity.VILLAGER, known) }?.id
+}

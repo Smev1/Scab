@@ -1,0 +1,368 @@
+/// Chunks and block changes.
+namespace protocol
+
+/// Sends a whole chunk. This is the most expensive packet by far, so build it once for all players
+/// who need it, away from the game loop. `block_data` is what clients have to know of some blocks besides
+/// their states, such as the text of signs, as compounds. `added_biomes` is how many the client knows besides the game's.
+pub fn Packets.chunk(
+    mut out: Packets,
+    chunk: world.Chunk,
+    heights: world.Heightmaps,
+    light: world.ChunkLight,
+    block_data: Map<world.BlockPos, nbt.Tag>,
+    added_biomes: u64 = 0,
+) {
+    begin(mut out, id.PlayClientbound.LevelChunkWithLight.index())
+    out.body.push_u32_be(chunk.pos.x.to_u32())
+    out.body.push_u32_be(chunk.pos.z.to_u32())
+    push_heightmaps(mut out.body, heights)
+    let cells: Vec<u8> = []
+    let holders: Vec<u8> = []
+    let holder_count = 0u64
+    let bottom = chunk.height.min_section * 16
+    for section in chunk.sections() {
+        let blocks = section.blocks().to_palette()
+        push_section(mut cells, section, blocks, added_biomes)
+        holder_count += push_block_entities(
+            mut holders, world.BlockPos { x: chunk.pos.x * 16, y: bottom, z: chunk.pos.z * 16 }, blocks, block_data
+        )
+        bottom += 16
+    }
+    push_length(mut out.body, cells.len())
+    out.body.push_bytes(cells)
+    push_length(mut out.body, holder_count)
+    out.body.push_bytes(holders)
+    push_light(mut out.body, light)
+    end(mut out)
+}
+
+/// Replaces all biomes of a chunk that the client has.
+pub fn Packets.chunk_biomes(mut out: Packets, chunk: world.Chunk, added_biomes: u64 = 0) {
+    begin(mut out, id.PlayClientbound.ChunksBiomes.index())
+    // The packet has room for several chunks.
+    push_length(mut out.body, 1)
+    push_chunk_pos(mut out.body, chunk.pos)
+    let cells: Vec<u8> = []
+    for section in chunk.sections() { push_biomes(mut cells, section, added_biomes) }
+    push_length(mut out.body, cells.len())
+    out.body.push_bytes(cells)
+    end(mut out)
+}
+
+priv fn push_biomes(mut out: Vec<u8>, section: world.Section, added: u64) {
+    push_cells(mut out, section.biomes().to_palette(), 1, world.bits_for(gamedata.registry.BIOME.len().to_u64() + added))
+}
+
+/// One 64-bit number with x in its low half.
+priv fn push_chunk_pos(mut out: Vec<u8>, pos: world.ChunkPos) {
+    out.push_u32_be(pos.z.to_u32())
+    out.push_u32_be(pos.x.to_u32())
+}
+
+/// Tells the client to drop a chunk that is out of view.
+pub fn Packets.forget_chunk(mut out: Packets, pos: world.ChunkPos) {
+    begin(mut out, id.PlayClientbound.ForgetLevelChunk.index())
+    push_chunk_pos(mut out.body, pos)
+    end(mut out)
+}
+
+/// The chunk that the client keeps loaded chunks around.
+pub fn Packets.view_center(mut out: Packets, pos: world.ChunkPos) {
+    begin(mut out, id.PlayClientbound.SetChunkCacheCenter.index())
+    push_var(mut out.body, pos.x.to_u32())
+    push_var(mut out.body, pos.z.to_u32())
+    end(mut out)
+}
+
+pub fn Packets.view_distance(mut out: Packets, chunks: u32) {
+    begin(mut out, id.PlayClientbound.SetChunkCacheRadius.index())
+    push_var(mut out.body, chunks)
+    end(mut out)
+}
+
+/// Put this before a group of chunks and `chunk_batch_finished` after it. The client answers with
+/// how fast it can take more.
+pub fn Packets.chunk_batch_start(mut out: Packets) {
+    begin(mut out, id.PlayClientbound.ChunkBatchStart.index())
+    end(mut out)
+}
+
+pub fn Packets.chunk_batch_finished(mut out: Packets, chunks: u32) {
+    begin(mut out, id.PlayClientbound.ChunkBatchFinished.index())
+    push_var(mut out.body, chunks)
+    end(mut out)
+}
+
+pub fn Packets.block_update(mut out: Packets, pos: world.BlockPos, state: world.BlockState) {
+    begin(mut out, id.PlayClientbound.BlockUpdate.index())
+    push_block_pos(mut out.body, pos)
+    push_var(mut out.body, state.id.to_u32())
+    end(mut out)
+}
+
+/// What clients have to know of a block besides its state, such as the text of a sign. `kind` is the id in
+/// `minecraft:block_entity_type`.
+pub fn Packets.block_data(mut out: Packets, pos: world.BlockPos, kind: u16, move data: nbt.Compound) {
+    begin(mut out, id.PlayClientbound.BlockEntityData.index())
+    push_block_pos(mut out.body, pos)
+    push_var(mut out.body, kind.to_u32())
+    push_tag(mut out.body, .Compound(data))
+    end(mut out)
+}
+
+/// Has the player write on one side of a sign. The client answers with `WriteSign`.
+pub fn Packets.open_sign_editor(mut out: Packets, pos: world.BlockPos, front: bool) {
+    begin(mut out, id.PlayClientbound.OpenSignEditor.index())
+    push_block_pos(mut out.body, pos)
+    push_var(mut out.body, if front { 1 } else { 0 })
+    end(mut out)
+}
+
+/// Shows the pages of the book in a player's hand.
+pub fn Packets.open_book(mut out: Packets, hand: Hand) {
+    begin(mut out, id.PlayClientbound.OpenBook.index())
+    push_var(mut out.body, if hand is .Main { 0 } else { 1 })
+    end(mut out)
+}
+
+/// Settles the client's own guesses for every block change it numbered up to `sequence`. Send the
+/// real blocks first.
+pub fn Packets.block_changed_ack(mut out: Packets, sequence: u32) {
+    begin(mut out, id.PlayClientbound.BlockChangedAck.index())
+    push_var(mut out.body, sequence)
+    end(mut out)
+}
+
+/// The sound and particles of a block that someone broke.
+pub fn Packets.block_break_effect(mut out: Packets, pos: world.BlockPos, state: world.BlockState) {
+    out.level_event(2001, pos, state.id.to_i32())
+}
+
+/// Replaces several blocks of one section, 16 blocks a side.
+pub fn Packets.section_update(mut out: Packets, blocks: [(world.BlockPos, world.BlockState)])
+    requires blocks.len() > 0
+{
+    begin(mut out, id.PlayClientbound.SectionBlocksUpdate.index())
+    let (first, _) = blocks[0]
+    let x = (first.x >> 4).to_u32().to_u64() & 0x3F_FFFF
+    let y = (first.y >> 4).to_u32().to_u64() & 0xF_FFFF
+    let z = (first.z >> 4).to_u32().to_u64() & 0x3F_FFFF
+    out.body.push_u64_be(x << 42 | z << 20 | y)
+    push_length(mut out.body, blocks.len())
+    for (pos, state) in blocks {
+        let cell = ((pos.x & 15) << 8 | (pos.z & 15) << 4 | (pos.y & 15)).to_u32()
+        // Fits a VarInt, which reads the same as the VarLong that clients expect.
+        push_var(mut out.body, state.id.to_u32() << 12 | cell)
+    }
+    end(mut out)
+}
+
+/// Plays one of the numbered sounds or particles that clients know.
+pub fn Packets.level_event(
+    mut out: Packets, event: i32, pos: world.BlockPos, data: i32, is_global: bool = false,
+) {
+    begin(mut out, id.PlayClientbound.LevelEvent.index())
+    out.body.push_u32_be(event.to_u32())
+    push_block_pos(mut out.body, pos)
+    out.body.push_u32_be(data.to_u32())
+    push_bool(mut out.body, is_global)
+    end(mut out)
+}
+
+/// The sound of potions that are ready.
+pub fn Packets.potions_brewed(mut out: Packets, pos: world.BlockPos) {
+    out.level_event(1035, pos, 0)
+}
+
+/// The sound of a bat that lets go of the ceiling.
+pub fn Packets.bat_takes_off(mut out: Packets, pos: world.BlockPos) {
+    out.level_event(1025, pos, 0)
+}
+
+/// The sound of an anvil that someone used, or that broke from it.
+pub fn Packets.anvil_used(mut out: Packets, pos: world.BlockPos, broke: bool) {
+    out.level_event(if broke { 1029 } else { 1030 }, pos, 0)
+}
+
+/// Something that a block does which is not in its state. What the two numbers mean depends on the
+/// block.
+pub fn Packets.block_event(
+    mut out: Packets, pos: world.BlockPos, kind: u8, value: u8, block: gamedata.Block,
+) {
+    begin(mut out, id.PlayClientbound.BlockEvent.index())
+    push_block_pos(mut out.body, pos)
+    out.body.push(kind)
+    out.body.push(value)
+    push_var(mut out.body, block.id.to_u32())
+    end(mut out)
+}
+
+priv fn push_block_pos(mut out: Vec<u8>, pos: world.BlockPos) {
+    let x = pos.x.to_u32().to_u64() & 0x3FF_FFFF
+    let y = pos.y.to_u32().to_u64() & 0xFFF
+    let z = pos.z.to_u32().to_u64() & 0x3FF_FFFF
+    out.push_u64_be(x << 38 | z << 12 | y)
+}
+
+/// Lists the blocks with a block entity. Clients draw no chest that is not in this list. Answers how
+/// many there are.
+priv fn push_block_entities(
+    mut out: Vec<u8>, corner: world.BlockPos, blocks: world.Palette, block_data: Map<world.BlockPos, nbt.Tag>,
+) -> u64 {
+    let kinds: Vec<Option<u16>> = [
+        gamedata.block_of(world.BlockState { id }).block_entity() for id in blocks.palette
+    ]
+    if !kinds.any({ kind => kind is .Some(_) }) { return 0 }
+    let count = 0u64
+    for i in 0..blocks.indexes.len() {
+        let .Some(kind) = kinds[blocks.indexes[i].to_u64()] else { continue }
+        // Cells go by x, then z, then y; the packet wants x before z in one byte.
+        let x = i & 15
+        let z = i >> 4 & 15
+        out.push((x << 4 | z).to_u8())
+        let y = corner.y + (i >> 8).to_i32()
+        out.push_u16_be(y.to_i16().to_u16())
+        push_var(mut out, kind.to_u32())
+        let pos = world.BlockPos { x: corner.x + x.to_i32(), y, z: corner.z + z.to_i32() }
+        if !block_data.is_empty() && block_data.get_view(pos) is .Some(data) { push_tag(mut out, data) } else {
+            // What the block looks like without any.
+            let nothing: u8 = 0
+            out.push(nothing)
+        }
+        count += 1
+    }
+    count
+}
+
+priv fn push_section(mut out: Vec<u8>, section: world.Section, blocks: world.Palette, added_biomes: u64) {
+    let fluid: Vec<bool> = [
+        gamedata.facts(world.BlockState { id }).fluid != 0 for id in blocks.palette
+    ]
+    let fluids: u32 = 0
+    if fluid.contains(true) {
+        for slot in blocks.indexes { if fluid[slot.to_u64()] { fluids += 1 } }
+    }
+    out.push_u16_be(section.solid_count().to_u16())
+    out.push_u16_be(fluids.to_u16())
+    // Clients accept no block palette of 1 to 3 bits.
+    push_cells(mut out, blocks, 4, world.bits_for(state_count()))
+    push_biomes(mut out, section, added_biomes)
+}
+
+/// How many block states there are: ids run without gaps to the end of the last block's.
+priv fn state_count() -> u64 {
+    let last = gamedata.Block { id: gamedata.registry.BLOCK.len() - 1 }
+    last.first_state().id.to_u64() + last.state_count().to_u64()
+}
+
+/// Writes a cube of ids, with a palette unless it has more than 256 different ones. Then each
+/// cell takes `global_bits`.
+priv fn push_cells(mut out: Vec<u8>, cells: world.Palette, min_bits: u64, global_bits: u64) {
+    let kinds = cells.palette.len()
+    if kinds == 1 {
+        out.push(0)
+        push_var(mut out, cells.palette[0].to_u32())
+        return
+    }
+    let bits = std.num.max(world.bits_for(kinds), min_bits)
+    if bits > 8 {
+        out.push(global_bits.to_u8())
+        let ids: Vec<u16> = [cells.palette[slot.to_u64()] for slot in cells.indexes]
+        push_packed(mut out, ids, global_bits)
+        return
+    }
+    out.push(bits.to_u8())
+    push_length(mut out, kinds)
+    for id in cells.palette { push_var(mut out, id.to_u32()) }
+    push_packed(mut out, cells.indexes, bits)
+}
+
+/// Packs values without a length, which the receiver works out from `bits`.
+priv fn push_packed(mut out: Vec<u8>, values: [u16], bits: u64) {
+    for word in world.pack_bits(values, bits) { out.push_u64_be(word.to_u64()) }
+}
+
+priv fn push_heightmaps(mut out: Vec<u8>, heights: world.Heightmaps) {
+    // The kinds that clients use, by their number in the protocol and in vanilla's order.
+    push_length(mut out, 3)
+    push_heightmap(mut out, 4, heights.packed(.MotionBlocking))
+    push_heightmap(mut out, 1, heights.packed(.WorldSurface))
+    push_heightmap(mut out, 5, heights.packed(.MotionBlockingNoLeaves))
+}
+
+priv fn push_heightmap(mut out: Vec<u8>, kind: u32, words: [i64]) {
+    push_var(mut out, kind)
+    push_length(mut out, words.len)
+    for word in words { out.push_u64_be(word.to_u64()) }
+}
+
+priv fn push_light(mut out: Vec<u8>, light: world.ChunkLight) {
+    // Clients assume full skylight above the highest section they get, so of the open sky over the
+    // ground, one section is enough.
+    let count = light.sky().len
+    while count > 1 && is_open_sky(light, count - 1) && is_open_sky(light, count - 2) { count -= 1 }
+    let all = (1u64 << count) - 1
+    push_light_sections(mut out, light, all, all)
+}
+
+/// Sends new light for some sections of a chunk that the client has: a bit for each, the lowest first.
+/// Clients work out light themselves when a block changes, but not where they lack a neighbor of the
+/// chunk.
+pub fn Packets.light(mut out: Packets, pos: world.ChunkPos, light: world.ChunkLight, sky: u64, block: u64) {
+    begin(mut out, id.PlayClientbound.LightUpdate.index())
+    push_var(mut out.body, pos.x.to_u32())
+    push_var(mut out.body, pos.z.to_u32())
+    push_light_sections(mut out.body, light, sky, block)
+    end(mut out)
+}
+
+priv fn push_light_sections(mut out: Vec<u8>, light: world.ChunkLight, sky: u64, block: u64) {
+    push_light_mask(mut out, light.sky(), sky, true)
+    push_light_mask(mut out, light.block(), block, true)
+    push_light_mask(mut out, light.sky(), sky, false)
+    push_light_mask(mut out, light.block(), block, false)
+    push_light_levels(mut out, light.sky(), sky)
+    push_light_levels(mut out, light.block(), block)
+}
+
+priv fn is_open_sky(light: world.ChunkLight, section: u64) -> bool {
+    light.sky()[section].uniform_level() == .Some(15) && is_dark(light.block()[section])
+}
+
+priv fn is_dark(cells: world.LightCells) -> bool { cells.uniform_level() == .Some(0) }
+
+/// A bit for each of the `wanted` sections that has light, or for each that has none, as bytes from the low end up.
+priv fn push_light_mask(mut out: Vec<u8>, sections: [world.LightCells], wanted: u64, lit: bool) {
+    let mask: u64 = 0
+    for i in 0..sections.len {
+        if wanted >> i & 1 == 1 && is_dark(sections[i]) != lit { mask |= 1u64 << i }
+    }
+    let bytes: Vec<u8> = []
+    while mask != 0 {
+        bytes.push((mask & 0xFF).to_u8())
+        mask >>= 8
+    }
+    push_length(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+priv fn push_light_levels(mut out: Vec<u8>, sections: [world.LightCells], wanted: u64) {
+    let count: u64 = 0
+    for i in 0..sections.len { if wanted >> i & 1 == 1 && !is_dark(sections[i]) { count += 1 } }
+    push_length(mut out, count)
+    for i in 0..sections.len {
+        if wanted >> i & 1 == 0 || is_dark(sections[i]) { continue }
+        push_length(mut out, world.LIGHT_BYTES)
+        sections[i].write_packed(mut out)
+    }
+}
+
+/// Shows how far someone has come with breaking a block: `stage` 0 to 9, or `.None` for a
+/// whole block. The client keeps one block for each entity.
+pub fn Packets.block_cracks(mut out: Packets, entity: u32, pos: world.BlockPos, stage: Option<u8>) {
+    begin(mut out, id.PlayClientbound.BlockDestruction.index())
+    push_var(mut out.body, entity)
+    push_block_pos(mut out.body, pos)
+    out.body.push(stage ?? 0xFF)
+    end(mut out)
+}

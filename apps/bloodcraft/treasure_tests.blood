@@ -1,0 +1,379 @@
+/// Maps in chests, with made-up answers of the worker that looks for the structures.
+namespace bloodcraft
+
+priv const SHIPWRECK: str = "minecraft:chests/shipwreck_map"
+priv const TREASURE_SPOT: world.BlockPos = world.BlockPos { x: 905, y: 0, z: -295 }
+
+/// A game in a world with structures, and a chest with the loot table of a shipwreck.
+priv fn shipwreck() -> Game {
+    let game = beside(gamedata.state.CHEST)
+    game.structures.names.push("minecraft:buried_treasure")
+    game.structures.tags.insert("minecraft:on_treasure_maps", ["minecraft:buried_treasure"])
+    let chest = saved_block("minecraft:chest", [])
+    chest.insert("LootTable", .String(SHIPWRECK))
+    load(mut game, [.Compound(chest)])
+    game
+}
+
+/// One tick, but without the work of the workers.
+priv fn plays(mut game: Game, move messages: Vec<ToGame>) { game.tick(move messages, game.age * 50) }
+
+/// The searches that went to the workers since the last time.
+priv fn hunts(mut game: Game) -> Vec<MapHunt> {
+    let found: Vec<MapHunt> = []
+    for order in move std.mem.replace(mut game.work, []) { if move order.job is .DrawMaps { hunt } { found.push(move hunt) } }
+    found
+}
+
+priv fn answers_hunt(mut game: Game, hunt: MapHunt, place: Option<world.BlockPos>) {
+    let answer = MapsFound { ticket: hunt.ticket, found: [.None], claimed: [] }
+    if place is .Some(spot) {
+        answer.found = [.Some(FoundMap { place: spot, chart: maps.Chart.around(spot.x, spot.z, 1, OVERWORLD), leads_to: terrain.StructureId { name: "minecraft:buried_treasure", chunk: spot.chunk() } })]
+        answer.claimed.push(terrain.StructureId { name: "minecraft:buried_treasure", chunk: spot.chunk() })
+    }
+    game.install_chunk(ChunkAnswer { dimension: .Overworld, result: .MapsDrawn { answer } })
+}
+
+priv fn treasure_map_in(slots: [Option<items.ItemStack>]) -> Option<items.ItemStack> {
+    for slot in slots { if slot is .Some(stack) && stack.item == gamedata.item.BURIED_TREASURE_MAP { return .Some(stack.clone()) } }
+    .None
+}
+
+test "a chest opens once its map leads somewhere" {
+    let game = shipwreck()
+    plays(mut game, [uses(2, TARGET)])
+    assert game.players[0].window.number == 0
+    let asked = hunts(mut game)
+    assert asked.len() == 1 && asked[0].origin == TARGET && asked[0].wishes[0].names == ["minecraft:buried_treasure"]
+    assert asked[0].wishes[0].zoom == 1 && !asked[0].wishes[0].skips_known
+    // Another player wants to see it too, but one search will do.
+    plays(mut game, [uses(3, TARGET)])
+    assert hunts(mut game).is_empty() && game.players[1].window.number == 0
+
+    answers_hunt(mut game, asked[0], .Some(TREASURE_SPOT))
+    for i in 0..2 { assert game.players[i].window.source == .Block(TARGET) }
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(TARGET) else { assert false; return }
+    assert !storage.rest.contains("LootTable")
+    let .Some(map) = treasure_map_in(storage.slots) else { assert false; return }
+    assert map_number(map) == .Some(0) && game.atlas.count == 1
+    let .Some(.MapMarks(marks)) = map.components.get_view(gamedata.component.MAP_DECORATIONS) else { assert false; return }
+    assert marks.len() == 1 && marks[0].key == "+" && marks[0].x == 905.0 && marks[0].z == -295.0 && marks[0].turn == 180.0
+    assert gamedata.registry.MAP_DECORATION_TYPE.entry_name(marks[0].kind) == "minecraft:red_x"
+}
+
+test "a map that leads nowhere is not in the chest" {
+    let game = shipwreck()
+    plays(mut game, [uses(2, TARGET)])
+    answers_hunt(mut game, hunts(mut game)[0], .None)
+    assert game.players[0].window.source == .Block(TARGET)
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(TARGET) else { assert false; return }
+    assert treasure_map_in(storage.slots) is .None && storage.slots.any({ slot => slot is .Some(_) })
+
+    // Without Mojang's files there are no structures, and nobody has to wait.
+    let plain = shipwreck()
+    plain.structures = StructureNames {}
+    plays(mut plain, [uses(2, TARGET)])
+    assert plain.players[0].window.source == .Block(TARGET) && hunts(mut plain).is_empty()
+}
+
+test "a chest that breaks too early drops its items with the map" {
+    let game = shipwreck()
+    plays(mut game, [uses(2, TARGET)])
+    let asked = hunts(mut game)
+    let _ = game.change_block(TARGET, world.AIR)
+    assert lying(game).is_empty()
+    answers_hunt(mut game, asked[0], .Some(TREASURE_SPOT))
+    assert lying(game).any({ drop => drop == (gamedata.item.BURIED_TREASURE_MAP, 1u8) }) && lying(game).len() > 1
+    assert game.players[0].window.number == 0
+
+    // Nor does it have to be opened first.
+    let other = shipwreck()
+    let _ = other.change_block(TARGET, world.AIR)
+    answers_hunt(mut other, hunts(mut other)[0], .Some(TREASURE_SPOT))
+    assert !lying(other).is_empty()
+}
+
+test "maps are looked for one after the other, and remember what others found" {
+    let game = shipwreck()
+    let saved = nbt.Compound.new()
+    saved.push("id", .String("minecraft:chest_minecart"))
+    saved.push("Pos", .List([.Double(2.5), .Double(-60.0), .Double(2.5)]))
+    saved.push("LootTable", .String(SHIPWRECK))
+    let cart = game.wake_entity(saved) ?? 0
+    game.open_cargo(0, game.entities.find(cart) ?? 0)
+    plays(mut game, [uses(2, TARGET)])
+    let first = hunts(mut game)
+    assert first.len() == 1 && first[0].known.is_empty()
+    answers_hunt(mut game, first[0], .Some(TREASURE_SPOT))
+    assert game.players[0].window.source == .Vehicle(cart)
+    let second = hunts(mut game)
+    assert second.len() == 1 && second[0].known.len() == 1
+    // An answer that nobody waits for changes nothing.
+    answers_hunt(mut game, first[0], .Some(TREASURE_SPOT))
+    assert game.atlas.count == 1
+    let known = load_known(save_known(game.treasures.known))
+    assert known.len() == 1 && known.contains(terrain.StructureId { name: "minecraft:buried_treasure", chunk: TREASURE_SPOT.chunk() })
+}
+
+test "hoppers wait too, so that they take no room from the loot" {
+    let game = shipwreck()
+    let hopper = TARGET.neighbor(.Up)
+    let _ = game.change_block(hopper, gamedata.state.HOPPER)
+    puts(mut game, hopper, 0, gamedata.item.STONE, 2)
+    let asked: Vec<MapHunt> = []
+    for _ in 0..20 {
+        plays(mut game, [])
+        for hunt in move hunts(mut game) { asked.push(move hunt) }
+    }
+    assert asked.len() == 1 && stored(game, hopper, 0) == holding(gamedata.item.STONE, 2)
+    answers_hunt(mut game, asked[0], .Some(TREASURE_SPOT))
+    for _ in 0..20 { plays(mut game, []) }
+    assert stored(game, hopper, 0) is .None
+}
+
+/// The shipwreck, with a pack in which the chest and stone give two maps, each with a name.
+priv fn with_treasure_pack() -> Game {
+    let game = shipwreck()
+    let draw = "{\"type\":\"exploration_map\",\"destination\":\"#on_treasure_maps\",\"decoration\":\"red_x\",\"zoom\":1}"
+    let keep = "{\"type\":\"filtered\",\"item_filter\":{\"predicates\":{\"map_id\":{}}},\"on_fail\":{\"type\":\"discard\"}}"
+    let table = "{\"pools\":[{\"rolls\":2,\"entries\":[{\"type\":\"item\",\"name\":\"filled_map\",\"modifier\":[$draw,$keep]}]}]}"
+    let problems: Vec<str> = []
+    let pack = Pack { name: "file/test", files: [
+        ("data/minecraft/loot_table/chests/shipwreck_map.json", table.clone()), ("data/minecraft/loot_table/blocks/stone.json", table)
+        ("data/t/item_modifier/way.json", draw.clone()), ("data/t/item_modifier/two.json", "[{\"type\":\"set_count\",\"count\":2},$draw]")
+        ("data/t/item_modifier/while_stone.json", "{\"type\":\"set_item\",\"item\":\"dirt\",\"condition\":{\"type\":\"entity_properties\",\"entity\":\"this\",\"predicate\":{\"equipment\":{\"mainhand\":{\"items\":\"stone\"}}}}}")
+    ] }
+    game.runs.library = Library.build([pack], game.commands.tree, mut problems)
+    assert problems.is_empty()
+    game
+}
+
+/// Answers the only search that waits with a place `x` blocks from the middle of the world, or with none.
+priv fn finds(mut game: Game, x: Option<i32>) -> bool {
+    let asked = hunts(mut game)
+    if asked.len() != 1 { return false }
+    answers_hunt(mut game, asked[0], if x is .Some(there) { .Some(world.BlockPos { x: there, y: 0, z: 0 }) } else { .None })
+    true
+}
+
+/// Where the maps in these slots lead.
+priv fn marks_in(slots: [Option<items.ItemStack>]) -> Vec<i32> {
+    let found: Vec<i32> = []
+    for slot in slots {
+        let .Some(stack) = slot else { continue }
+        let .Some(.MapMarks(marks)) = stack.components.get_view(gamedata.component.MAP_DECORATIONS) else { continue }
+        for mark in marks { found.push(mark.x.to_i32()) }
+    }
+    found.sort()
+    found
+}
+
+test "a chest with a pack's table waits for each of its maps" {
+    let game = with_treasure_pack()
+    plays(mut game, [uses(2, TARGET)])
+    assert finds(mut game, .Some(100)) && game.players[0].window.number == 0
+    assert finds(mut game, .Some(200)) && hunts(mut game).is_empty()
+    assert game.players[0].window.source == .Block(TARGET)
+    let .Some(storage) = game.chunks.systems.containers.blocks.get_view(TARGET) else { assert false; return }
+    assert marks_in(storage.slots) == [100, 200] && game.atlas.count == 2
+}
+
+test "blocks drop a pack's maps once they are there" {
+    let game = with_treasure_pack()
+    game.drop_rolled("minecraft:blocks/stone", TARGET, Cause { own: loot.Event { block: .Some(gamedata.state.STONE) } })
+    assert lying(game).is_empty()
+    assert finds(mut game, .Some(100)) && finds(mut game, .None)
+    assert lying(game) == [(gamedata.item.FILLED_MAP, 1u8)]
+}
+
+test "/loot and /item modify wait for maps" {
+    let game = with_treasure_pack()
+    game.players[0].level = 4
+    game.players[0].mode = .Creative
+    game.run_command(0, "loot replace entity @s hotbar.0 loot chests/shipwreck_map")
+    assert finds(mut game, .Some(100)) && marks_in(game.players[0].inventory).is_empty()
+    assert finds(mut game, .Some(200)) && marks_in(game.players[0].inventory) == [100, 200]
+    game.run_command(0, "item modify entity @s hotbar.0 t:way")
+    assert finds(mut game, .Some(300)) && marks_in(game.players[0].inventory) == [200, 300]
+    // The server's own tables have maps too, and leave out those that lead nowhere.
+    game.runs.library = Library.new()
+    game.run_command(0, "loot replace entity @s hotbar.0 2 loot chests/shipwreck_map")
+    assert finds(mut game, .Some(400)) && marks_in(game.players[0].inventory) == [400]
+    game.run_command(0, "loot replace entity @s hotbar.0 2 loot chests/shipwreck_map")
+    assert finds(mut game, .None) && marks_in(game.players[0].inventory).is_empty()
+    assert game.runs.paused.is_empty() && game.treasures.digs.is_empty()
+}
+
+test "/item modify looks at the slots that it changed before" {
+    let game = with_treasure_pack()
+    game.players[0].level = 4
+    for i in 0u64..2 { game.players[0].inventory[menus.HOTBAR_START + i] = holding(gamedata.item.STONE, 1) }
+    game.run_command(0, "item modify entity @s hotbar.* t:while_stone")
+    let held = [slot_item(game, menus.HOTBAR_START + i) for i in 0u64..2]
+    assert held == [.Some(gamedata.item.DIRT), .Some(gamedata.item.STONE)]
+}
+
+test "/item modify undoes what it changed while it waits for a map" {
+    let game = with_treasure_pack()
+    game.players[0].level = 4
+    for i in 0u64..2 { game.players[0].inventory[menus.HOTBAR_START + i] = holding(gamedata.item.STONE, 1) }
+    game.run_command(0, "item modify entity @s hotbar.* t:two")
+    assert finds(mut game, .Some(100)) && marks_in(game.players[0].inventory).is_empty()
+    assert game.players[0].inventory[menus.HOTBAR_START] is .Some(stack) && stack.count == 1
+    // Nor did advancements see any of it.
+    assert !(game.players[0].noticed[menus.HOTBAR_START] is .Some(noticed) && noticed.count == 2)
+    assert finds(mut game, .Some(200)) && marks_in(game.players[0].inventory) == [100, 200]
+    assert game.players[0].inventory[menus.HOTBAR_START] is .Some(after) && after.count == 2
+}
+
+test "/item modify gives a locked stand its armor back while it waits for a map" {
+    let game = with_treasure_pack()
+    game.players[0].level = 4
+    game.run_command(0, "summon armor_stand ~ ~ ~2 {equipment:{chest:{id:'iron_chestplate'},legs:{id:'stone'}},DisabledSlots:8}")
+    let draw = "{type:'exploration_map',destination:'#on_treasure_maps',decoration:'red_x',zoom:1}"
+    let change = "{type:'filtered',item_filter:{items:'iron_chestplate'},on_pass:{type:'discard'},on_fail:$draw}"
+    game.run_command(0, "item modify entity @e[type=armor_stand] armor.* $change")
+    assert has_chestplate(game)
+    assert finds(mut game, .Some(100)) && !has_chestplate(game)
+}
+
+test "/item modify gives a donkey its chest back with all that was in it" {
+    let game = with_treasure_pack()
+    game.players[0].level = 4
+    game.players[0].inventory[menus.HOTBAR_START] = holding(gamedata.item.STONE, 1)
+    game.run_command(0, "summon donkey ~ ~ ~2 {Tame:1b,ChestedHorse:1b,Items:[{Slot:3b,id:'dirt',count:5}]}")
+    assert bagged(game) == 5
+    let draw = "{type:'exploration_map',destination:'#on_treasure_maps',decoration:'red_x',zoom:1}"
+    let change = "{type:'filtered',item_filter:{items:'chest'},on_pass:{type:'discard'},on_fail:$draw}"
+    let both = "[{type:'slot_range',slots:'horse.chest'},{type:'slot_range',source:'this',slots:'hotbar.0'}]"
+    game.run_command(0, "item modify entity @e[type=donkey] $both $change")
+    assert bagged(game) == 5
+    assert finds(mut game, .Some(100)) && bagged(game) == 0
+}
+
+/// How many items are in the bags of all animals.
+priv fn bagged(game: Game) -> u32 {
+    let count: u32 = 0
+    for mob in game.entities.mobs { for slot in mob.bags { if slot is .Some(stack) { count += stack.count.to_u32() } } }
+    count
+}
+
+/// Whether there is an armor stand with one.
+priv fn has_chestplate(game: Game) -> bool {
+    game.entities.list.any({ each => each.what is .Stand(stand) && stand.wears(.Chest) is .Some(_) })
+}
+
+priv fn slot_item(game: Game, slot: u64) -> Option<gamedata.Item> {
+    if game.players[0].inventory[slot] is .Some(stack) { .Some(stack.item) } else { .None }
+}
+
+test "a reward for someone who left falls where they were" {
+    let game = with_treasure_pack()
+    let cause = Cause { origin: .Some(game.players[0].position) }
+    assert game.roll_for("minecraft:blocks/stone", cause, .Hands(game.players[0].entity)).is_empty()
+    plays(mut game, [.Left(ConnectionId { raw: 2 })])
+    assert finds(mut game, .Some(100)) && finds(mut game, .Some(200))
+    assert lying(game).len() == 2 && game.treasures.digs.is_empty()
+}
+
+test "brushing gets nowhere until the maps in the sand are there" {
+    let game = brusher(gamedata.state.SUSPICIOUS_SAND, [("LootTable", .String(SHIPWRECK))])
+    game.structures.names.push("minecraft:buried_treasure")
+    game.structures.tags.insert("minecraft:on_treasure_maps", ["minecraft:buried_treasure"])
+    plays(mut game, [uses(2, SANDY)])
+    for _ in 0..60 { plays(mut game, []) }
+    assert dusted(game) == .Some("0")
+    let asked = hunts(mut game)
+    assert asked.len() == 1
+    answers_hunt(mut game, asked[0], .Some(TREASURE_SPOT))
+    let .Some(data) = game.chunks.systems.containers.data_at(SANDY) else { assert false; return }
+    assert !data.contains("LootTable")
+    let .Some(saved) = data.get_compound_view("item") else { assert false; return }
+    assert items.ItemStack.from_nbt(saved) is .Some(stack) && map_number(stack) == .Some(0)
+    for _ in 0..100 { plays(mut game, []) }
+    assert game.chunks.block(SANDY) == .Some(gamedata.state.SAND)
+}
+
+test "sand that is gone takes along the map that it waited for" {
+    let game = brusher(gamedata.state.SUSPICIOUS_SAND, [("LootTable", .String(SHIPWRECK))])
+    game.structures.names.push("minecraft:buried_treasure")
+    game.structures.tags.insert("minecraft:on_treasure_maps", ["minecraft:buried_treasure"])
+    plays(mut game, [uses(2, SANDY)])
+    for _ in 0..20 { plays(mut game, []) }
+    let _ = game.change_block(SANDY, world.AIR)
+    let _ = game.change_block(SANDY, gamedata.state.SUSPICIOUS_SAND)
+    let other = nbt.Compound.new()
+    other.insert("LootTable", .String("minecraft:archaeology/desert_well"))
+    game.chunks.systems.containers.put_data(SANDY, gamedata.block_entity.BRUSHABLE_BLOCK, other)
+    assert finds(mut game, .Some(100)) && lying(game).is_empty()
+    assert game.chunks.systems.containers.data_at(SANDY) is .Some(data) && !data.contains("item")
+}
+
+/// A cartographer beside Alice, in a world with the structures of these tags.
+priv fn chartroom(level: u32, tags: [str]) -> (Game, u32) {
+    let (game, id) = market("cartographer", level)
+    for tag in tags {
+        game.structures.names.push(tag.clone())
+        game.structures.tags.insert(tag.clone(), [tag.clone()])
+    }
+    (game, id)
+}
+
+test "a cartographer sells the maps that lead somewhere, and customers wait for them" {
+    let monuments = "minecraft:on_ocean_monument_maps"
+    let (game, id) = chartroom(3, [monuments.clone(), "minecraft:on_buried_trial_chambers_maps"])
+    plays(mut game, [touches(id)])
+    assert game.players[0].window.number == 0
+    let asked = hunts(mut game)
+    assert asked.len() == 1 && asked[0].wishes.len() == 2 && asked[0].wishes[0].steps == 100 && asked[0].wishes[0].zoom == 2
+    let nth = asked[0].wishes.find_index({ wish => wish.names[0] == monuments }) ?? 9
+    // Only the monument is near enough.
+    let found: Vec<Option<FoundMap>> = [.None, .None]
+    let spot = world.BlockPos { x: 905, y: 0, z: -295 }
+    let home = terrain.StructureId { name: "minecraft:monument", chunk: spot.chunk() }
+    found[nth] = .Some(FoundMap { place: spot, chart: maps.Chart.around(spot.x, spot.z, 2, OVERWORLD), leads_to: home.clone() })
+    let answer = MapsFound { ticket: asked[0].ticket, found, claimed: [] }
+    game.install_chunk(ChunkAnswer { dimension: .Overworld, result: .MapsDrawn { answer } })
+    assert game.players[0].window.source == .Merchant(id)
+    let offers = offers_of(game, id)
+    assert offers.len() == 2
+    let .Some(sold) = offers.find({ offer => offer.gives.item == gamedata.item.OCEAN_MONUMENT_MAP }) else { assert false; return }
+    assert map_number(sold.gives) == .Some(0) && game.atlas.count == 1 && game.treasures.known.contains(home)
+    let .Some(.MapMarks(marks)) = sold.gives.components.get_view(gamedata.component.MAP_DECORATIONS) else { assert false; return }
+    assert marks.len() == 1 && marks[0].x == 905.0 && marks[0].z == -295.0
+}
+
+test "maps that come late go to what the cartographer turned into, and open no shop" {
+    let (game, id) = chartroom(3, ["minecraft:on_ocean_monument_maps", "minecraft:on_buried_trial_chambers_maps"])
+    game.difficulty = .Hard
+    plays(mut game, [touches(id)])
+    let asked = hunts(mut game)
+    game.entities.mobs[me_of(game, id).slot].life.health = 1.0
+    let zombie = game.spawn_mob(gamedata.entity.ZOMBIE, spot(1.5, -60.0, 0.5))
+    let _ = game.hurt(id, Damage { kind: gamedata.damage.MOB_ATTACK, amount: 50.0, cause: zombie })
+    let .Some(turned) = only_one(game, gamedata.entity.ZOMBIE_VILLAGER) else { assert false; return }
+    let place = world.BlockPos { x: 905, y: 0, z: -295 }
+    let found: Vec<Option<FoundMap>> = [
+        .Some(FoundMap {
+            place, chart: maps.Chart.around(place.x, place.z, 2, OVERWORLD)
+            leads_to: terrain.StructureId { name: "minecraft:monument", chunk: place.chunk() }
+        })
+        for _ in asked[0].wishes
+    ]
+    let answer = MapsFound { ticket: asked[0].ticket, found, claimed: [] }
+    game.install_chunk(ChunkAnswer { dimension: .Overworld, result: .MapsDrawn { answer } })
+    assert !offers_of(game, turned).is_empty()
+    assert game.players[0].window.source is .Player
+}
+
+test "a customer who walked away gets no window when the maps come" {
+    let (game, id) = chartroom(3, ["minecraft:on_ocean_monument_maps", "minecraft:on_buried_trial_chambers_maps"])
+    plays(mut game, [touches(id)])
+    let asked = hunts(mut game)
+    game.players[0].position = spot(30.5, -60.0, 0.5)
+    let found: Vec<Option<FoundMap>> = [.None for _ in asked[0].wishes]
+    let answer = MapsFound { ticket: asked[0].ticket, found, claimed: [] }
+    game.install_chunk(ChunkAnswer { dimension: .Overworld, result: .MapsDrawn { answer } })
+    assert !offers_of(game, id).is_empty()
+    assert game.players[0].window.source is .Player
+}

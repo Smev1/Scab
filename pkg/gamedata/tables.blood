@@ -1,0 +1,192 @@
+/// The row types of the tables under `generated/`. Constants cannot hold slices, so a row that owns
+/// a list holds the range of a shared flat table instead.
+namespace gamedata
+
+/// Marks an absent id in a row.
+priv const NONE: u16 = 65535
+
+priv struct RegistryRow {
+    name: str
+    /// Where its names start in `ENTRY_NAMES`, and its ids by name in `ENTRY_ORDER`.
+    first: u16
+    count: u16
+    /// Where its entries start in `NBT_STARTS`, or `NONE` if clients have it built in.
+    first_nbt: u16
+}
+
+priv struct TagRow {
+    name: str
+    first: u16
+    count: u16
+}
+
+/// What a tag lists that has other tags in it: a run of `TAG_PARTS`.
+@derive(Copy)
+priv struct TagPartsRow {
+    tag: u16
+    first: u16
+    count: u16
+}
+
+/// Added in `TAG_PARTS` to the indexes of tags. The others are ids of entries.
+priv const INNER_TAG: u16 = 32768
+
+/// The tags of one registry, sorted by name.
+@derive(Copy)
+priv struct TagSetRow {
+    registry: u8
+    first: u16
+    count: u16
+}
+
+priv struct BlockRow {
+    first_state: u16
+    default_state: u16
+    state_count: u16
+    first_property: u16
+    property_count: u8
+    item: u16
+    block_entity: u16
+    sounds: u16
+    hardness: f32
+    blast_resistance: f32
+    friction: f32
+    speed_factor: f32
+    jump_factor: f32
+    /// Empty if breaking the block never drops anything.
+    loot_table: str
+}
+
+priv struct PropertyRow {
+    name: str
+    first_value: u16
+    value_count: u8
+}
+
+@derive(Copy)
+priv struct ItemRow {
+    block: u16
+    max_stack: u8
+    /// 0 if it does not wear out.
+    max_damage: u16
+    rarity: Rarity
+    enchantability: u8
+    repaired_by: Matcher
+    /// 0 with `saturation` 0 if it is not food.
+    nutrition: u8
+    saturation: f32
+    always_edible: bool
+    /// 0 if it cannot be eaten or drunk.
+    consume_ticks: u16
+    is_drink: bool
+    consume_sound: u16
+    first_aftermath: u16
+    aftermath_count: u8
+    /// How long effects from the potion in it last, compared to a drink.
+    potion_scale: f32
+    slot: EquipmentSlot
+    equip_sound: u16
+    /// Index in `TOOLS`.
+    tool: u16
+    attack_wear: u8
+    disables_shield_ticks: u16
+    first_modifier: u16
+    modifier_count: u8
+    remainder: u16
+    crafting_remainder: u16
+    entity: u16
+    resists: Matcher
+    burn_ticks: u16
+    compost_percent: u8
+}
+
+@derive(Copy)
+priv struct ToolRow {
+    first_rule: u16
+    rule_count: u8
+    damage_per_block: u8
+    breaks_in_creative: bool
+}
+
+priv struct RecipeRow {
+    name: str
+    kind: RecipeKind
+    group: str
+    width: u8
+    first_ingredient: u16
+    ingredient_count: u8
+    result: u16
+    result_count: u8
+    max_material: u8
+    effect: u16
+    effect_ticks: u16
+    cook_ticks: u16
+    experience: f32
+    trim_pattern: u16
+}
+
+/// What the recipe book says about the recipe at the same place in `RECIPES`.
+priv struct BookRow {
+    category: u8
+    group: u16
+    first_display: u16
+    display_count: u8
+    first_unlock: u16
+    unlock_count: u8
+    event: UnlockEvent
+    announced: bool
+}
+
+priv struct AttributeRow { attribute: u16, base: f64 }
+
+@derive(Copy)
+priv struct EnchantmentRow {
+    max_level: u8
+    weight: u8
+    anvil_cost: u8
+    /// The power that an enchanting table needs for a level, from `least` to `most`.
+    least: LevelCost
+    most: LevelCost
+    /// Items that can have it, and those among them that get it from an enchanting table.
+    fits: Matcher
+    primary: Matcher
+    /// Enchantments that it does not go with.
+    excludes: Matcher
+}
+
+@derive(Copy)
+priv struct AttributeRange {
+    low: f64
+    high: f64
+    /// Whether clients hear of it.
+    told: bool
+}
+
+priv struct EffectRow {
+    /// As 0xRRGGBB.
+    color: u32
+    instant: bool
+    /// What is heard when it starts, or `NONE`.
+    sound: u16
+    first_modifier: u16
+    modifier_count: u8
+}
+
+/// `base` for level 1, and `per_level` more for each one above.
+@derive(Copy)
+priv struct LevelCost { base: u8, per_level: u8 }
+
+priv struct EntityRow {
+    category: SpawnCategory
+    width: f32
+    height: f32
+    eye_height: f32
+    /// How far below what it sits on its feet are.
+    sinks: f32
+    tracking_range: u8
+    update_interval: u32
+    /// `EntityFlag`s, one bit each.
+    flags: u8
+    /// Empty if it has none.
+    loot_table: str
+}

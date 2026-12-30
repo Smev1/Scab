@@ -1,0 +1,261 @@
+/// `/locate`: searches for the nearest structure, biome or point of interest. The first two can take seconds, so a
+/// worker does them, and the command waits for it.
+namespace bloodcraft
+
+/// Vanilla's limits for the command.
+priv const STRUCTURE_STEPS: i32 = 100
+priv const BIOME_RADIUS: i32 = 6400
+priv const BIOME_STEP: i32 = 32
+priv const BIOME_STEP_Y: i32 = 64
+priv const POINT_RADIUS: i32 = 256
+
+/// The structures that the world can have, and their tags. Empty without Mojang's files, as nothing has any then.
+pub struct StructureNames {
+    names: Vec<str> = []
+    tags: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+}
+
+pub enum Wanted {
+    /// The nearest of these. `steps` says how far to look; each is as long as structures of a kind are apart.
+    Structures { names: Vec<str>, steps: i32 }
+    Biomes { biomes: Vec<world.Biome> }
+}
+
+/// Who wants to know, so that the answer finds them.
+@derive(Copy, Eq, Show)
+pub enum Seeker {
+    /// The paused command with this ticket.
+    Command { ticket: u64 }
+    /// A dolphin with a fish, by its entity id.
+    Dolphin { id: u32, dimension: world.Dimension }
+}
+
+/// A search for a worker.
+pub struct Search { pub seeker: Seeker, pub wanted: Wanted, pub origin: world.BlockPos }
+
+pub struct FoundPlace { pub name: str, pub position: world.BlockPos }
+
+pub struct SearchAnswer { pub search: Search, pub found: Option<FoundPlace> }
+
+pub struct Searches {
+    /// What the command asked for that goes on now.
+    answer: Option<SearchAnswer> = .None
+    /// The dolphin that a worker searches for. Others wait, so that nobody keeps the workers busy with fish.
+    pub dolphin: Option<u32> = .None
+}
+
+/// Reads the names from Mojang's files and those of data packs.
+pub fn StructureNames.from_data(data: terrain.WorldgenData) -> StructureNames {
+    let found = StructureNames {}
+    for name in data.structures() { found.names.push(command.full_name(name)) }
+    found.names.sort()
+    for name in data.structure_tags() { found.tags.insert(command.full_name(name), data.structure_tag(name)) }
+    found
+}
+
+/// The structures of a tag, with those of the tags in it.
+priv fn StructureNames.tagged(all: StructureNames, tag: str, mut found: Vec<str>, mut seen: Vec<str>) {
+    // They can go around in circles.
+    if seen.contains(tag) { return }
+    seen.push("$tag")
+    for entry in all.tags.get_cloned(tag) ?? [] {
+        if entry.starts_with("#") {
+            all.tagged(entry[1..entry.len()].clone(), mut found, mut seen)
+        } else if !found.contains(entry) {
+            found.push(entry.clone())
+        }
+    }
+}
+
+/// The structures of a tag, or none if there is no such tag.
+pub fn StructureNames.under(all: StructureNames, tag: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let seen: Vec<str> = []
+    all.tagged(tag, mut found, mut seen)
+    found
+}
+
+/// Whether a structure is one of `wanted`, where a name with a `#` is a tag.
+pub fn StructureNames.matches(all: StructureNames, wanted: [str], name: str) -> bool {
+    wanted.any { one => if one.starts_with("#") { all.under(one[1..one.len()]).contains(name) } else { one == name } }
+}
+
+pub fn StructureNames.is_empty(all: StructureNames) -> bool { all.names.is_empty() }
+
+/// Everything that `/locate structure` takes.
+pub fn StructureNames.completions(all: StructureNames) -> Vec<str> {
+    let words = all.names.clone()
+    for tag in all.tags.keys_cloned() { words.push("#$tag") }
+    words
+}
+
+/// Runs on a worker.
+pub fn ChunkSource.search(source: ChunkSource, dimension: world.Dimension, mut maker: ChunkMaker, search: Search) -> Option<FoundPlace> {
+    let nth = dimension.index()
+    let .Some(generator) = source.generators[nth] else {
+        // Flat land has one biome, so that is wherever one looks, and no structures.
+        let .Biomes(biomes) = search.wanted else { return .None }
+        let only = flat_biome(dimension)
+        if !biomes.contains(only) { return .None }
+        return .Some(FoundPlace { name: source.biomes.added.entry_name(gamedata.registry.BIOME, only.id), position: search.origin })
+    }
+    let scratch = maker.scratches[nth].take() ?? generator.new_scratch()
+    let found: Option<FoundPlace> = match search.wanted {
+        .Structures { names, steps } => match generator.locate_structure(mut scratch, names, search.origin, steps) {
+            .Some(found) => .Some(FoundPlace { name: found.id.name.clone(), position: found.position })
+            .None => .None
+        }
+        .Biomes(biomes) => {
+            match generator.locate_biome(mut scratch, biomes, search.origin, BIOME_RADIUS, BIOME_STEP, BIOME_STEP_Y) {
+                .Some(found) => .Some(FoundPlace { name: source.biomes.added.entry_name(gamedata.registry.BIOME, found.biome.id), position: found.position })
+                .None => .None
+            }
+        }
+    }
+    maker.scratches[nth] = .Some(scratch)
+    found
+}
+
+pub fn Game.command_locate(mut game: Game, source: Source, stage: command.Stage) fails { Refusal } {
+    let origin = source.position.block()
+    let kind = stage.words[1].clone()
+    let (shown, wanted): (str, Option<Wanted>) = match kind {
+        "structure" => {
+            let (shown, names) = game.structures_named(stage)?
+            (shown, .Some(.Structures { names, steps: STRUCTURE_STEPS }))
+        }
+        "biome" => {
+            let (shown, ids) = entries_named(stage, "biome", gamedata.registry.BIOME, game.config.added)
+            (shown, .Some(.Biomes([world.Biome { id } for id in ids])))
+        }
+        _ => (entries_named(stage, "poi", gamedata.registry.POINT_OF_INTEREST_TYPE).0, .None),
+    }
+    let found = if wanted is .Some(search) { game.searched(move search, origin)? } else {
+        let (_, kinds) = entries_named(stage, "poi", gamedata.registry.POINT_OF_INTEREST_TYPE)
+        game.nearest_point(kinds, origin)
+    }
+    let .Some(place) = found else {
+        fail Refusal.new("commands.locate.$kind.not_found", [protocol.Text.literal(shown)])
+    }
+    let to = place.position
+    let is_exact = kind == "biome"
+    let distance = way(origin, to, is_exact)
+    game.result = distance
+    let height = if is_exact { "${to.y}" } else { "~" }
+    let name = if shown.starts_with("#") { "$shown (${place.name})" } else { shown }
+    let numbers: Vec<protocol.Text> = [protocol.Text.literal("${to.x}"), protocol.Text.literal(height), protocol.Text.literal("${to.z}")]
+    let link = protocol.Text.translated("chat.square_brackets", [protocol.Text.translated("chat.coordinates", numbers)])
+        .with_color(.Green)
+        .with_click(.SuggestCommand("/tp @s ${to.x} $height ${to.z}"))
+        .with_hover(.ShowText(Box.new(protocol.Text.translated("chat.coordinates.tooltip"))))
+    if source.silent { return }
+    // Vanilla does not tell the other operators.
+    game.answer(source, protocol.Text.translated("commands.locate.$kind.success", [
+        protocol.Text.literal(name), link, protocol.Text.literal("$distance")
+    ]))
+}
+
+/// Blocks between two places, without the height unless it `counts_height`. In vanilla's precision.
+priv fn way(a: world.BlockPos, b: world.BlockPos, counts_height: bool) -> i32 {
+    let (x, y, z) = (b.x.wrapping_sub(a.x), b.y.wrapping_sub(a.y), b.z.wrapping_sub(a.z))
+    if counts_height { return squared(a, b).to_f32().sqrt().floor().to_i32() }
+    x.wrapping_mul(x).wrapping_add(z.wrapping_mul(z)).to_f32().sqrt().floor().to_i32()
+}
+
+priv fn squared(a: world.BlockPos, b: world.BlockPos) -> f64 {
+    let (x, y, z) = (b.x.wrapping_sub(a.x).to_f64(), b.y.wrapping_sub(a.y).to_f64(), b.z.wrapping_sub(a.z).to_f64())
+    x * x + y * y + z * z
+}
+
+/// What an argument that names an entry or a tag says, and the ids that it stands for.
+priv fn entries_named(stage: command.Stage, name: str, registry: gamedata.Registry, added: gamedata.Additions = .{}) -> (str, Vec<u16>) {
+    let .Some(value) = stage.find(name) else { return ("", []) }
+    match value {
+        .Entry(id) => (added.entry_name(registry, id), [id])
+        .Tag { name: tag, entries } => ("#$tag", entries.ids())
+        _ => ("", [])
+    }
+}
+
+priv fn Game.structures_named(game: Game, stage: command.Stage) -> (str, Vec<str>) fails { Refusal } {
+    let .Some(value) = stage.find("structure") else { return ("", []) }
+    let .Structure { name, is_tag, end } = value else { return ("", []) }
+    if is_tag {
+        if !game.structures.tags.contains(name) { fail unknown_structure("argument.resource_tag.not_found", name, end) }
+        return ("#$name", game.structures.under(name))
+    }
+    if !game.structures.names.contains(name) { fail unknown_structure("argument.resource.not_found", name, end) }
+    (name.clone(), [name.clone()])
+}
+
+priv fn unknown_structure(key: str, name: str, end: u64) -> Refusal {
+    let words: Vec<protocol.Text> = [protocol.Text.literal(name), protocol.Text.literal("minecraft:worldgen/structure")]
+    Refusal { at: .Some(end), ..Refusal.new(key, words) }
+}
+
+/// What a worker found. Fails for now if it has to search first.
+priv fn Game.searched(mut game: Game, move wanted: Wanted, origin: world.BlockPos) -> Option<FoundPlace> fails { Refusal } {
+    if game.searches.answer.take() is .Some(answer) { return answer.found }
+    let ticket = game.pause()?
+    let search = Search { seeker: .Command { ticket }, wanted, origin }
+    game.work.push(ChunkOrder { dimension: game.here, job: .Search { search } })
+    fail Refusal.waiting()
+}
+
+/// Gives an answer to whoever asked.
+pub fn Game.finish_search(mut game: Game, move answer: SearchAnswer) {
+    match answer.search.seeker {
+        .Command { ticket } => {
+            game.searches.answer = .Some(answer)
+            game.resume(ticket)
+            game.searches.answer = .None
+        }
+        .Dolphin { id, dimension } => {
+            let place: Option<world.BlockPos> = if answer.found is .Some(found) { .Some(found.position) } else { .None }
+            game.finish_dolphin_search(id, dimension, place)
+        }
+    }
+}
+
+/// The nearest point of interest of these types in the chunks that are loaded.
+priv fn Game.nearest_point(game: Game, kinds: Vec<u16>, origin: world.BlockPos) -> Option<FoundPlace> {
+    let registry = gamedata.registry.POINT_OF_INTEREST_TYPE
+    let kind_of: Map<u16, str> = Map.new()
+    for id in kinds {
+        let name = registry.entry_name(id)
+        for block in blocks_of_point(name) {
+            for i in 0..block.state_count() {
+                let state = world.BlockState { id: block.first_state().id + i }
+                if is_point(block, state) { kind_of.insert(state.id, name.clone()) }
+            }
+        }
+    }
+    let nearest: Option<FoundPlace> = .None
+    let least = POINT_RADIUS.to_i64() * POINT_RADIUS.to_i64() + 1
+    let middle = origin.chunk()
+    let reach = POINT_RADIUS / 16 + 1
+    for x in middle.x - reach..middle.x + reach + 1 {
+        for z in middle.z - reach..middle.z + reach + 1 {
+            let .Some(chunk) = game.chunks.chunk_view(world.ChunkPos { x, z }) else { continue }
+            let bottom = chunk.height().min_y()
+            let sections = chunk.sections()
+            for nth in 0..sections.len {
+                let cells = sections[nth].blocks()
+                // Nearly all sections have none, which their few kinds of blocks tell quickly.
+                if !cells.any_id({ id => kind_of.contains(id) }) { continue }
+                for i in 0..cells.len() {
+                    let .Some(name) = kind_of.get_cloned(cells.at(i)) else { continue }
+                    let cell = i.to_i32()
+                    let at = world.BlockPos { x: x * 16 + cell % 16, y: bottom + nth.to_i32() * 16 + cell / 256, z: z * 16 + cell / 16 % 16 }
+                    let (dx, dy, dz) = ((at.x - origin.x).to_i64(), (at.y - origin.y).to_i64(), (at.z - origin.z).to_i64())
+                    let squared = dx * dx + dy * dy + dz * dz
+                    if squared < least {
+                        least = squared
+                        nearest = .Some(FoundPlace { name, position: at })
+                    }
+                }
+            }
+        }
+    }
+    nearest
+}

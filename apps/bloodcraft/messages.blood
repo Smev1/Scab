@@ -1,0 +1,117 @@
+/// What the tasks tell each other. Every value moves to its receiver, so tasks share no state.
+namespace bloodcraft
+
+/// Names one connection for as long as the server runs; never reused.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ConnectionId { pub raw: u64 }
+
+pub enum ToGame {
+    /// A player went through login and configuration and awaits the game's first packets.
+    Joined { player: NewPlayer }
+    Packet { from_: ConnectionId, packet: protocol.PlayPacket }
+    /// The same, after plugins heard what the player is about to do.
+    Judged { from_: ConnectionId, packet: protocol.PlayPacket, verdict: plugin_wire.Verdict }
+    /// The connection of a player who had joined is gone.
+    Left { who: ConnectionId }
+    /// From the half of a plugin that filters packets, for its other half. `plugin` is its place in the list.
+    Note { plugin: u64, bytes: Vec<u8> }
+    /// A line for the console.
+    Line { line: str }
+}
+
+pub struct NewPlayer {
+    pub connection: ConnectionId
+    /// Where they connect from, without the port, or nothing if the system does not say.
+    pub address: str
+    pub profile: protocol.Profile
+    pub settings: protocol.ClientSettings
+}
+
+pub enum ToNetwork {
+    /// Bytes that `protocol.Packets` made.
+    Send { to: ConnectionId, wire: Vec<u8> }
+    /// Sends what waits, then closes the connection.
+    Close { who: ConnectionId }
+    /// The answer to a `Claim`.
+    Verdict { who: ConnectionId, plugin: Option<u64>, verdict: Verdict }
+    /// How many players the server list shows.
+    Online { count: u32 }
+    /// Who may join from now on.
+    Access { access: admin.Access }
+    /// From a plugin, for its half that filters packets.
+    Note { plugin: u64, bytes: Vec<u8> }
+}
+
+/// A player's word that they own an account, for Mojang to confirm.
+pub struct Claim {
+    pub connection: ConnectionId
+    pub name: str
+    pub server_id: str
+    /// Which of the plugins that filter packets asks, if it is not the server itself.
+    pub plugin: Option<u64> = .None
+}
+
+pub enum Verdict {
+    Confirmed { profile: protocol.Profile }
+    Denied
+    /// Mojang did not answer.
+    Unknown
+}
+
+/// A job for a worker, and the dimension that it is about.
+pub struct ChunkOrder { pub dimension: world.Dimension, pub job: ChunkJob }
+
+pub struct ChunkAnswer { pub dimension: world.Dimension, pub result: ChunkResult }
+
+pub enum ChunkJob {
+    /// Reads the chunk from the disk, or generates it if it was never saved.
+    Load { pos: world.ChunkPos }
+    /// Builds the packet of a chunk.
+    Encode { snapshot: ChunkSnapshot }
+    Grow { job: GrowJob }
+    /// Searches chunks on the disk for Nether portals.
+    FindPortals { chunks: Vec<world.ChunkPos> }
+    /// Searches the stronghold nearest to a player who threw an eye of ender.
+    FindStronghold { seeker: u32, hand: protocol.Hand, from_: world.BlockPos }
+    /// Searches the world, as it was made, for `/locate`.
+    Search { search: Search }
+    /// Finds what the maps in a chest lead to, and draws them.
+    DrawMaps { hunt: MapHunt }
+}
+
+pub enum ChunkResult {
+    /// With the entities that were saved there, the blocks of Nether portals, the creaking hearts, and
+    /// what villagers look for.
+    Loaded { prepared: chunks.Prepared, entities: Vec<nbt.Compound>, portals: Vec<world.BlockPos>, hearts: Vec<world.BlockPos>, points: Vec<Point> }
+    PortalsFound { found: Vec<(world.ChunkPos, Vec<world.BlockPos>)> }
+    /// The chunk where it starts, if the world has any.
+    StrongholdFound { seeker: u32, hand: protocol.Hand, chunk: Option<world.ChunkPos> }
+    /// The disk failed. The chunk may be there, so generating another could destroy it.
+    Unread { pos: world.ChunkPos }
+    /// Another version of Minecraft saved the chunk. It has to stay as it is.
+    Sealed { pos: world.ChunkPos }
+    Encoded { pos: world.ChunkPos, version: u32, wire: Vec<u8> }
+    Grown { grown: Grown }
+    Searched { answer: SearchAnswer }
+    MapsDrawn { answer: MapsFound }
+}
+
+/// What a client gets to know of a chunk.
+pub struct ChunkSnapshot {
+    pub version: u32
+    pub chunk: world.Chunk
+    pub heightmaps: world.Heightmaps
+    pub light: world.ChunkLight
+    /// What clients hear of its blocks besides their states.
+    pub block_data: Map<world.BlockPos, nbt.Tag>
+}
+
+pub fn ChunkSnapshot.of(entry: chunks.Loaded, move block_data: Map<world.BlockPos, nbt.Tag>) -> ChunkSnapshot {
+    ChunkSnapshot {
+        version: entry.version
+        chunk: entry.chunk.clone()
+        heightmaps: entry.heightmaps.clone()
+        light: entry.light.clone()
+        block_data
+    }
+}

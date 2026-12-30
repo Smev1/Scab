@@ -1,0 +1,250 @@
+namespace bloodcraft
+
+priv fn with_structures() -> Game fails { terrain.DataError } {
+    let game = operator_and_player()
+    let data = terrain.WorldgenData.new()
+    for name in ["village_plains", "village_desert", "igloo"] { data.add("structure/$name", std.bytes.of_str("{}")) }
+    data.add_tag("structure", "village", std.bytes.of_str("{\"values\":[\"minecraft:village_plains\",\"#minecraft:dry\"]}"))?
+    data.add_tag("structure", "dry", std.bytes.of_str("{\"values\":[\"minecraft:village_desert\"]}"))?
+    game.structures = StructureNames.from_data(data)
+    let _ = types(mut game, "scoreboard objectives add o dummy")
+    game
+}
+
+/// The searches that wait for a worker.
+priv fn searches_of(mut game: Game) -> Vec<Search> {
+    let found: Vec<Search> = []
+    for order in game.work { if order.job is .Search(search) { found.push(search.clone()) } }
+    game.work.clear()
+    found
+}
+
+test "a search waits for a worker and then answers" {
+    let game = with_structures()?
+    game.run_command(0, "execute positioned 0 70 0 store result score @s o run locate structure #village")
+    let asked = searches_of(mut game)
+    assert asked.len() == 1 && asked[0].origin == world.BlockPos { x: 0, y: 70, z: 0 }
+    let .Structures { names, .. } = asked[0].wanted else { assert false }
+    assert names == ["minecraft:village_plains", "minecraft:village_desert"]
+    let found = FoundPlace { name: "minecraft:village_plains", position: world.BlockPos { x: 30, y: 0, z: -40 } }
+    game.finish_search(SearchAnswer { search: asked[0].clone(), found: .Some(found) })
+    assert searches_of(mut game).is_empty()
+    assert score_of(game, "o", game.players[0].profile.name) == .Some(50)
+}
+
+/// Lets time pass without any worker.
+priv fn idles(mut game: Game, ticks: u32) { for _ in 0..ticks { game.tick([], game.age * 50) } }
+
+/// Answers the search that waits with a desert `x` blocks from where it began. False if none waits.
+priv fn answers(mut game: Game, x: i32) -> bool {
+    let asked = searches_of(mut game)
+    if asked.len() != 1 { return false }
+    let position = world.BlockPos { x: asked[0].origin.x + x, ..asked[0].origin }
+    game.finish_search(SearchAnswer { search: asked[0].clone(), found: .Some(FoundPlace { name: "minecraft:desert", position }) })
+    true
+}
+
+test "a line that searches for several goes on with one after the other" {
+    let game = with_structures()?
+    game.run_command(0, "execute as @a store result score @s o run locate biome desert")
+    assert answers(mut game, 10) && answers(mut game, 20) && !answers(mut game, 30)
+    assert score_of(game, "o", game.players[0].profile.name) == .Some(10)
+    assert score_of(game, "o", game.players[1].profile.name) == .Some(20)
+    assert game.runs.paused.is_empty()
+}
+
+test "an answer goes to whoever asked, even if others come or go meanwhile" {
+    let game = with_structures()?
+    let _ = types(mut game, "tag @a add asks")
+    let (first, second) = (game.players[0].profile.name.clone(), game.players[1].profile.name.clone())
+    game.run_command(0, "execute as @a[tag=asks] store result score @s o run locate biome desert")
+    game.run_command(0, "tag @a remove asks")
+    // The one who typed it leaves, so the other moves up in the list.
+    let _ = game.players.remove(0) catch { std.NotFound { .. } => assert false }
+    assert answers(mut game, 20) && answers(mut game, 10)
+    assert score_of(game, "o", first) == .Some(20) && score_of(game, "o", second) == .Some(10)
+}
+
+test "a search in another dimension counts from there" {
+    let game = with_structures()?
+    let _ = types(mut game, "tag @s add here")
+    game.run_command(0, "execute in the_nether positioned 0 70 0 if entity @a[tag=here] store result score a o run locate biome desert")
+    let asked = searches_of(mut game)
+    assert asked.len() == 1
+    let found = FoundPlace { name: "minecraft:desert", position: world.BlockPos { x: 7, y: 70, z: 0 } }
+    game.finish_search(SearchAnswer { search: asked[0].clone(), found: .Some(found) })
+    assert score_of(game, "o", "a") == .Some(7)
+}
+
+test "a function stops at a search and goes on behind it" {
+    let (game, _) = with_pack([
+        ("outer", "function t:far\nscoreboard players operation after o = found o\n")
+        ("far", "scoreboard players set before o 1\nexecute store result score found o run locate biome desert\nscoreboard players add found o 1\n")
+    ])
+    game.run_command(0, "function t:outer")
+    assert score_of(game, "o", "before") == .Some(1) && score_of(game, "o", "found") is .None
+    // Others run in between, and packs may change.
+    game.run_command(0, "function t:outer")
+    game.install_library(Library.new(), [])
+    let asked = searches_of(mut game)
+    assert asked.len() == 2
+    let place = FoundPlace { name: "minecraft:desert", position: world.BlockPos { x: asked[0].origin.x + 41, ..asked[0].origin } }
+    game.finish_search(SearchAnswer { search: asked[0].clone(), found: .Some(place) })
+    assert score_of(game, "o", "after") == .Some(42)
+}
+
+test "a function returns what a search found" {
+    let (game, _) = with_pack([("far", "return run locate biome desert\nscoreboard players set never o 1")])
+    game.run_command(0, "execute store result score found o run function t:far")
+    assert answers(mut game, 9)
+    assert score_of(game, "o", "found") == .Some(9) && score_of(game, "o", "never") is .None
+}
+
+test "a condition waits for a search, and the line goes on with what it found" {
+    let (game, _) = with_pack([("far", "return run locate biome desert"), ("asks", "return run execute if function t:far run return 8")])
+    for (condition, found, passes) in [("if", 5i32, true), ("if", 0, false), ("unless", 5, false), ("unless", 0, true)] {
+        let _ = types(mut game, "scoreboard players set yes o 0")
+        game.run_command(0, "execute $condition function t:far run scoreboard players set yes o 1")
+        assert game.runs.paused.len() == 1 && score_of(game, "o", "yes") == .Some(0)
+        assert answers(mut game, found)
+        assert score_of(game, "o", "yes") == .Some(if passes { 1 } else { 0 })
+    }
+    // The function around the line returns what the end of it does.
+    game.run_command(0, "execute store result score kept o run function t:asks")
+    assert score_of(game, "o", "kept") is .None && answers(mut game, 3)
+    assert score_of(game, "o", "kept") == .Some(8)
+    assert game.runs.paused.is_empty() && game.runs.calls.is_empty()
+}
+
+test "a condition asks for one after the other, even if players leave and packs change meanwhile" {
+    let (game, _) = with_pack([("far", "return run locate biome desert")])
+    let _ = types(mut game, "tag @a add asks")
+    let (first, second) = (game.players[0].profile.name.clone(), game.players[1].profile.name.clone())
+    game.run_command(0, "execute as @a[tag=asks] if function t:far run scoreboard players add @s o 1")
+    game.install_library(Library.new(), [])
+    assert answers(mut game, 10) && score_of(game, "o", first) is .None
+    let _ = game.players.remove(0) catch { std.NotFound { .. } => assert false }
+    assert answers(mut game, 10) && !answers(mut game, 10)
+    assert score_of(game, "o", second) == .Some(1)
+}
+
+test "a condition inside a condition waits too" {
+    let (game, _) = with_pack([
+        ("far", "return run locate biome desert"), ("inner", "execute if function t:far run return 1\nreturn 0")
+        ("outer", "execute unless function t:inner run return 0\nscoreboard players add done o 1\nreturn 1")
+    ])
+    game.run_command(0, "execute if function t:outer run scoreboard players add done o 1")
+    assert answers(mut game, 4) && score_of(game, "o", "done") == .Some(2)
+}
+
+test "a command block and the chain behind it wait for a search" {
+    let game = game_master()
+    places(mut game, 5, "chain_command_block[facing=east,conditional=true]{auto:1b,Command:'scoreboard players add after o 1'}")
+    places(mut game, 4, "command_block[facing=east]{Command:'locate biome desert'}")
+    powers(mut game, true)
+    idles(mut game, 3)
+    assert unit_at(game, 4).successes == 0 && score_of(game, "o", "after") is .None
+    assert answers(mut game, 5)
+    assert unit_at(game, 4).successes == 1 && said_at(game, 4) == "commands.locate.biome.success"
+    assert score_of(game, "o", "after") == .Some(1)
+}
+
+test "a chain that waits starts only once, and goes on past a block that ran meanwhile" {
+    let game = game_master()
+    let adds = "auto:1b,Command:'scoreboard players add"
+    places(mut game, 7, "chain_command_block[facing=east]{$adds last o 1'}")
+    places(mut game, 6, "chain_command_block[facing=east]{$adds third o 1'}")
+    places(mut game, 5, "chain_command_block[facing=east]{auto:1b,Command:'locate biome desert'}")
+    game.run_command(0, "setblock 4 -50 4 repeating_command_block[facing=east]{$adds first o 1'}")
+    idles(mut game, 5)
+    assert score_of(game, "o", "first") == .Some(1) && score_of(game, "o", "third") is .None
+    // Something else runs the third block, and the one that waits goes away.
+    let third = world.BlockPos { x: 6, y: -50, z: 4 }
+    assert game.command_at(third) is .Some(_)
+    game.run_command(0, "data merge block 6 -50 4 {LastExecution:${game.time()}L}")
+    game.run_command(0, "setblock 5 -50 4 stone")
+    idles(mut game, 1)
+    assert answers(mut game, 5)
+    assert score_of(game, "o", "third") == .Some(1) && score_of(game, "o", "last") == .Some(1)
+    idles(mut game, 2)
+    assert score_of(game, "o", "first") is .Some(count) && count > 1
+}
+
+test "nothing else starts a command that waits" {
+    let game = game_master()
+    // Two blocks lead to the same one from both sides, where the way goes on upwards.
+    let search = "{auto:1b,Command:'locate biome desert'}"
+    game.run_command(0, "setblock 5 -50 4 chain_command_block[facing=up]$search")
+    game.run_command(0, "setblock 4 -50 4 command_block[facing=east]{auto:1b,Command:'scoreboard players add one o 1'}")
+    idles(mut game, 3)
+    game.run_command(0, "setblock 6 -50 4 command_block[facing=west]{auto:1b,Command:'scoreboard players add two o 1'}")
+    idles(mut game, 3)
+    assert score_of(game, "o", "one") == .Some(1) && score_of(game, "o", "two") == .Some(1)
+    assert game.runs.paused.len() == 1 && answers(mut game, 5) && !answers(mut game, 5)
+    assert unit_at(game, 5).successes == 1
+}
+
+test "a chain block that waits and becomes the start of a chain has to wait too" {
+    let game = game_master()
+    game.run_command(0, "setblock 6 -50 4 chain_command_block[facing=east]{auto:1b,Command:'scoreboard players add behind o 1'}")
+    game.run_command(0, "setblock 5 -50 4 chain_command_block[facing=east]{auto:1b,Command:'locate biome desert'}")
+    game.run_command(0, "setblock 4 -50 4 command_block[facing=east]{auto:1b,Command:'scoreboard players add head o 1'}")
+    idles(mut game, 3)
+    assert game.runs.paused.len() == 1
+    game.run_command(0, "setblock 5 -50 4 command_block[facing=east]{auto:1b,Command:'scoreboard players add new o 1'}")
+    idles(mut game, 3)
+    assert score_of(game, "o", "behind") is .None && score_of(game, "o", "new") is .None
+    assert answers(mut game, 5)
+    idles(mut game, 3)
+    assert score_of(game, "o", "behind") == .Some(2) && score_of(game, "o", "new") == .Some(1)
+}
+
+test "a block whose condition fails while it waits does not start again" {
+    let game = game_master()
+    game.run_command(0, "setblock 3 -50 4 command_block[facing=east]{SuccessCount:1}")
+    game.run_command(0, "setblock 4 -50 4 repeating_command_block[facing=east,conditional=true]{auto:1b,Command:'locate biome desert'}")
+    idles(mut game, 4)
+    assert game.runs.paused.len() == 1
+    game.run_command(0, "data merge block 3 -50 4 {SuccessCount:0}")
+    idles(mut game, 2)
+    assert answers(mut game, 5)
+    idles(mut game, 3)
+    assert game.runs.paused.is_empty() && !answers(mut game, 5)
+}
+
+test "a repeating command block waits before it searches again" {
+    let game = game_master()
+    places(mut game, 4, "repeating_command_block{auto:1b,Command:'locate biome desert'}")
+    idles(mut game, 5)
+    assert answers(mut game, 5) && unit_at(game, 4).successes == 1
+    idles(mut game, 2)
+    assert answers(mut game, 5)
+}
+
+test "unknown structures are refused at once" {
+    let game = with_structures()?
+    game.run_command(0, "locate structure nope")
+    game.run_command(0, "locate structure #nope")
+    assert searches_of(mut game).is_empty()
+    assert game.structures.completions().contains("#minecraft:village")
+}
+
+test "points of interest are found where they are" {
+    let game = operator_and_player()
+    let _ = types(mut game, "scoreboard objectives add o dummy")
+    let _ = types(mut game, "setblock 5 -50 0 lodestone")
+    let _ = types(mut game, "setblock 9 -50 0 waxed_lightning_rod")
+    let _ = types(mut game, "execute positioned 2 -40 4 store result score a o run locate poi lodestone")
+    let _ = types(mut game, "execute positioned 2 -40 0 store result score b o run locate poi lightning_rod")
+    let _ = types(mut game, "execute positioned 2 -40 0 store success score c o run locate poi home")
+    assert score_of(game, "o", "a") == .Some(5) && score_of(game, "o", "b") == .Some(7) && score_of(game, "o", "c") == .Some(0)
+}
+
+test "flat land has one biome" {
+    let source = ChunkSource.flat()
+    let maker = source.maker()
+    let origin = world.BlockPos { x: 3, y: 4, z: 5 }
+    let search = Search { seeker: .Command { ticket: 1 }, wanted: .Biomes([gamedata.biome.PLAINS]), origin }
+    assert source.search(.Overworld, mut maker, search) is .Some(found) && found.position == origin
+    assert source.search(.Nether, mut maker, search) is .None
+}

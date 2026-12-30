@@ -1,0 +1,180 @@
+/// The game bridge: EaglercraftX speaks Java 1.8.8, and the Bloodcraft core speaks Java 26.4.1. This file opens a
+/// normal offline core session for the player, finishes the core's login and configuration, and translates the
+/// packets that put the player into the core's world. Only the bridge needs the core address; see `pkg/editions`.
+namespace edge
+
+/// Handles Java 1.8.8 packets after the Eaglercraft handshake. Handshake and Login Start open a core session; after
+/// that, keep alive and chat go to the core.
+pub fn Client.java_frame(mut client: Client, payload: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let .Some((id, body)) = editions.mc_unpack(payload) else {
+        client.kick_ws(1002, "bad Java frame")
+        return
+    }
+    if client.stage == 3 {
+        if id == 0 { client.stage = 4 }
+        return
+    }
+    if client.stage == 4 && id == 0 {
+        let r = editions.reader(body)
+        let .Some(name) = r.var_string() else { client.bridge_fail("Bad Java login."); return }
+        if name.len() == 0 || name.len() > 16 { client.bridge_fail("Bad Java login."); return }
+        client.name = name
+        client.stage = 5
+        client.wants_core = true
+        return
+    }
+    if client.stage != 5 || client.core_state != 3 { return }
+    if id == 0x00 {
+        // 1.8.8 Keep Alive carries a VarInt; the core token is the one we stored when it asked.
+        if client.core_token != 0 { client.to_core(editions.core_play_keepalive(client.core_token)) }
+    } else if id == 0x01 {
+        let r = editions.reader(body)
+        let .Some(line) = r.var_string() else { return }
+        if line.len() > 256 { return }
+        client.to_core(editions.core_play_chat(line))
+    }
+}
+
+/// Feeds newly arrived bytes of the core connection into the frame decoder and handles every complete packet.
+/// Answers false when the core connection is gone.
+pub fn Client.core_input(mut client: Client, bytes: [u8]) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    client.core_frames.feed(bytes)
+    loop {
+        match client.core_frames.next() {
+            .More => return true,
+            .Bad => { client.bridge_fail("The Bloodcraft core sent a broken packet."); return false }
+            .Packet { packet } => {
+                client.core_packet(packet)
+                if client.core_state == 4 { return false }
+            }
+        }
+    }
+}
+
+/// Handles one packet of the core connection. The core state is 1 in login, 2 in configuration and 3 in play.
+pub fn Client.core_packet(mut client: Client, packet: [u8]) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let r = editions.reader(packet)
+    let .Some(id) = r.var_int() else { client.bridge_fail("The Bloodcraft core sent a broken packet."); return }
+    let body = r.raw(r.left()) ?? []
+    if client.core_state == 1 {
+        if id == editions.CORE_LOGIN_COMPRESSION {
+            return
+        } else if id == editions.CORE_LOGIN_FINISHED {
+            // Answer the login, then compression starts for the configuration phase.
+            client.to_core(editions.core_login_ack())
+            client.core_frames.enable_compression()
+            client.core_state = 2
+            client.to_core(editions.core_config_settings())
+            client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.mc_login_success(client.name, client.uuid)))
+        } else if id == editions.CORE_LOGIN_DISCONNECT {
+            client.bridge_fail("The Bloodcraft core refused the login.")
+        }
+        return
+    }
+    if client.core_state == 2 {
+        match id {
+            editions.CORE_CONFIG_SELECT_PACKS => { client.to_core(editions.core_config_known_packs()) }
+            editions.CORE_CONFIG_CFG_KEEPALIVE => {
+                let token: u64 = editions.core_keepalive(body) ?? 0
+                client.to_core(editions.core_config_keepalive(token))
+            }
+            editions.CORE_CONFIG_PING => {
+                let token: u64 = editions.core_ping(body) ?? 0
+                client.to_core(editions.core_config_pong(token))
+            }
+            editions.CORE_CONFIG_PACK_PUSH => {
+                if body.len() >= 16 { client.to_core(editions.core_config_pack_declined(body[0..16])) }
+            }
+            editions.CORE_CONFIG_FINISHED => {
+                client.to_core(editions.core_config_finish())
+                client.core_state = 3
+                client.next_tick = std.sys.Clock.now()
+            }
+            editions.CORE_CONFIG_DISCONNECT => client.bridge_fail("The Bloodcraft core refused the configuration."),
+            _ => (),
+        }
+        return
+    }
+    if client.core_state == 3 {
+        match id {
+            editions.CORE_PLAY_LOGIN => {
+                let entity = editions.core_join_entity(body) ?? 0
+                client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.mc_join_game(entity, 0, 0)))
+            }
+            editions.CORE_PLAY_POSITION => {
+                let .Some(pos) = editions.core_position(body) else { return }
+                client.player_x = pos.x
+                client.player_y = pos.y
+                client.player_z = pos.z
+                client.player_yaw = pos.yaw
+                client.player_pitch = pos.pitch
+                client.chunk_x = chunk_of(pos.x)
+                client.chunk_z = chunk_of(pos.z)
+                client.queue(editions.ws_frame(
+                    true, editions.WS_BINARY, editions.mc_position_look(pos.x, pos.y, pos.z, pos.yaw, pos.pitch)
+                ))
+                client.to_core(editions.core_play_accept(pos.teleport, pos.x, pos.y, pos.z, pos.yaw, pos.pitch))
+                if !client.placed {
+                    client.placed = true
+                    client.to_core(editions.core_play_loaded())
+                }
+            }
+            editions.CORE_PLAY_CHUNK => {
+                let .Some((cx, cz)) = editions.core_chunk_coords(body) else { return }
+                if !client.placed { return }
+                if !editions.chunk_near(client.chunk_x, cx) || !editions.chunk_near(client.chunk_z, cz) { return }
+                let .Some(frame) = editions.core_chunk_188(body) else { return }
+                client.queue(editions.ws_frame(true, editions.WS_BINARY, frame))
+            }
+            editions.CORE_PLAY_KEEP_ALIVE => {
+                let token = editions.core_keepalive(body) ?? 0
+                client.core_token = token
+                client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.mc_keep_alive((token & 0x7FFF_FFFF).to_u32())))
+            }
+            editions.CORE_PLAY_HEALTH => {
+                let .Some((health, food, saturation)) = editions.core_health(body) else { return }
+                client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.mc_health(health, food, saturation)))
+            }
+            editions.CORE_PLAY_TIME => {
+                let age = editions.core_time(body) ?? 0
+                client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.mc_time(age, age % 24000)))
+            }
+            editions.CORE_PLAY_SPAWN => {
+                let .Some((x, y, z)) = editions.core_spawn(body) else { return }
+                client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.mc_spawn_position(x, y, z)))
+            }
+            editions.CORE_PLAY_BATCH_FINISHED => { client.to_core(editions.core_play_batch_received(9.0)) }
+            editions.CORE_PLAY_PING => {
+                let token = editions.core_ping(body) ?? 0
+                client.to_core(editions.core_play_pong(token))
+            }
+            editions.CORE_PLAY_DISCONNECT => {
+                client.core_state = 4
+                client.bridge_fail("The Bloodcraft core disconnected this player.")
+            }
+            editions.CORE_PLAY_CHAT_SYSTEM => (),
+            _ => (),
+        }
+    }
+}
+
+/// Sends the client a real 1.8.8 Disconnect, closes the WebSocket and stops the bridge.
+pub fn Client.bridge_fail(mut client: Client, message: str) needs { std.sys.Clock } {
+    if client.closing { return }
+    client.queue(editions.ws_frame(true, editions.WS_BINARY, editions.mc_disconnect(message)))
+    client.stage = 6
+    client.kick_ws(1000, "bridge closed")
+}
+
+/// Sends bytes to the core. False when the core is not open or the send failed.
+pub fn Client.to_core(mut client: Client, bytes: [u8]) needs { std.sys.Net, std.sys.Stdio } {
+    let .Some(fd) = client.core_fd else { return }
+    std.sys.Net.send(fd, bytes) catch { e => {
+        std.sys.Stdio.eprintln("edge: cannot send to the core: ${e.kind}")
+    } }
+}
+
+priv fn chunk_of(value: f64) -> i32 {
+    let scaled = value / 16.0
+    if scaled >= 0.0 { (scaled.to_i32()) } else { ((scaled - 1.0).to_i32()) }
+}

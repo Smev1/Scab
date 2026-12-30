@@ -1,0 +1,1043 @@
+/// Running the commands that players type. What each command does is in `command_*.blood`.
+namespace bloodcraft
+
+/// Who may use selectors and see what other operators do, as in vanilla.
+priv const OPERATOR: u8 = 2
+
+/// What a line in `ROUTES` does.
+@derive(Copy)
+pub enum Action {
+    Advancement
+    Ban
+    BanAddress
+    BanList
+    Clear
+    Clone
+    Damage
+    Data
+    DefaultGameMode
+    Deop
+    Difficulty
+    Enchant
+    Execute
+    Experience
+    Fill
+    GameMode
+    GameRule
+    Give
+    Help
+    Kick
+    Kill
+    List
+    Loot
+    Me
+    Message
+    Op
+    Pardon
+    PardonAddress
+    Particle
+    PlaySound
+    Random
+    RandomReset
+    SaveAll
+    SaveOff
+    SaveOn
+    Say
+    Seed
+    Stopwatch
+    Dialog
+    Compute
+    PostEffect
+    Swing
+    Transfer
+    Version
+    Waypoint
+    SetBlock
+    SetWorldSpawn
+    SpawnPoint
+    Tag
+    Stop
+    Summon
+    Spectate
+    Recipe
+    Ride
+    Item
+    StopSound
+    Team
+    TeamMessage
+    Objectives
+    Scores
+    Trigger
+    BossBar
+    Rotate
+    IdleTimeout
+    Teleport
+    TellRaw
+    Tick
+    Time
+    Title
+    Weather
+    Whitelist
+    WorldBorder
+    Spread
+    Effect
+    Attribute
+    Function, Locate, FetchProfile
+    Place
+    /// A command of a plugin.
+    Plugin
+    Plugins
+    Return
+    Reload
+    DataPack
+    Schedule
+    FillBiome
+    ForceLoad
+}
+
+priv struct Route { level: u8, usage: str, action: Action }
+
+/// Every command but `gamerule`, which has a line for each rule. `Tree.add` explains the notation.
+priv const ROUTES: [Route; 270] = [
+    Route { level: 0, usage: "help [<command:greedy>]", action: .Help },
+    Route { level: 0, usage: "list [uuids]", action: .List },
+    Route { level: 0, usage: "me <action:message>", action: .Me },
+    Route { level: 0, usage: "msg <targets:players> <message:message>", action: .Message },
+    Route { level: 0, usage: "tell -> msg", action: .Message },
+    Route { level: 0, usage: "w -> msg", action: .Message },
+    Route { level: 0, usage: "random {value|roll} <range:int_range>", action: .Random },
+    Route { level: 2, usage: "random {value|roll} <range:int_range> <sequence:id>", action: .Random },
+    Route { level: 2, usage: "random reset * [<seed:int> [<includeWorldSeed:bool> [<includeSequenceId:bool>]]]", action: .RandomReset },
+    Route { level: 2, usage: "random reset <sequence:id> [<seed:int> [<includeWorldSeed:bool> [<includeSequenceId:bool>]]]", action: .RandomReset },
+    Route { level: 2, usage: "bossbar list", action: .BossBar },
+    Route { level: 2, usage: "bossbar add <id:id> <name:text>", action: .BossBar },
+    Route { level: 2, usage: "bossbar remove <id:id?>", action: .BossBar },
+    Route { level: 2, usage: "bossbar get <id:id?> {value|max|visible|players}", action: .BossBar },
+    Route { level: 2, usage: "bossbar set <id:id?> name <name:text>", action: .BossBar },
+    Route { level: 2, usage: "bossbar set <id:id?> color {pink|blue|red|green|yellow|purple|white}", action: .BossBar },
+    Route { level: 2, usage: "bossbar set <id:id?> style {progress|notched_6|notched_10|notched_12|notched_20}", action: .BossBar },
+    Route { level: 2, usage: "bossbar set <id:id?> value <value:int(0..)>", action: .BossBar },
+    Route { level: 2, usage: "bossbar set <id:id?> max <max:int(1..)>", action: .BossBar },
+    Route { level: 2, usage: "bossbar set <id:id?> visible <visible:bool>", action: .BossBar },
+    Route { level: 2, usage: "bossbar set <id:id?> players [<targets:players>]", action: .BossBar },
+    Route { level: 2, usage: "clear [<targets:players> [<item:item_predicate> [<maxCount:int(0..)>]]]", action: .Clear },
+    Route { level: 2, usage: "damage <target:entity> <amount:float(0..)> [<damageType:resource(minecraft:damage_type)>]", action: .Damage },
+    Route {
+        level: 2
+        usage: "damage <target:entity> <amount:float(0..)> <damageType:resource(minecraft:damage_type)> at <location:vec3>"
+        action: .Damage
+    },
+    Route {
+        level: 2
+        usage: "damage <target:entity> <amount:float(0..)> <damageType:resource(minecraft:damage_type)> by <entity:entity> [from <cause:entity>]"
+        action: .Damage
+    },
+    Route { level: 2, usage: "defaultgamemode <gamemode:gamemode>", action: .DefaultGameMode },
+    Route { level: 2, usage: "difficulty [{peaceful|easy|normal|hard}]", action: .Difficulty },
+    Route { level: 2, usage: "enchant <targets:entities> <enchantment:resource(minecraft:enchantment)> [<level:int(0..)>]", action: .Enchant },
+    Route { level: 2, usage: "execute run -> /", action: .Execute },
+    Route { level: 2, usage: "execute {if|unless} biome <pos:block_pos> <biome:resource_or_tag(minecraft:worldgen/biome)> [-> execute]", action: .Execute },
+    Route { level: 2, usage: "execute {if|unless} block <pos:block_pos> <block:block_predicate> [-> execute]", action: .Execute },
+    Route {
+        level: 2
+        usage: "execute {if|unless} blocks <start:block_pos> <end:block_pos> <destination:block_pos> {all|masked} [-> execute]"
+        action: .Execute
+    },
+    Route { level: 2, usage: "execute {if|unless} dimension <dimension:dimension> [-> execute]", action: .Execute },
+    Route { level: 2, usage: "execute {if|unless} entity <entities:entities> [-> execute]", action: .Execute },
+    Route {
+        level: 2
+        usage: "execute {if|unless} score <target:holder?> <targetObjective:objective> {<|<=|=|>=|>} <source:holder?> <sourceObjective:objective> [-> execute]"
+        action: .Execute
+    },
+    Route {
+        level: 2
+        usage: "execute {if|unless} score <target:holder?> <targetObjective:objective> matches <range:int_range> [-> execute]"
+        action: .Execute
+    },
+    Route {
+        level: 2
+        usage: "execute {if|unless} items entity <entities:entities> <slots:slots> <item_predicate:item_predicate> [-> execute]"
+        action: .Execute
+    },
+    Route {
+        level: 2
+        usage: "execute {if|unless} items block <sourcePos:block_pos> <slots:slots> <item_predicate:item_predicate> [-> execute]"
+        action: .Execute
+    },
+    Route { level: 2, usage: "execute {if|unless} function <name:function?> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute {if|unless} loaded <pos:block_pos> [-> execute]", action: .Execute },
+    Route { level: 2, usage: "execute store {result|success} score <targets:holders> <objective:objective> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute store {result|success} {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} <path:nbt_path> {int|float|short|long|double|byte} <scale:double> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute {if|unless} data {block~<source:block_pos>|entity~<source:entity>|storage~<source:id?>} <path:nbt_path> [-> execute]", action: .Execute },
+    Route { level: 2, usage: "execute store {result|success} bossbar <id:id?> {value|max} -> execute", action: .Execute },
+    Route { level: 2, usage: "execute {as|at} <targets:entities> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute positioned <pos:vec3> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute positioned over <heightmap:heightmap> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute on {attacker|controller|leasher|origin|owner|passengers|target|vehicle} -> execute", action: .Execute },
+    Route { level: 2, usage: "execute summon <entity:summonable> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute {if|unless} slots {block~<sourcePos:block_pos>|entity~<entities:entities>} <slots:slots> [-> execute]", action: .Execute },
+    Route { level: 2, usage: "execute positioned as <targets:entities> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute rotated <rot:rotation> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute rotated as <targets:entities> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute facing <pos:vec3> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute facing entity <targets:entities> <anchor:anchor> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute align <axes:axes> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute anchored <anchor:anchor> -> execute", action: .Execute },
+    Route { level: 2, usage: "execute in <dimension:dimension> -> execute", action: .Execute },
+    Route { level: 2, usage: "experience add <target:players> <amount:int> [{levels|points}]", action: .Experience },
+    Route { level: 2, usage: "experience set <target:players> <amount:int(0..)> [{levels|points}]", action: .Experience },
+    Route { level: 2, usage: "experience query <target:player> {levels|points}", action: .Experience },
+    Route { level: 2, usage: "fill <from:block_pos> <to:block_pos> <block:block_state> [{outline|hollow|destroy|strict|keep}]", action: .Fill },
+    Route { level: 2, usage: "fill <from:block_pos> <to:block_pos> <block:block_state> replace [<filter:block_predicate> [{outline|hollow|destroy|strict}]]", action: .Fill },
+    Route { level: 2, usage: "gamemode <gamemode:gamemode> [<target:players>]", action: .GameMode },
+    Route { level: 2, usage: "seed", action: .Seed },
+    Route { level: 2, usage: "version", action: .Version },
+    Route { level: 2, usage: "waypoint list", action: .Waypoint },
+    Route { level: 2, usage: "waypoint modify <waypoint:entity> color <color:team_color>", action: .Waypoint },
+    Route { level: 2, usage: "waypoint modify <waypoint:entity> color hex <hex_color:hex_color>", action: .Waypoint },
+    Route { level: 2, usage: "waypoint modify <waypoint:entity> color reset", action: .Waypoint },
+    Route { level: 2, usage: "waypoint modify <waypoint:entity> style set <style:id>", action: .Waypoint },
+    Route { level: 2, usage: "waypoint modify <waypoint:entity> style reset", action: .Waypoint },
+    Route { level: 2, usage: "stopwatch create <id:id>", action: .Stopwatch },
+    Route { level: 2, usage: "stopwatch query <id:id?> [<scale:double>]", action: .Stopwatch },
+    Route { level: 2, usage: "stopwatch {restart|remove} <id:id?>", action: .Stopwatch },
+    Route { level: 2, usage: "swing [<targets:entities> [{mainhand|offhand} [<animation:swing> [<duration:time(1..)>]]]]", action: .Swing },
+    Route { level: 2, usage: "dialog show <targets:players> <dialog:dialog>", action: .Dialog },
+    Route { level: 2, usage: "dialog clear <targets:players>", action: .Dialog },
+    Route { level: 2, usage: "posteffect {add|remove} <targets:players> <posteffect:id>", action: .PostEffect },
+    Route { level: 2, usage: "posteffect clear <targets:players>", action: .PostEffect },
+    Route { level: 2, usage: "posteffect list <target:player>", action: .PostEffect },
+    Route { level: 3, usage: "transfer <hostname:quoted> [<port:int(1..65535)> [<players:players>]]", action: .Transfer },
+    Route { level: 2, usage: "execute {if|unless} stopwatch <id:id?> <range:float_range> [-> execute]", action: .Execute },
+    Route { level: 2, usage: "give <targets:players> <item:item> [<count:int(1..)>]", action: .Give },
+    Route { level: 2, usage: "kill [<targets:entities>]", action: .Kill },
+    Route { level: 2, usage: "particle <name:particle> [<pos:vec3>]", action: .Particle },
+    Route {
+        level: 2
+        usage: "particle <name:particle> <pos:vec3> <delta:offset> <speed:float(0..)> <count:int(0..)> [{force|normal} [<viewers:players>]]"
+        action: .Particle
+    },
+    Route {
+        level: 2
+        usage: "playsound <sound:id> [{master|music|record|weather|block|hostile|neutral|player|ambient|voice|ui} [<targets:players> [<pos:vec3> [<volume:float(0..)> [<pitch:float(0..2)> [<minVolume:float(0..1)>]]]]]]"
+        action: .PlaySound
+    },
+    Route { level: 2, usage: "rotate <target:entity> <rotation:rotation>", action: .Rotate },
+    Route { level: 2, usage: "rotate <target:entity> facing <facingLocation:vec3>", action: .Rotate },
+    Route { level: 2, usage: "rotate <target:entity> facing entity <facingEntity:entity> [<facingAnchor:anchor>]", action: .Rotate },
+    Route { level: 2, usage: "say <message:message>", action: .Say },
+    Route { level: 2, usage: "scoreboard objectives list", action: .Objectives },
+    Route {
+        level: 2
+        usage: "scoreboard objectives add <objective:word> <criteria:criterion> [<displayName:text>]"
+        action: .Objectives
+    },
+    Route { level: 2, usage: "scoreboard objectives modify <objective:objective> displayname <displayName:text>", action: .Objectives },
+    Route { level: 2, usage: "scoreboard objectives modify <objective:objective> rendertype {hearts|integer}", action: .Objectives },
+    Route { level: 2, usage: "scoreboard objectives modify <objective:objective> displayautoupdate <value:bool>", action: .Objectives },
+    Route { level: 2, usage: "scoreboard objectives modify <objective:objective> numberformat [blank]", action: .Objectives },
+    Route { level: 2, usage: "scoreboard objectives modify <objective:objective> numberformat fixed <contents:text>", action: .Objectives },
+    Route { level: 2, usage: "scoreboard objectives modify <objective:objective> numberformat styled <style:style>", action: .Objectives },
+    Route { level: 2, usage: "scoreboard objectives remove <objective:objective>", action: .Objectives },
+    Route { level: 2, usage: "scoreboard objectives setdisplay <slot:slot> [<objective:objective>]", action: .Objectives },
+    Route { level: 2, usage: "scoreboard players list [<target:holder?>]", action: .Scores },
+    Route { level: 2, usage: "scoreboard players get <target:holder?> <objective:objective>", action: .Scores },
+    Route { level: 2, usage: "scoreboard players set <targets:holders?> <objective:objective> <score:int>", action: .Scores },
+    Route { level: 2, usage: "scoreboard players {add|remove} <targets:holders?> <objective:objective> <score:int(0..)>", action: .Scores },
+    Route { level: 2, usage: "scoreboard players reset <targets:holders?> [<objective:objective>]", action: .Scores },
+    Route { level: 2, usage: "scoreboard players enable <targets:holders?> <objective:objective>", action: .Scores },
+    Route { level: 2, usage: "scoreboard players display name <targets:holders?> <objective:objective> [<name:text>]", action: .Scores },
+    Route { level: 2, usage: "scoreboard players display numberformat <targets:holders?> <objective:objective> [blank]", action: .Scores },
+    Route {
+        level: 2
+        usage: "scoreboard players display numberformat <targets:holders?> <objective:objective> fixed <contents:text>"
+        action: .Scores
+    },
+    Route {
+        level: 2
+        usage: "scoreboard players display numberformat <targets:holders?> <objective:objective> styled <style:style>"
+        action: .Scores
+    },
+    Route {
+        level: 2
+        usage: "scoreboard players operation <targets:holders?> <targetObjective:objective> <operation:operation> <source:holders?> <sourceObjective:objective>"
+        action: .Scores
+    },
+    Route { level: 2, usage: "setblock <pos:block_pos> <block:block_state> [{destroy|keep|replace|strict}]", action: .SetBlock },
+    Route { level: 2, usage: "setworldspawn [<pos:block_pos> [<rotation:rotation>]]", action: .SetWorldSpawn },
+    Route { level: 2, usage: "spawnpoint [<targets:players> [<pos:block_pos> [<rotation:rotation>]]]", action: .SpawnPoint },
+    Route {
+        level: 2
+        usage: "item {replace|fill|override} entity <targets:entities> <slots:slots> with <item:item> [<count:int(1..99)>]"
+        action: .Item
+    },
+    Route {
+        level: 2
+        usage: "item {replace|fill|override} entity <targets:entities> <slots:slots> from entity <source:entities> <sourceSlots:slots> [<modifier:modifier?>]"
+        action: .Item
+    },
+    Route {
+        level: 2
+        usage: "item {replace|fill|override} entity <targets:entities> <slots:slots> from block <sourcePos:block_pos> <sourceSlots:slots> [<modifier:modifier?>]"
+        action: .Item
+    },
+    Route {
+        level: 2
+        usage: "item {replace|fill|override} block <targetPos:block_pos> <slots:slots> with <item:item> [<count:int(1..99)>]"
+        action: .Item
+    },
+    Route {
+        level: 2
+        usage: "item {replace|fill|override} block <targetPos:block_pos> <slots:slots> from entity <source:entities> <sourceSlots:slots> [<modifier:modifier?>]"
+        action: .Item
+    },
+    Route {
+        level: 2
+        usage: "item {replace|fill|override} block <targetPos:block_pos> <slots:slots> from block <sourcePos:block_pos> <sourceSlots:slots> [<modifier:modifier?>]"
+        action: .Item
+    },
+    Route { level: 2, usage: "advancement {grant|revoke} <targets:players> everything", action: .Advancement },
+    Route { level: 2, usage: "advancement {grant|revoke} <targets:players> {from|until|through} <advancement:advancement?>", action: .Advancement },
+    Route { level: 2, usage: "advancement {grant|revoke} <targets:players> only <advancement:advancement?> [<criterion:greedy?>]", action: .Advancement },
+    Route { level: 2, usage: "item modify {block~<targetPos:block_pos>|entity~<targets:entities>} <slots:slots> <modifier:modifier?>", action: .Item },
+    Route { level: 2, usage: "execute {if|unless} predicate <predicate:predicate?> [-> execute]", action: .Execute },
+    Route { level: 2, usage: "compute default integer <provider:whole_number(nothing)?>", action: .Compute },
+    Route { level: 2, usage: "compute default float <provider:fraction_number(nothing)?> [<scale:float>]", action: .Compute },
+    Route { level: 2, usage: "compute block <computePos:block_pos> integer <provider:whole_number(block)?>", action: .Compute },
+    Route { level: 2, usage: "compute block <computePos:block_pos> float <provider:fraction_number(block)?> [<scale:float>]", action: .Compute },
+    Route { level: 2, usage: "compute entity <computeTarget:entity> integer <provider:whole_number(entity)?>", action: .Compute },
+    Route { level: 2, usage: "compute entity <computeTarget:entity> float <provider:fraction_number(entity)?> [<scale:float>]", action: .Compute },
+    Route { level: 2, usage: "recipe {give|take} <targets:players> *", action: .Recipe },
+    Route { level: 2, usage: "recipe {give|take} <targets:players> <recipe:recipe?>", action: .Recipe },
+    Route { level: 2, usage: "ride <target:entity> mount <vehicle:entity>", action: .Ride },
+    Route { level: 2, usage: "ride <target:entity> dismount", action: .Ride },
+    Route { level: 2, usage: "spectate [<target:entity> [<player:player>]]", action: .Spectate },
+    Route {
+        level: 2
+        usage: "stopsound <targets:players> [{master|music|record|weather|block|hostile|neutral|player|ambient|voice|ui} [<sound:id>]]"
+        action: .StopSound
+    },
+    Route { level: 2, usage: "stopsound <targets:players> * <sound:id>", action: .StopSound },
+    Route { level: 2, usage: "summon <entity:summonable> [<pos:vec3> [<nbt:compound>]]", action: .Summon },
+    Route { level: 2, usage: "tag <targets:entities> add <name:word>", action: .Tag },
+    Route { level: 2, usage: "tag <targets:entities> remove <name:word?>", action: .Tag },
+    Route { level: 2, usage: "tag <targets:entities> list", action: .Tag },
+    Route { level: 0, usage: "trigger <objective:objective?> [{add|set} <value:int>]", action: .Trigger },
+    Route { level: 2, usage: "teleport <location:vec3>", action: .Teleport },
+    Route { level: 2, usage: "team list [<team:team>]", action: .Team },
+    Route { level: 2, usage: "team add <team:word> [<displayName:text>]", action: .Team },
+    Route { level: 2, usage: "team {remove|empty} <team:team>", action: .Team },
+    Route { level: 2, usage: "team join <team:team> [<members:holders?>]", action: .Team },
+    Route { level: 2, usage: "team leave <members:holders?>", action: .Team },
+    Route { level: 2, usage: "team modify <team:team> displayName <displayName:text>", action: .Team },
+    Route { level: 2, usage: "team modify <team:team> color reset", action: .Team },
+    Route { level: 2, usage: "team modify <team:team> color <value:team_color>", action: .Team },
+    Route { level: 2, usage: "team modify <team:team> {friendlyFire|seeFriendlyInvisibles} <allowed:bool>", action: .Team },
+    Route {
+        level: 2
+        usage: "team modify <team:team> {nametagVisibility|deathMessageVisibility} {never|hideForOtherTeams|hideForOwnTeam|always}"
+        action: .Team
+    },
+    Route {
+        level: 2
+        usage: "team modify <team:team> collisionRule {never|pushOwnTeam|pushOtherTeams|always}"
+        action: .Team
+    },
+    Route { level: 2, usage: "team modify <team:team> prefix <prefix:text>", action: .Team },
+    Route { level: 2, usage: "team modify <team:team> suffix <suffix:text>", action: .Team },
+    Route { level: 0, usage: "teammsg <message:message>", action: .TeamMessage },
+    Route { level: 0, usage: "tm <message:message>", action: .TeamMessage },
+    Route { level: 2, usage: "teleport <destination:entity>", action: .Teleport },
+    Route { level: 2, usage: "teleport <targets:entities> <location:vec3> [<rotation:rotation>]", action: .Teleport },
+    Route { level: 2, usage: "teleport <targets:entities> <location:vec3> facing <facingLocation:vec3>", action: .Teleport },
+    Route { level: 2, usage: "teleport <targets:entities> <location:vec3> facing entity <facingEntity:entity> [<facingAnchor:anchor>]", action: .Teleport },
+    Route { level: 2, usage: "teleport <targets:entities> <destination:entity>", action: .Teleport },
+    Route { level: 2, usage: "tp -> teleport", action: .Teleport },
+    Route { level: 2, usage: "tellraw <targets:players> <message:text>", action: .TellRaw },
+    Route { level: 2, usage: "time set <time:time(0..)>", action: .Time },
+    Route { level: 2, usage: "time set <timemarker:id?>", action: .Time },
+    Route { level: 2, usage: "time add <time:time>", action: .Time },
+    Route { level: 2, usage: "time {pause|resume}", action: .Time },
+    Route { level: 2, usage: "time rate <rate:float(0.00001..1000)>", action: .Time },
+    Route { level: 2, usage: "time query {time|gametime}", action: .Time },
+    Route { level: 2, usage: "time query <timeline:resource(minecraft:timeline)?> [repetition]", action: .Time },
+    Route { level: 2, usage: "time of <clock:resource(minecraft:world_clock)> set <time:time(0..)>", action: .Time },
+    Route { level: 2, usage: "time of <clock:resource(minecraft:world_clock)> set <timemarker:id?>", action: .Time },
+    Route { level: 2, usage: "time of <clock:resource(minecraft:world_clock)> add <time:time>", action: .Time },
+    Route { level: 2, usage: "time of <clock:resource(minecraft:world_clock)> {pause|resume}", action: .Time },
+    Route { level: 2, usage: "time of <clock:resource(minecraft:world_clock)> rate <rate:float(0.00001..1000)>", action: .Time },
+    Route { level: 2, usage: "time of <clock:resource(minecraft:world_clock)> query time", action: .Time },
+    Route { level: 2, usage: "time of <clock:resource(minecraft:world_clock)> query <timeline:resource(minecraft:timeline)?> [repetition]", action: .Time },
+    Route { level: 2, usage: "title <targets:players> {clear|reset}", action: .Title },
+    Route { level: 2, usage: "title <targets:players> {title|subtitle|actionbar} <title:text>", action: .Title },
+    Route {
+        level: 2
+        usage: "title <targets:players> times <fadeIn:time(0..)> <stay:time(0..)> <fadeOut:time(0..)>"
+        action: .Title
+    },
+    Route { level: 2, usage: "spreadplayers <center:vec2> <spreadDistance:float(0..)> <maxRange:float(1..)> <respectTeams:bool> <targets:entities>", action: .Spread },
+    Route { level: 2, usage: "spreadplayers <center:vec2> <spreadDistance:float(0..)> <maxRange:float(1..)> under <maxHeight:int> <respectTeams:bool> <targets:entities>", action: .Spread },
+    Route { level: 2, usage: "forceload {add|remove} <from:column_pos> [<to:column_pos>]", action: .ForceLoad },
+    Route { level: 2, usage: "forceload remove all", action: .ForceLoad },
+    Route { level: 2, usage: "forceload query [<pos:column_pos>]", action: .ForceLoad },
+    Route { level: 2, usage: "attribute <target:entity> <attribute:resource(minecraft:attribute)> get [<scale:double>]", action: .Attribute },
+    Route { level: 2, usage: "attribute <target:entity> <attribute:resource(minecraft:attribute)> base get [<scale:double>]", action: .Attribute },
+    Route { level: 2, usage: "attribute <target:entity> <attribute:resource(minecraft:attribute)> base set <value:double>", action: .Attribute },
+    Route { level: 2, usage: "attribute <target:entity> <attribute:resource(minecraft:attribute)> base reset", action: .Attribute },
+    Route {
+        level: 2
+        usage: "attribute <target:entity> <attribute:resource(minecraft:attribute)> modifier add <id:id> <value:double> {add_value|add_multiplied_base|add_multiplied_total}"
+        action: .Attribute
+    },
+    Route { level: 2, usage: "attribute <target:entity> <attribute:resource(minecraft:attribute)> modifier remove <id:id?>", action: .Attribute },
+    Route { level: 2, usage: "attribute <target:entity> <attribute:resource(minecraft:attribute)> modifier value get <id:id?> [<scale:double>]", action: .Attribute },
+    Route {
+        level: 2
+        usage: "fillbiome <from:block_pos> <to:block_pos> <biome:resource(minecraft:worldgen/biome)> [replace <filter:resource_or_tag(minecraft:worldgen/biome)>]"
+        action: .FillBiome
+    },
+    Route { level: 2, usage: "function <name:function?> [<arguments:compound>]", action: .Function },
+    Route { level: 2, usage: "place feature <feature:feature> [<pos:block_pos>]", action: .Place },
+    Route {
+        level: 2, usage: "place jigsaw <pool:pool> <target:id> <max_depth:int(1..20)> [<position:block_pos>]", action: .Place
+    },
+    Route { level: 2, usage: "place structure <structure:structure_name> [<pos:block_pos>]", action: .Place },
+    Route {
+        level: 2, action: .Place
+        usage: "place template <template:id?> [<pos:block_pos> [<rotation:template_turn> [<mirror:template_mirror> [<integrity:float(0..1)> [<seed:int> [strict]]]]]]"
+    },
+    Route { level: 2, usage: "fetchprofile name <name:greedy>", action: .FetchProfile },
+    Route { level: 2, usage: "fetchprofile id <id:uuid>", action: .FetchProfile },
+    Route { level: 2, usage: "fetchprofile entity <entity:entity>", action: .FetchProfile },
+    Route { level: 2, usage: "locate structure <structure:structure?>", action: .Locate },
+    Route { level: 2, usage: "locate biome <biome:resource_or_tag(minecraft:worldgen/biome)>", action: .Locate },
+    Route { level: 2, usage: "locate poi <poi:resource_or_tag(minecraft:point_of_interest_type)>", action: .Locate },
+    Route { level: 2, usage: "return <value:int>", action: .Return },
+    Route { level: 2, usage: "return fail", action: .Return },
+    Route { level: 2, usage: "return run -> /", action: .Return },
+    Route { level: 2, usage: "reload", action: .Reload },
+    Route { level: 2, usage: "datapack list [{available|enabled}]", action: .DataPack },
+    Route { level: 2, usage: "datapack enable <name:quoted?> [{first|last}]", action: .DataPack },
+    Route { level: 2, usage: "datapack enable <name:quoted> {after|before} <existing:quoted?>", action: .DataPack },
+    Route { level: 2, usage: "datapack disable <name:quoted?>", action: .DataPack },
+    Route { level: 4, usage: "datapack create <id:quoted> <description:text>", action: .DataPack },
+    Route { level: 2, usage: "data get {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} [<path:nbt_path> [<scale:double>]]", action: .Data },
+    Route { level: 2, usage: "data merge {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} <nbt:compound>", action: .Data },
+    Route { level: 2, usage: "data remove {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} <path:nbt_path>", action: .Data },
+    Route { level: 2, usage: "data modify {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} <targetPath:nbt_path> {set|append|prepend|merge|insert~<index:int>} from {block~<source:block_pos>|entity~<source:entity>|storage~<source:id?>} [<sourcePath:nbt_path>]", action: .Data },
+    Route { level: 2, usage: "data modify {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} <targetPath:nbt_path> {set|append|prepend|merge|insert~<index:int>} string {block~<source:block_pos>|entity~<source:entity>|storage~<source:id?>} [<sourcePath:nbt_path> [<start:int> [<end:int>]]]", action: .Data },
+    Route { level: 2, usage: "data modify {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} <targetPath:nbt_path> {set|append|prepend|merge|insert~<index:int>} compute default {integer~<provider:whole_number(nothing)?>|float~<provider:fraction_number(nothing)?>}", action: .Data },
+    Route { level: 2, usage: "data modify {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} <targetPath:nbt_path> {set|append|prepend|merge|insert~<index:int>} compute block <computePos:block_pos> {integer~<provider:whole_number(block)?>|float~<provider:fraction_number(block)?>}", action: .Data },
+    Route { level: 2, usage: "data modify {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} <targetPath:nbt_path> {set|append|prepend|merge|insert~<index:int>} compute entity <computeTarget:entity> {integer~<provider:whole_number(entity)?>|float~<provider:fraction_number(entity)?>}", action: .Data },
+    Route { level: 2, usage: "data modify {block~<target:block_pos>|entity~<target:entity>|storage~<target:id?>} <targetPath:nbt_path> {set|append|prepend|merge|insert~<index:int>} value <value:nbt>", action: .Data },
+    Route { level: 2, usage: "function <name:function?> with {block~<source:block_pos>|entity~<source:entity>|storage~<source:id?>} [<path:nbt_path>]", action: .Function },
+    Route { level: 2, usage: "loot {give~<players:players>|insert~<targetPos:block_pos>|spawn~<targetPos:vec3>} {fish~<loot_table:fishing_loot?>|mine} <pos:block_pos> [{mainhand|offhand|<tool:item>}]", action: .Loot },
+    Route { level: 2, usage: "loot {give~<players:players>|insert~<targetPos:block_pos>|spawn~<targetPos:vec3>} {loot~<loot_table:chest_loot?>|kill~<target:entity>}", action: .Loot },
+    Route { level: 2, usage: "loot replace {block~<targetPos:block_pos>|entity~<entities:entities>} <slot:one_slot> {fish~<loot_table:fishing_loot?>|mine} <pos:block_pos> [{mainhand|offhand|<tool:item>}]", action: .Loot },
+    Route { level: 2, usage: "loot replace {block~<targetPos:block_pos>|entity~<entities:entities>} <slot:one_slot> {loot~<loot_table:chest_loot?>|kill~<target:entity>}", action: .Loot },
+    Route { level: 2, usage: "loot replace {block~<targetPos:block_pos>|entity~<entities:entities>} <slot:one_slot> <count:int(0..)> {fish~<loot_table:fishing_loot?>|mine} <pos:block_pos> [{mainhand|offhand|<tool:item>}]", action: .Loot },
+    Route { level: 2, usage: "loot replace {block~<targetPos:block_pos>|entity~<entities:entities>} <slot:one_slot> <count:int(0..)> {loot~<loot_table:chest_loot?>|kill~<target:entity>}", action: .Loot },
+    Route { level: 2, usage: "schedule function <name:function?> <time:time(0..)> [{append|replace}]", action: .Schedule },
+    Route { level: 2, usage: "schedule clear <function:id?>", action: .Schedule },
+    Route { level: 2, usage: "effect clear [<targets:entities> [<effect:resource_or_tag(minecraft:mob_effect)>]]", action: .Effect },
+    Route { level: 2, usage: "effect give <targets:entities> <effect:resource_or_tag(minecraft:mob_effect)> [<seconds:int(1..1000000)> [<amplifier:int(0..255)> [<hideParticles:bool>]]]", action: .Effect },
+    Route { level: 2, usage: "effect give <targets:entities> <effect:resource_or_tag(minecraft:mob_effect)> infinite [<amplifier:int(0..255)> [<hideParticles:bool>]]", action: .Effect },
+    Route { level: 2, usage: "worldborder get", action: .WorldBorder },
+    Route { level: 2, usage: "worldborder {add|set} <distance:double(-59999968..59999968)> [<time:time(0..)>]", action: .WorldBorder },
+    Route { level: 2, usage: "worldborder center <pos:vec2>", action: .WorldBorder },
+    Route { level: 2, usage: "worldborder damage amount <damagePerBlock:float(0..)>", action: .WorldBorder },
+    Route { level: 2, usage: "worldborder damage buffer <distance:float(0..)>", action: .WorldBorder },
+    Route { level: 2, usage: "worldborder warning distance <distance:int(0..)>", action: .WorldBorder },
+    Route { level: 2, usage: "worldborder warning time <time:time(0..)>", action: .WorldBorder },
+    Route { level: 2, usage: "weather {clear|rain|thunder} [<duration:time(1..)>]", action: .Weather },
+    Route { level: 2, usage: "xp -> experience", action: .Experience },
+    Route { level: 3, usage: "ban <targets:profiles> [<reason:message>]", action: .Ban },
+    Route { level: 3, usage: "ban-ip <target:word> [<reason:message>]", action: .BanAddress },
+    Route { level: 3, usage: "banlist [{ips|players}]", action: .BanList },
+    Route { level: 3, usage: "setidletimeout <minutes:int(0..)>", action: .IdleTimeout },
+    Route { level: 3, usage: "tick {query|freeze|unfreeze}", action: .Tick },
+    Route { level: 3, usage: "tick rate <rate:float(1..10000)?>", action: .Tick },
+    Route { level: 3, usage: "tick step [{stop}]", action: .Tick },
+    Route { level: 3, usage: "tick step <time:time(1..)?>", action: .Tick },
+    Route { level: 3, usage: "tick sprint stop", action: .Tick },
+    Route { level: 3, usage: "tick sprint <time:time(1..)?>", action: .Tick },
+    Route { level: 3, usage: "deop <targets:profiles?>", action: .Deop },
+    Route { level: 3, usage: "kick <targets:players> [<reason:message>]", action: .Kick },
+    Route { level: 3, usage: "op <targets:profiles?>", action: .Op },
+    Route { level: 3, usage: "pardon <targets:profiles?>", action: .Pardon },
+    Route { level: 3, usage: "pardon-ip <target:word?>", action: .PardonAddress },
+    Route { level: 3, usage: "whitelist {on|off|list|reload}", action: .Whitelist },
+    Route { level: 3, usage: "whitelist add <targets:profiles?>", action: .Whitelist },
+    Route { level: 3, usage: "whitelist remove <targets:profiles?>", action: .Whitelist },
+    Route { level: 4, usage: "save-all [flush]", action: .SaveAll },
+    Route { level: 4, usage: "save-off", action: .SaveOff },
+    Route { level: 4, usage: "save-on", action: .SaveOn },
+    Route { level: 4, usage: "stop", action: .Stop },
+]
+
+/// All commands, and what clients are told about them.
+pub struct Commands {
+    pub tree: command.Tree
+    actions: Vec<Action>
+    /// The packet for each permission level, made when the first player needs it.
+    packets: Vec<Option<protocol.Packets>>
+}
+
+/// Why a command did nothing, for the one who typed it.
+pub struct Refusal {
+    pub reason: protocol.Text
+    /// The command goes on or runs again once an answer is here, so there is nothing to say yet.
+    pub is_waiting: bool = false
+    /// Nobody hears of it.
+    pub is_silent: bool = false
+    /// The byte of the line up to which it was fine, if that says something.
+    pub at: Option<u64> = Option.None
+}
+
+pub fn Refusal.silent() -> Refusal { Refusal { reason: protocol.Text.literal(""), is_silent: true } }
+
+/// The command goes on once an answer is here.
+pub fn Refusal.waiting() -> Refusal { Refusal { reason: protocol.Text.literal(""), is_waiting: true } }
+
+pub fn Refusal.new(key: str, move args: Vec<protocol.Text> = []) -> Refusal {
+    Refusal { reason: protocol.Text.translated(key, move args) }
+}
+
+/// For whom and from where a command runs. `execute` changes all but who hears the answer.
+@derive(Copy)
+pub struct Source {
+    /// The player who typed it, by their place in `game.players`, or `None` for the server's console.
+    pub typist: Option<u64>
+    pub hearer: Hearer = .Typist
+    /// What `@s` means.
+    pub who: Option<Target>
+    pub level: u8
+    pub dimension: world.Dimension
+    pub position: world.Vec3
+    pub rotation: world.Rotation
+    /// Whether `^` coordinates and `facing` count from the eyes.
+    pub from_eyes: bool
+    /// How far the eyes of `who` are above their feet.
+    pub eye_height: f64
+    /// Nobody hears what comes of it, as inside functions.
+    pub silent: bool = false
+    /// The last `execute store` on the way here, by its place in `game.stores`.
+    pub store: Option<u64> = .None
+    /// The function that the command is in, by its place in `Runs.calls`.
+    pub frame: Option<u64> = .None
+    /// Whether that function returns what the command comes to.
+    pub returns: bool = false
+}
+
+pub fn Commands.new(catalog: advancements.Catalog, tags: gamedata.Tags = .{}) -> Commands {
+    let tree = command.Tree.new()
+    tree.tags = tags.clone()
+    let known: Set<str> = []
+    for name in catalog.names() { known.insert(name.clone()) }
+    tree.know_advancements(known)
+    let actions: Vec<Action> = []
+    for route in ROUTES {
+        tree.add(actions.len().to_u32(), route.level, route.usage)
+        actions.push(route.action)
+    }
+    // Every way to say where, with every way to say what.
+    for blocks in ["", "from <sourceDimension:dimension> "] {
+        for to in ["", "to <targetDimension:dimension> "] {
+            for strict in ["", "strict "] {
+                let start = "clone $blocks<begin:block_pos> <end:block_pos> $to<destination:block_pos>"
+                let ways = [
+                    if strict.is_empty() { "$start [{replace|masked} [{force|move|normal}]]" } else {
+                        "$start [strict [{replace|masked} [{force|move|normal}]]]"
+                    },
+                    "$start ${strict}filtered <filter:block_predicate> [{force|move|normal}]",
+                ]
+                for usage in ways {
+                    tree.add(actions.len().to_u32(), OPERATOR, usage)
+                    actions.push(.Clone)
+                }
+            }
+        }
+    }
+    for rule in world.GameRule.all() {
+        let value = match rule.kind() {
+            .Flag => "bool",
+            .Number { min, max } => if max == std.i32.MAX { "int($min..)" } else { "int($min..$max)" },
+        }
+        let full = rule.name()
+        for name in [full.replace("minecraft:", ""), full.clone()] {
+            tree.add(actions.len().to_u32(), OPERATOR, "gamerule $name [<value:$value>]")
+            actions.push(.GameRule)
+        }
+    }
+    Commands { tree, actions, packets: Vec.filled(5, .None) }
+}
+
+/// Adds a command that not every server has.
+pub fn Commands.add_route(mut commands: Commands, usage: str, level: u8, action: Action) {
+    commands.tree.add(commands.actions.len().to_u32(), level, usage)
+    commands.actions.push(action)
+    commands.packets = Vec.filled(5, .None)
+}
+
+/// Runs a command, given without its slash.
+pub fn Game.run_command(mut game: Game, who: u64, line: str) {
+    if !is_allowed_text(line) {
+        game.kick(who, protocol.Text.translated("multiplayer.disconnect.illegal_characters"))
+        return
+    }
+    game.run_line(line, game.source_of_player(who))
+}
+
+/// What commands go by that a player causes.
+pub fn Game.source_of_player(game: Game, who: u64) -> Source {
+    let player = game.players[who]
+    Source {
+        typist: .Some(who), who: .Some(.Player(who)), level: player.level, dimension: player.dimension
+        position: player.position, rotation: player.rotation, from_eyes: false
+        eye_height: player.eye_height()
+    }
+}
+
+/// Runs a command for a player that they did not type, such as one on a sign.
+pub fn Game.run_quietly(mut game: Game, who: u64, line: str, position: world.Vec3, level: u8) {
+    let source = Source {
+        typist: .None, who: .Some(.Player(who)), level, dimension: game.players[who].dimension
+        position, rotation: world.Rotation { yaw: 0.0, pitch: 0.0 }, from_eyes: false
+        eye_height: game.players[who].eye_height(), silent: true
+    }
+    game.run_line(if line.starts_with("/") { line[1..line.len()].clone() } else { line.clone() }, source)
+}
+
+/// Runs what was typed at the server's console, with or without a slash.
+pub fn Game.run_console(mut game: Game, typed: str) {
+    let line = typed.trim()
+    if line.starts_with("/") { line = line[1..line.len()].clone() }
+    if line.is_empty() { return }
+    game.run_line(line, game.console_source())
+}
+
+/// The server itself, as whoever a command comes from.
+pub fn Game.console_source(game: Game) -> Source {
+    Source {
+        typist: .None, who: .None, level: 4, dimension: game.spawn_dimension
+        position: game.spawn, rotation: world.Rotation { yaw: 0.0, pitch: 0.0 }, from_eyes: false
+        eye_height: 0.0
+    }
+}
+
+/// Runs a line without its slash.
+pub fn Game.run_line(mut game: Game, line: str, source: Source) {
+    game.lookups.begin(line)
+    let back = game.here
+    game.start_running()
+    match (try game.commands.tree.parse(line, source.level)) {
+        .Ok(stages) => {
+            if trouble_in(game.runs.library.loot, stages) is .Some(refusal) {
+                game.refuse(source, refusal)
+                return
+            }
+            if source.hearer is .Block {
+                game.stores.push(Store { place: .Successes, counts: false, before: .None })
+                game.run_stages(stages, Source { store: .Some(0), ..source })
+            } else {
+                game.run_stages(stages, source)
+            }
+            game.go_on()
+        }
+        .Err(error) => {
+            game.tell(source, failure(error.reason.clone()))
+            if error.placed { game.tell(source, failure(error.context(line))) }
+        }
+    }
+    game.enter(back)
+}
+
+/// Every stage but the last says for whom and where the next one runs.
+pub fn Game.run_stages(mut game: Game, stages: [command.Stage], source: Source) {
+    game.run_rest(stages, [source], false)
+}
+
+/// Runs what is left of a line for each source. Vanilla keeps quiet about failures once a command may run several
+/// times, which `forked` says.
+pub fn Game.run_rest(mut game: Game, stages: [command.Stage], from: [Source], forked: bool) {
+    let sources = from.to_vec()
+    let forked = forked
+    for i in 0..stages.len - 1 {
+        let stage = stages[i]
+        if asks_functions(stage) {
+            game.ask_functions(stage, sources, stages[i + 1..stages.len])
+            return
+        }
+        let next: Vec<Source> = []
+        for from_ in sources {
+            game.enter(from_.dimension)
+            match (try game.execute(from_, stage)) {
+                .Ok(found) => { for each in found { next.push(each) } }
+                .Err(refusal) => {
+                    if !forked { game.refuse(from_, refusal) }
+                }
+            }
+        }
+        let most = game.rules.number(.MaxCommandForks).to_u64()
+        if next.len() > most {
+            game.refuse(from[0], Refusal.new("command.forkLimit", [protocol.Text.literal("$most")]))
+            return
+        }
+        if may_fork(stage) { forked = true }
+        sources = next
+    }
+    game.count_commands(std.num.max(sources.len(), 1))
+    game.run_last(stages[stages.len - 1], sources, forked)
+}
+
+/// Runs the end of a line for each source, and gets the functions ready that it calls.
+pub fn Game.run_last(mut game: Game, last: command.Stage, sources: [Source], forked: bool) {
+    for i in 0..sources.len {
+        let from_ = sources[i]
+        game.enter(from_.dimension)
+        // A limit may have stopped the functions that a condition asked.
+        if game.runs.halted { return }
+        let returns = from_.returns || last.words[0] == "return"
+        if returns { game.end_function(from_) }
+        let end = CommandEnd { done: false, result: 0 }
+        game.runs.comes_later = false
+        match (try game.perform(from_, last)) {
+            .Ok(result) => {
+                if game.runs.comes_later { continue }
+                end = CommandEnd { done: true, result }
+            }
+            .Err(refusal) => {
+                if game.runs.pausing is .Some(_) {
+                    game.runs.rest = .Some(Rest { last: last.clone(), sources: sources[i..sources.len].to_vec(), forked })
+                    return
+                }
+                if !forked || refusal.is_waiting { game.refuse(from_, refusal) }
+                // What waits for an answer from elsewhere runs again and is stored then.
+                if refusal.is_waiting { continue }
+            }
+        }
+        game.store(from_, end)
+        if returns && from_.frame is .Some(at) { game.hand_up(at, end) }
+        // Of several, only the first runs what `/return run` returns.
+        if from_.returns { break }
+    }
+    game.start_waiting()
+}
+
+/// Whether a stage of `execute` can run the rest of the line several times or not at all.
+priv fn may_fork(stage: command.Stage) -> bool {
+    match stage.words[1].clone() {
+        "as" | "at" | "if" | "unless" | "on" => true,
+        "positioned" | "rotated" => stage.said("as"),
+        "facing" => stage.said("entity"),
+        _ => false,
+    }
+}
+
+/// Runs a command and answers its result, which is 1 unless the command set another.
+priv fn Game.perform(mut game: Game, source: Source, stage: command.Stage) -> i32 fails { Refusal } {
+    game.result = 1
+    match game.commands.actions[stage.route.to_u64()] {
+        .Advancement => game.command_advancement(source, stage)?,
+        .Ban => game.command_ban(source, stage)?,
+        .BanAddress => game.command_ban_address(source, stage)?,
+        .BanList => game.command_ban_list(source, stage),
+        .Damage => game.command_damage(source, stage)?,
+        .Kill => game.command_kill(source, stage)?,
+        .DefaultGameMode => game.command_default_mode(source, stage),
+        .Deop => game.command_deop(source, stage)?,
+        .Clone => game.command_clone(source, stage)?,
+        .Particle => game.command_particle(source, stage)?,
+        .PlaySound => game.command_play_sound(source, stage)?,
+        .Spectate => game.command_spectate(source, stage)?,
+        .Recipe => game.command_recipe(source, stage)?,
+        .Ride => game.command_ride(source, stage)?,
+        .Item => game.command_item(source, stage)?,
+        .StopSound => game.command_stop_sound(source, stage)?,
+        .Clear => game.command_clear(source, stage)?,
+        .Difficulty => game.command_difficulty(source, stage)?,
+        .Enchant => game.command_enchant(source, stage)?,
+        .Execute => game.command_condition(source, stage)?,
+        .Experience => game.command_experience(source, stage)?,
+        .Fill => game.command_fill(source, stage)?,
+        .GameMode => game.command_mode(source, stage)?,
+        .GameRule => game.command_rule(source, stage)?,
+        .Give => game.command_give(source, stage)?,
+        .Help => game.command_help(source, stage)?,
+        .Kick => game.command_kick(source, stage)?,
+        .List => game.command_list(source, stage),
+        .Me => game.command_me(source, stage)?,
+        .Message => game.command_message(source, stage)?,
+        .Op => game.command_op(source, stage)?,
+        .Pardon => game.command_pardon(source, stage)?,
+        .PardonAddress => game.command_pardon_address(source, stage)?,
+        .Random => game.command_random(source, stage)?,
+        .RandomReset => game.command_random_reset(source, stage),
+        .SaveAll => game.command_save_all(source),
+        .SaveOff => game.command_save_off(source)?,
+        .SaveOn => game.command_save_on(source)?,
+        .Seed => game.command_seed(source),
+        .Stopwatch => game.command_stopwatch(source, stage)?,
+        .PostEffect => game.command_post_effect(source, stage)?,
+        .Dialog => game.command_dialog(source, stage)?,
+        .Compute => game.command_compute(source, stage)?,
+        .Swing => game.command_swing(source, stage)?,
+        .Transfer => game.command_transfer(source, stage)?,
+        .Version => game.command_version(source),
+        .Waypoint => game.command_waypoint(source, stage)?,
+        .Stop => game.command_stop(source),
+        .Summon => game.command_summon(source, stage)?,
+        .Say => game.command_say(source, stage)?,
+        .SetBlock => game.command_set_block(source, stage)?,
+        .SetWorldSpawn => game.command_world_spawn(source, stage)?,
+        .SpawnPoint => game.command_spawn_point(source, stage)?,
+        .Tag => game.command_tag(source, stage)?,
+        .Team => game.command_team(source, stage)?,
+        .TeamMessage => game.command_team_message(source, stage)?,
+        .Objectives => game.command_objectives(source, stage)?,
+        .Scores => game.command_scores(source, stage)?,
+        .Trigger => game.command_trigger(source, stage)?,
+        .BossBar => game.command_boss_bar(source, stage)?,
+        .Rotate => game.command_rotate(source, stage)?,
+        .IdleTimeout => game.command_idle_timeout(source, stage),
+        .Teleport => game.command_teleport(source, stage)?,
+        .TellRaw => game.command_tell_raw(source, stage)?,
+        .Tick => game.command_tick(source, stage)?,
+        .Time => game.command_time(source, stage)?,
+        .Title => game.command_title(source, stage)?,
+        .Weather => game.command_weather(source, stage),
+        .Whitelist => game.command_whitelist(source, stage)?,
+        .WorldBorder => game.command_border(source, stage)?,
+        .FillBiome => game.command_fill_biome(source, stage)?,
+        .Function => game.command_function(source, stage)?,
+        .Place => game.command_place(source, stage)?,
+        .FetchProfile => game.command_fetchprofile(source, stage)?,
+        .Locate => game.command_locate(source, stage)?,
+        .Return => game.command_return(stage)?,
+        .Data => game.command_data(source, stage)?,
+        .Loot => game.command_loot(source, stage)?,
+        .Schedule => game.command_schedule(source, stage)?,
+        .DataPack => game.command_data_pack(source, stage)?,
+        .Reload => game.command_reload(source),
+        .Attribute => game.command_attribute(source, stage)?,
+        .Effect => game.command_effect(source, stage)?,
+        .Spread => game.command_spread(source, stage)?,
+        .ForceLoad => game.command_forceload(source, stage)?,
+        .Plugin => game.command_plugin(source, stage)?,
+        .Plugins => game.command_plugins(source),
+    }
+    game.result
+}
+
+/// What was typed for an argument that is a word or a text, or nothing if the command ended before.
+pub fn typed_text(stage: command.Stage, name: str) -> str {
+    if stage.find(name) is .Some(value) && value is .Text(typed) { typed.clone() } else { "" }
+}
+
+/// What the console calls itself.
+pub const CONSOLE: str = "Server"
+
+/// The name of whoever a command runs as.
+pub fn Game.speaker(game: Game, source: Source) -> protocol.Text {
+    match source.who {
+        .Some(target) => game.name_text(target),
+        .None if source.hearer is .Block => game.block_run.name.clone(),
+        .None => protocol.Text.literal(source.own_name()),
+    }
+}
+
+/// What a source calls itself that is neither a player nor an entity.
+pub fn Source.own_name(source: Source) -> str {
+    match source.hearer {
+        .Typist => CONSOLE,
+        // A name that someone gave it is a text, which this has no place for.
+        .Block => NAMELESS,
+        .Remote { .. } => REMOTE,
+        .Plugin => CONSOLE,
+    }
+}
+
+/// Shows whoever typed the command a line.
+pub fn Game.tell(mut game: Game, source: Source, text: protocol.Text) {
+    if source.silent { return }
+    match (source.hearer, source.typist) {
+        (.Block, _) => game.note_output(text),
+        (.Remote { call, .. }, _) => {
+            // Whoever is gone leaves the answer to the console.
+            if !game.remote.hear(call, console_line(text)) { game.log(text) }
+        }
+        (.Plugin, _) => if !game.plugins.hear(console_line(text)) { game.log(text) },
+        (.Typist, .Some(who)) => game.players[who].out.message(text),
+        (.Typist, .None) => game.log(text),
+    }
+}
+
+/// Answers whoever typed the command. The rule is only about players and command blocks.
+pub fn Game.answer(mut game: Game, source: Source, text: protocol.Text) {
+    if source.typist is .None && !(source.hearer is .Block) || game.rules.on(.SendCommandFeedback) { game.tell(source, text) }
+}
+
+/// Answers whoever typed the command and shows other operators what they did.
+pub fn Game.report(mut game: Game, source: Source, text: protocol.Text) {
+    if source.silent { return }
+    game.answer(source, text)
+    if !game.may_inform(source) { return }
+    let shown = protocol.Text.translated("chat.type.admin", [game.speaker(source), text.clone()])
+    let is_console = source.hearer is .Typist && source.typist is .None
+    if !is_console && game.rules.on(.LogAdminCommands) { game.log(shown) }
+    if !game.rules.on(.SendCommandFeedback) { return }
+    let packets = game.packets()
+    packets.message(shown.with_color(.Gray).italic())
+    for i in 0..game.players.len() {
+        if source.typist != .Some(i) && game.players[i].level >= OPERATOR { game.players[i].out.append(packets) }
+    }
+}
+
+/// Whether operators hear what a command from here did.
+priv fn Game.may_inform(game: Game, source: Source) -> bool {
+    match source.hearer {
+        .Typist => source.typist is .Some(_) || game.config.console_informs,
+        .Remote { .. } => game.config.rcon_informs,
+        // They would hear of every step that a plugin takes.
+        .Plugin => false,
+        .Block => game.rules.on(.CommandBlockOutput) && game.block_run.tracks,
+    }
+}
+
+pub fn Game.refuse(mut game: Game, source: Source, refusal: Refusal) {
+    if refusal.is_waiting { game.remote.wait(source) }
+    if refusal.is_waiting || refusal.is_silent { return }
+    game.tell(source, failure(refusal.reason.clone()))
+    if refusal.at is .Some(at) {
+        let error = command.SyntaxError { reason: refusal.reason.clone(), at, placed: true }
+        game.tell(source, failure(error.context(game.lookups.line)))
+    }
+}
+
+pub fn failure(move reason: protocol.Text) -> protocol.Text {
+    protocol.Text.literal("").with_color(.Red).then(reason)
+}
+
+/// Gives a player a permission level, from 0 to 4, and the commands that come with it.
+pub fn Game.set_level(mut game: Game, who: u64, level: u8)
+    requires level <= 4
+{
+    game.players[who].level = level
+    if game.commands.packets[level.to_u64()] is .None {
+        let made = game.packets()
+        made.commands(game.commands.tree.for_client(level))
+        game.commands.packets[level.to_u64()] = .Some(made)
+    }
+    game.players[who].out.permission_level(game.players[who].entity, level)
+    if game.commands.packets[level.to_u64()] is .Some(packet) { game.players[who].out.append(packet) }
+}
+
+/// Completes the last word of a line, which starts with a slash as in the chat's input.
+pub fn Game.suggest(mut game: Game, who: u64, request: u32, line: str) {
+    let level = game.players[who].level
+    let words: Vec<str> = []
+    let start: u64 = 0
+    let length: u64 = 0
+    // Only commands complete. A client that asks about anything else still gets its answer.
+    if line.starts_with("/") {
+        let rest = line[1..line.len()].clone()
+        if game.commands.tree.completion(rest, level) is .Some(wanted) {
+            words = [word.clone() for word in game.completions(who, wanted) if is_suggested(wanted.typed, word)]
+            words.sort()
+            if !words.is_empty() {
+                start = protocol.wire.utf16_length(line[0..wanted.start + 1])
+                length = protocol.wire.utf16_length(wanted.typed)
+            }
+        }
+    }
+    game.players[who].out.command_suggestions(request, start.to_u32(), length.to_u32(), words)
+}
+
+/// Everything that the argument could be.
+priv fn Game.completions(game: Game, who: u64, wanted: command.Completion) -> Vec<str> {
+    match wanted.argument {
+        _ if wanted.words[wanted.words.len() - 1] == "storage" => game.storage.names(),
+        "id" if wanted.words.contains("stopwatch") => game.stopwatches.names(),
+        "timemarker" => if wanted.words.contains("of") { [] } else { [marker.name.clone() for marker in TIME_MARKERS] },
+        "timeline" => {
+            let registry = gamedata.registry.TIMELINE
+            [registry.entry_name(id) for id in 0..registry.len()]
+        }
+        "rate" => ["20"],
+        "time" => if wanted.words.contains("sprint") { ["60s", "1d", "3d"] } else { ["1t", "1s"] },
+        "name" if wanted.words[0] == "datapack" => game.pack_names(wanted.words.contains("disable")),
+        "existing" => game.pack_names(true),
+        "name" if wanted.words.contains("function") => game.function_names(),
+        "name" => {
+            let tags: Vec<str> = []
+            for player in game.players {
+                for tag in player.tags.items_view() { if !tags.contains(tag) { tags.push(tag.clone()) } }
+            }
+            for entity in game.entities.list {
+                for tag in entity.tags.items_view() { if !tags.contains(tag) { tags.push(tag.clone()) } }
+            }
+            tags
+        }
+        "advancement" => game.catalog.names(),
+        "criterion" if wanted.words[0] == "advancement" => match game.catalog.find(wanted.text("advancement")) {
+            .Some(id) => [one.name.clone() for one in game.catalog.node_view(id).advancement.criteria],
+            .None => [],
+        },
+        "function" => {
+            let names: Vec<str> = []
+            for plan in game.schedule { if !names.contains(plan.name) { names.push(plan.name.clone()) } }
+            names
+        }
+        "loot_table" => game.loot_table_names(),
+        "modifier" => game.runs.library.loot.names("item_modifier"),
+        "predicate" => game.runs.library.loot.names("predicate"),
+        "provider" => game.runs.library.loot.names(if wanted.words.contains("float") { "context_float_provider" } else { "context_int_provider" }),
+        "structure" if wanted.words[0] == "place" => game.worldgen_names(.Structure),
+        "pool" => game.worldgen_names(.Pool),
+        "feature" => game.worldgen_names(.Feature),
+        "template" => game.buildings.names(),
+        "structure" => game.structures.completions(),
+        "recipe" => [recipe.name() for recipe in book_recipes()],
+        "id" if wanted.words[0] == "attribute" => game.modifier_ids(),
+        "id" => [bar.name.clone() for bar in game.boss_bars],
+        "objective" => if wanted.words[0] == "trigger" { game.enabled_triggers(who) } else { [] },
+        "source" => [player.profile.name.clone() for player in game.players],
+        "members" => [player.profile.name.clone() for player in game.players],
+        "targets" | "target" => match wanted.words[0] {
+            "scoreboard" | "execute" => if wanted.words.contains("reset") || wanted.words.contains("get") {
+                game.scores.holders()
+            } else {
+                [player.profile.name.clone() for player in game.players]
+            }
+            "op" => [
+                player.profile.name.clone() for player in game.players if !game.access.is_operator(player.profile.id)
+            ],
+            "deop" => [account.name.clone() for account in game.access.operators()],
+            "pardon" => [ban.subject.clone() for (_, ban) in game.access.banned_players(game.now)],
+            "pardon-ip" => [ban.subject.clone() for ban in game.access.banned_addresses(game.now)],
+            "whitelist" => if wanted.words.contains("remove") {
+                [account.name.clone() for account in game.access.whitelist()]
+            } else {
+                [player.profile.name.clone() for player in game.players if !game.access.is_listed(player.profile.id)]
+            }
+            _ => [],
+        },
+        _ => [],
+    }
+}
+
+/// Whether what was typed begins the word or, like `day` in `minecraft:day`, one of its parts.
+/// Capitals do not matter.
+priv fn is_suggested(typed: str, word: str) -> bool {
+    let prefix = std.text.ascii_lower_str(typed)
+    let folded = std.text.ascii_lower_str(word)
+    let start: u64 = 0
+    while start + prefix.len() <= folded.len() {
+        if folded[start..folded.len()].starts_with(prefix) { return true }
+        // On to the next part.
+        while start < folded.len() && !(folded.byte(start) is ':' | '/' | '_' | '.') { start += 1 }
+        start += 1
+    }
+    false
+}

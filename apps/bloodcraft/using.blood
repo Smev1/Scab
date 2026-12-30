@@ -1,0 +1,277 @@
+/// Items that players use at nothing in particular. Many of them take time.
+namespace bloodcraft
+
+/// A player who keeps using an item.
+@derive(Copy)
+pub struct Use {
+    pub hand: protocol.Hand
+    pub item: gamedata.Item
+    pub ticks_left: u32
+}
+
+/// Ticks between two bites, as others hear them.
+priv const BITE_EVERY: u32 = 4
+/// How long a player shakes a bundle before they have to start again.
+priv const SHAKING_TICKS: u32 = 200
+/// Ticks after the first item before the others follow, one every two ticks.
+priv const FIRST_PAUSE: u32 = 10
+
+/// A right click with an item, at nothing in particular.
+pub fn Game.use_item(mut game: Game, who: u64, hand: protocol.Hand) {
+    if !game.players[who].is_active() || game.players[who].vitals.using is .Some(_) { return }
+    if game.place_boat(who, hand) || game.throw_held_item(who, hand) || game.use_bow(who, hand) { return }
+    if game.raise_trident(who, hand) || game.use_eye(who, hand) || game.use_rod(who, hand) { return }
+    if game.dangle_food(who, hand) || game.ride_rocket(who, hand) { return }
+    let .Some(stack) = game.players[who].item_in(hand) else { return }
+    let item = stack.item
+    if game.players[who].is_cooling(item, game.age) || game.raise_shield(who, hand, item) { return }
+    if combat.spear_of(item) is .Some(_) {
+        game.lower_spear(who, hand, item)
+        return
+    }
+    if is_held_up(item) {
+        game.hold_up(who, hand)
+        return
+    }
+    if items.is_bundle(item) {
+        game.start_using(who, Use { hand, item, ticks_left: SHAKING_TICKS })
+        return
+    }
+    if item == gamedata.item.MAP {
+        game.start_map(who, hand)
+        game.award_item(who, .Used, item)
+        return
+    }
+    if item == gamedata.item.KNOWLEDGE_BOOK {
+        game.study(who, hand)
+        return
+    }
+    if item == gamedata.item.WRITTEN_BOOK {
+        game.players[who].out.open_book(hand)
+        game.award_item(who, .Used, item)
+        return
+    }
+    let .Some(ticks) = item.consume_ticks() else { return }
+    if item.food() is .Some(food) {
+        let may_eat = game.players[who].mode is .Creative || game.players[who].vitals.hunger.can_eat(food)
+        if !may_eat { return }
+    }
+    game.start_using(who, Use { hand, item, ticks_left: ticks.to_u32() })
+}
+
+pub fn Game.start_using(mut game: Game, who: u64, use_: Use) {
+    game.players[who].vitals.using = .Some(use_)
+    game.show_use(who)
+}
+
+/// The player lets go of the button.
+pub fn Game.release_item(mut game: Game, who: u64) {
+    let .Some(use_) = game.players[who].vitals.using else { return }
+    game.stop_using(who)
+    if !game.players[who].is_active() || !game.players[who].still_holds(use_) { return }
+    if use_.item == gamedata.item.TRIDENT { game.release_trident(who, use_) } else { game.release_bow(who, use_) }
+    game.take_down_glass(who, use_)
+}
+
+/// Whether the item in use is still in the hand that uses it. Clients may swap it in the meantime.
+priv fn Player.still_holds(player: Player, use_: Use) -> bool {
+    player.item_in(use_.hand) is .Some(stack) && stack.item == use_.item
+}
+
+pub fn Game.stop_using(mut game: Game, who: u64) {
+    if game.players[who].vitals.using.take() is .Some(used) {
+        game.show_use(who)
+        game.emit_use(who, used.item)
+    }
+}
+
+/// Shows others whether the player's arm is raised to their mouth, and whether they spin.
+pub fn Game.show_use(mut game: Game, who: u64) {
+    let flags: u8 = match game.players[who].vitals.using {
+        .Some(use_) => if use_.hand is .Off { 3 } else { 1 },
+        .None => 0,
+    }
+    if game.players[who].vitals.spin is .Some(_) { flags |= 4 }
+    let packets = game.packets()
+    packets.entity_data(game.players[who].entity, [
+        protocol.EntityData { index: protocol.LIVING_FLAGS, value: .Byte(flags) },
+    ])
+    game.show_to_all(who, packets)
+}
+
+/// A tick of using an item.
+pub fn Game.keep_using(mut game: Game, who: u64) {
+    let .Some(use_) = game.players[who].vitals.using else { return }
+    if !game.players[who].still_holds(use_) {
+        game.stop_using(who)
+        return
+    }
+    game.note_use(who, use_.hand)
+    if is_bow(use_.item) || use_.item == gamedata.item.TRIDENT {
+        game.keep_drawing(who, use_)
+        return
+    }
+    if use_.item == gamedata.item.SHIELD {
+        game.keep_blocking(who, use_)
+        return
+    }
+    if game.players[who].item_in(use_.hand).to_owned() is .Some(held) { game.note_item(who, .UsingItem, held) }
+    if combat.spear_of(use_.item) is .Some(spear) {
+        game.keep_charging(who, use_, spear)
+        return
+    }
+    if is_held_up(use_.item) {
+        game.keep_holding_up(who, use_)
+        return
+    }
+    if use_.item == gamedata.item.BRUSH {
+        game.keep_brushing(who, use_)
+        return
+    }
+    if items.is_bundle(use_.item) {
+        let ticks = use_.ticks_left
+        if ticks == SHAKING_TICKS || ticks < SHAKING_TICKS - FIRST_PAUSE && ticks % 2 == 0 { game.shake_bundle(who, use_.hand) }
+        if ticks == 1 { game.stop_using(who) } else { game.players[who].vitals.using = .Some(Use { ticks_left: ticks - 1, ..use_ }) }
+        return
+    }
+    let left = use_.ticks_left - 1
+    if left > 0 {
+        game.players[who].vitals.using = .Some(Use { ticks_left: left, ..use_ })
+        let whole = (use_.item.consume_ticks() ?? 0).to_f32()
+        // The first bite takes a moment.
+        let is_chewing = whole - left.to_f32() > (whole * 0.21875).floor()
+        if left % BITE_EVERY == 0 && is_chewing && use_.item.consume_sound() is .Some(sound) {
+            game.eating_sound(who, sound)
+        }
+        return
+    }
+    let meal = game.players[who].item_in(use_.hand).to_owned()
+    if meal is .Some(stack) { game.note_item(who, .ConsumeItem, stack) }
+    if use_.item.consume_sound() is .Some(sound) { game.eating_sound(who, sound) }
+    if use_.item.food() is .Some(food) {
+        game.players[who].vitals.hunger.eat(food)
+        game.eating_sound(who, gamedata.sound.ENTITY_PLAYER_BURP)
+    }
+    let event = if is_drink(use_.item) { gamedata.game_event.DRINK } else { gamedata.game_event.EAT }
+    game.emit_by_player(event, who)
+    game.players[who].out.entity_event(game.players[who].entity, .FinishedUsing)
+    game.stop_using(who)
+    if move meal is .Some(stack) { game.feel_meal(who, stack) }
+    game.award_item(who, .Used, use_.item)
+    if game.players[who].mode is .Creative { return }
+    game.take_held(who, use_.hand)
+    if use_.item.remainder() is .Some(left_over) {
+        game.leave_over(who, use_.hand, items.ItemStack.new(left_over, 1))
+    }
+}
+
+priv fn is_drink(item: gamedata.Item) -> bool {
+    item.consume_sound() == .Some(gamedata.sound.ENTITY_GENERIC_DRINK)
+        || item.consume_sound() == .Some(gamedata.sound.ITEM_HONEY_BOTTLE_DRINK)
+}
+
+/// Lets a meal or a drink do what it does besides filling the stomach.
+priv fn Game.feel_meal(mut game: Game, who: u64, meal: items.ItemStack) {
+    let body = Patient.Player(who)
+    for dose in doses_in(meal) { let _ = game.treat(body, dose) }
+    for after in meal.item.aftermath() {
+        match after {
+            .Doses { dose, chance } => {
+                if game.entities.random.unit_f32() >= chance { continue }
+                let gamedata.Dose { effect: id, ticks, amplifier } = dose
+                let _ = game.treat(body, items.Effect { id, amplifier, ticks: ticks.to_i32() })
+            }
+            .Removes { effect } => {
+                let _ = game.end_effect(body, effect)
+            }
+            .Clears => {
+                let _ = game.end_all_effects(body)
+            }
+            .Teleports { diameter } => game.teleport_about(who, diameter.to_f64()),
+            .Sounds { sound } => game.play_sound(protocol.Sound {
+                sound, source: .Players, at: game.players[who].position
+            }),
+        }
+    }
+}
+
+/// What the components of a potion, a tipped arrow, a stew or an ominous bottle do to a body.
+pub fn doses_in(stack: items.ItemStack) -> Vec<items.Effect> {
+    let doses: Vec<items.Effect> = []
+    if stack.components.get_view(gamedata.component.POTION_CONTENTS) is .Some(.Potion(contents)) {
+        doses = contents.doses(stack.item.potion_scale())
+    }
+    if stack.components.get_view(gamedata.component.SUSPICIOUS_STEW_EFFECTS) is .Some(.StewEffects(effects)) {
+        for each in effects { doses.push(items.Effect { id: each.id, amplifier: 0, ticks: each.ticks.to_i32() }) }
+    }
+    if stack.item == gamedata.item.OMINOUS_BOTTLE {
+        let amplifier: u8 = 0
+        if stack.components.get_view(gamedata.component.OMINOUS_BOTTLE_AMPLIFIER) is .Some(.OminousBottle(strength)) {
+            amplifier = strength
+        }
+        doses.push(items.Effect { id: gamedata.effect.BAD_OMEN, amplifier, ticks: 120_000, particles: false })
+    }
+    doses
+}
+
+/// Takes a player to a random place with firm ground within a cube of this `diameter`, if there is one.
+priv fn Game.teleport_about(mut game: Game, who: u64, diameter: f64) {
+    let was = game.players[who].position
+    let reach = diameter / 2.0
+    let lowest = game.here.height().min_y().to_f64()
+    let highest = game.here.highest_exit().to_f64()
+    for _ in 0..TELEPORT_TRIES {
+        let x = was.x + game.entities.random.range_f64(-reach, reach)
+        let y = std.f64.clamp(was.y + game.entities.random.range_f64(-reach, reach), lowest, highest)
+        let z = was.z + game.entities.random.range_f64(-reach, reach)
+        let place = world.Vec3 { x, y, z }
+        let ground = game.ground_below(place, game.players[who].width(), game.players[who].height())
+        let .Some(to) = ground else { continue }
+        let packets = game.packets()
+        packets.entity_event(game.players[who].entity, .Teleported)
+        let _ = game.leave_seat(game.players[who].entity)
+        game.players[who].teleport_to(to)
+        game.emit(gamedata.game_event.TELEPORT, was, .Some(game.players[who].entity))
+        game.players[who].vitals.life.fallen = 0.0
+        game.update_view(who)
+        game.show_to_all(who, packets)
+        game.play_sound(protocol.Sound { sound: gamedata.sound.ITEM_CHORUS_FRUIT_TELEPORT, source: .Players, at: to })
+        return
+    }
+}
+
+priv const TELEPORT_TRIES: u32 = 16
+
+/// The first place to stand on the way down from `from_`, if something of this size fits there
+/// and stays dry.
+pub fn Game.ground_below(game: Game, from_: world.Vec3, width: f64, height: f64) -> Option<world.Vec3> {
+    let to = from_
+    loop {
+        let pos = world.Vec3 { y: to.y - 1.0, ..to }.block()
+        if pos.y < game.here.height().min_y() { return .None }
+        let state = game.chunks.block(pos)?
+        if gamedata.block_tag.ENTITIES_CAN_TELEPORT_TO.contains(gamedata.block_of(state).id) { break }
+        to.y -= 1.0
+    }
+    let body = physics.Body.at(to, width, height)
+    let depth = body.depth(game.chunks, 0.0)
+    if depth.water > 0.0 || depth.lava > 0.0 || !physics.is_free(game.chunks, body.bounds()) { return .None }
+    .Some(to)
+}
+
+/// Gives back the bowl or bottle of a meal: into the hand if that was the last one.
+pub fn Game.leave_over(mut game: Game, who: u64, hand: protocol.Hand, move stack: items.ItemStack) {
+    if game.players[who].item_in(hand) is .Some(_) {
+        game.give_or_drop(who, stack)
+    } else {
+        let slot = hand_slot(game.players[who], hand)
+        game.players[who].inventory[slot] = .Some(stack)
+    }
+}
+
+/// The player's own client makes these sounds itself.
+priv fn Game.eating_sound(mut game: Game, who: u64, sound: u16) {
+    let at = game.players[who].position
+    let pitch = 0.9 + game.entities.random.unit_f32() * 0.2
+    game.play_sound(protocol.Sound { sound, source: .Players, at, volume: 0.5, pitch }, .Some(who))
+}

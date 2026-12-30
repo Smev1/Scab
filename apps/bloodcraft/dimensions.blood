@@ -1,0 +1,165 @@
+/// The overworld, the Nether and the End. `Game.chunks`, `Game.entities` and `Game.border` are those of
+/// the dimension that the game works on, so rules need not say which one they mean. `Game.enter` turns
+/// to another one, which costs next to nothing.
+namespace bloodcraft
+
+/// What each dimension has of its own.
+pub struct Realm {
+    pub chunks: ChunkStore
+    pub entities: Entities
+    pub border: Border
+    pub kept: KeptChunks
+    /// As in `Game.sprouting`.
+    pub sprouting: Vec<world.BlockPos>
+    pub raids: Raids
+}
+
+pub fn Realm.new(dimension: world.Dimension, config: Config, time: i64, border: Border, move forced: ForcedChunks, move raids: Raids) -> Realm {
+    // Otherwise the same things would happen in all of them.
+    let seed = config.seed.wrapping_add(dimension.index())
+    Realm {
+        chunks: ChunkStore.new(config.compression_threshold, new_rules(time, seed), dimension, config.added.biomes.len())
+        entities: Entities.new(seed)
+        border
+        kept: KeptChunks { forced, awaited: [], spreads: [] }
+        sprouting: []
+        raids
+    }
+}
+
+/// Turns to a dimension. Whoever does this in the middle of something else turns back afterwards.
+pub fn Game.enter(mut game: Game, dimension: world.Dimension) {
+    if dimension == game.here { return }
+    let to = dimension.index()
+    std.mem.swap(mut game.chunks, mut game.parked[to].chunks)
+    std.mem.swap(mut game.entities, mut game.parked[to].entities)
+    std.mem.swap(mut game.border, mut game.parked[to].border)
+    std.mem.swap(mut game.kept, mut game.parked[to].kept)
+    std.mem.swap(mut game.sprouting, mut game.parked[to].sprouting)
+    std.mem.swap(mut game.raids, mut game.parked[to].raids)
+    // That put what the game worked on in the wrong place.
+    game.parked.swap(to, game.here.index())
+    game.here = dimension
+    for player in mut game.players { player.is_here = player.dimension == dimension && !player.in_credits }
+}
+
+/// Takes a player out of the dimension that they and the game are in, and puts them and the game in
+/// another. Their client and their position are up to the caller.
+pub fn Game.cross(mut game: Game, who: u64, to: world.Dimension) {
+    if to == game.here { return }
+    let _ = game.leave_seat(game.players[who].entity)
+    game.players[who].view.release_chunks(mut game.chunks)
+    game.players[who].dimension = to
+    // Else they could write on a sign in the same place over there.
+    game.players[who].writing = .None
+    game.enter(to)
+}
+
+/// The dimension of an entity that is no player. `.None` if nothing has this id.
+pub fn Game.dimension_of(game: Game, id: u32) -> Option<world.Dimension> {
+    if game.entities.place_of(id) is .Some(_) { return .Some(game.here) }
+    for dimension in world.DIMENSIONS {
+        if dimension != game.here && game.parked[dimension.index()].entities.place_of(id) is .Some(_) {
+            return .Some(dimension)
+        }
+    }
+    .None
+}
+
+/// An entity that is no player, whichever dimension it is in, even if it leaves the world at the end of
+/// this tick.
+pub fn Game.thing(game: Game, id: u32) -> Option<view Entity> {
+    let there = game.entities_around(id)?
+    .Some(there.list[there.place_of(id)?])
+}
+
+/// The entities of the dimension that one of them is in.
+pub fn Game.entities_around(game: Game, id: u32) -> Option<view Entities> {
+    let dimension = game.dimension_of(id)?
+    if dimension == game.here { return .Some(game.entities) }
+    .Some(game.parked[dimension.index()].entities)
+}
+
+/// Turns to the dimension that a target of a command is in.
+pub fn Game.visit(mut game: Game, target: Target) {
+    let dimension: Option<world.Dimension> = match target {
+        .Player(who) => .Some(game.players[who].dimension),
+        .Thing(id) => game.dimension_of(id),
+    }
+    if dimension is .Some(there) { game.enter(there) }
+}
+
+/// Whether anything can happen here: someone is around, or chunks are loaded or on their way, or wanted.
+pub fn Game.is_awake(game: Game) -> bool {
+    game.chunks.is_in_use() || !game.kept.awaited.is_empty() || !game.kept.spreads.is_empty() || game.players.any({ player => player.is_here })
+}
+
+/// Takes in what a worker finished.
+pub fn Game.install_chunk(mut game: Game, move answer: ChunkAnswer) {
+    let ChunkAnswer { dimension, result } = move answer
+    if result is .Searched(_) {
+        if move result is .Searched(done) { game.finish_search(move done) }
+        return
+    }
+    game.enter(dimension)
+    match move result {
+        .MapsDrawn(answer) => game.finish_dig(answer),
+        .StrongholdFound { seeker, hand, chunk } => game.release_eye(seeker, hand, chunk),
+        other => game.chunks.install(move other),
+    }
+    game.enter(.Overworld)
+}
+
+/// Collects the work that all chunks need.
+pub fn Game.queue_work(mut game: Game) {
+    let back = game.here
+    for dimension in world.DIMENSIONS {
+        game.enter(dimension)
+        game.chunks.queue_work(mut game.entities, mut game.disk, game.time())
+        for job in move std.mem.replace(mut game.chunks.jobs, []) { game.work.push(ChunkOrder { dimension, job }) }
+    }
+    game.enter(back)
+}
+
+/// Queues saves for all chunks with changes, before the server stops. `again` also tries those that the
+/// disk refused.
+pub fn Game.queue_saves(mut game: Game, again: bool) {
+    for dimension in world.DIMENSIONS {
+        game.enter(dimension)
+        if again {
+            game.chunks.retry()
+            game.chunks.save_all()
+        }
+        game.chunks.queue_saves(mut game.entities, mut game.disk, game.time())
+    }
+    game.enter(.Overworld)
+}
+
+/// Saves of chunks that the disk has not answered yet.
+pub fn Game.saves_left(game: Game) -> u64 {
+    let left = game.chunks.saves_left()
+    for realm in game.parked { left += realm.chunks.saves_left() }
+    left
+}
+
+/// Chunks that are not on the disk as they are here, once `saves_left` is 0.
+pub fn Game.unsaved_left(game: Game) -> u64 {
+    let left = game.chunks.unsaved_left()
+    for realm in game.parked { left += realm.chunks.unsaved_left() }
+    left
+}
+
+/// The y below which things are lost in the void.
+pub fn Game.void_level(game: Game) -> f64 { game.here.height().min_y().to_f64() - 64.0 }
+
+/// Whether rain falls anywhere here.
+pub fn Game.is_raining(game: Game) -> bool { game.here is .Overworld && game.weather.is_raining() }
+
+pub fn Game.sea_level(game: Game) -> i32 {
+    if game.land_facts[game.here.index()] is .Some(land) { return land.sea_level }
+    match game.here {
+        .Overworld => if game.config.flat { -63 } else { 63 },
+        .Nether => 32,
+        .End => 0,
+    }
+}

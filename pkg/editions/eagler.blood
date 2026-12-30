@@ -1,0 +1,181 @@
+/// The EaglercraftX 1.8.8 WebSocket handshake and server-list MOTD. After the handshake, each binary WebSocket
+/// message is one ordinary Java 1.8.8 packet (VarInt length, then id and fields). A separate translator maps those
+/// packets to and from the game's 26.4.1 protocol.
+namespace editions
+
+pub const EAGLER_NETWORK_VERSION: u16 = 3
+pub const EAGLER_GAME_VERSION: u16 = 47
+
+pub const EAGLER_CS_LOGIN: u8 = 0x01
+pub const EAGLER_SC_IDENTIFY: u8 = 0x02
+pub const EAGLER_CS_USERNAME: u8 = 0x04
+pub const EAGLER_SC_SYNC_UUID: u8 = 0x05
+pub const EAGLER_CS_SET_SKIN: u8 = 0x07
+pub const EAGLER_CS_READY: u8 = 0x08
+pub const EAGLER_SC_READY: u8 = 0x09
+pub const EAGLER_SC_DISCONNECT: u8 = 0xFF
+
+priv const EAGLER_KICK_REASON: u32 = 8
+
+pub struct EaglerLogin {
+    pub network_version: u16
+    pub game_version: u16
+    pub brand: str
+    pub version: str
+    pub username: str
+}
+
+/// The client's first message when it asks for the server-list entry: `accept: motd`.
+pub fn eagler_is_motd_request(bytes: [u8]) -> bool {
+    let text = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes).trim())
+    text.starts_with("accept: motd")
+}
+
+/// The first message of a joining client. Eagler sends lists of supported versions; the first entry of each list
+/// is the version it chose. Counts are capped at 8 as the reference proxy does.
+pub fn eagler_login(bytes: [u8]) -> Option<EaglerLogin> {
+    let r = reader(bytes)
+    let .Some(id) = r.u8() else { return .None }
+    if id != EAGLER_CS_LOGIN { return .None }
+    // The byte after the id is the protocol family, 2 for EaglercraftX.
+    let .Some(_family) = r.u8() else { return .None }
+    let .Some(count1) = r.u16_be() else { return .None }
+    if count1 == 0 || count1 > 8 { return .None }
+    let network_version = r.u16_be() ?? return .None
+    for _ in 1..count1 { let _ = r.u16_be() ?? return .None }
+    let .Some(count2) = r.u16_be() else { return .None }
+    if count2 == 0 || count2 > 8 { return .None }
+    let game_version = r.u16_be() ?? return .None
+    for _ in 1..count2 { let _ = r.u16_be() ?? return .None }
+    let brand = r.var_string() ?? return .None
+    let version = r.var_string() ?? return .None
+    // A zero byte before the name, as the reference proxy writes and skips it.
+    let _ = r.u8() ?? return .None
+    let username = r.var_string() ?? return .None
+    .Some(EaglerLogin { network_version, game_version, brand, version, username })
+}
+
+/// Whether this server speaks the client's EaglercraftX and 1.8.8 versions.
+pub fn eagler_accepts(login: EaglerLogin) -> bool {
+    login.network_version == EAGLER_NETWORK_VERSION && login.game_version == EAGLER_GAME_VERSION
+}
+
+/// A name that the game's login accepts: 1 to 16 ASCII letters, digits or underscores.
+pub fn eagler_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 16 { return false }
+    for b in std.bytes.of_str(name) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The server's answer to `CSLogin`.
+pub fn eagler_identify(brand: str = SCAB_NAME, version: str = SCAB_VERSION) -> Vec<u8> {
+    let w = writer()
+    w.u8(EAGLER_SC_IDENTIFY)
+    w.u16_be(EAGLER_NETWORK_VERSION)
+    w.u16_be(EAGLER_GAME_VERSION)
+    w.var_string(brand)
+    w.var_string(version)
+    w.raw([0, 0, 0])
+    w.bytes
+}
+
+/// The UUID that offline mode gives a name: MD5 of `OfflinePlayer:<name>` as a version 3 UUID.
+pub fn eagler_offline_uuid(name: str) -> std.Uuid {
+    let digest: [u8; 16] = std.crypto.md5(std.bytes.of_str("OfflinePlayer:$name"))
+    digest[6] = digest[6] & 0x0F | 0x30
+    digest[8] = digest[8] & 0x3F | 0x80
+    std.Uuid { hi: std.bytes.load_u64_be(digest, 0), lo: std.bytes.load_u64_be(digest, 8) }
+}
+
+/// The 16 bytes of a UUID in the order of the wire.
+pub fn uuid_bytes(id: std.Uuid) -> Vec<u8> {
+    let w = writer()
+    w.u64_be(id.hi)
+    w.u64_be(id.lo)
+    w.bytes
+}
+
+/// The client's name message: `CSUsername`, which repeats the name from `CSLogin`.
+pub fn eagler_username(bytes: [u8]) -> Option<str> {
+    let r = reader(bytes)
+    let .Some(id) = r.u8() else { return .None }
+    if id != EAGLER_CS_USERNAME { return .None }
+    r.var_string()
+}
+
+/// `SCSyncUuid`: the name and the UUID that the server will use.
+pub fn eagler_sync_uuid(username: str, id: std.Uuid) -> Vec<u8> {
+    let w = writer()
+    w.u8(EAGLER_SC_SYNC_UUID)
+    w.var_string(username)
+    w.raw(uuid_bytes(id))
+    w.bytes
+}
+
+pub fn eagler_sc_ready() -> Vec<u8> { [EAGLER_SC_READY] }
+
+/// A kick before the game starts: the Eagler handshake packet `SCDisconnect`.
+pub fn eagler_disconnect(message: str) -> Vec<u8> {
+    let w = writer()
+    w.u8(EAGLER_SC_DISCONNECT)
+    w.var_int(EAGLER_KICK_REASON)
+    w.var_string(" $message ")
+    w.bytes
+}
+
+/// Escapes quotes, backslashes and control bytes for a JSON string. Non-ASCII UTF-8 bytes pass through unchanged.
+pub fn json_escape(text: str) -> str {
+    let out: Vec<u8> = []
+    let digits = "0123456789abcdef"
+    for b in std.bytes.of_str(text) {
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push(digits.byte((b >> 4).to_u64()))
+            out.push(digits.byte((b & 15).to_u64()))
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+pub struct Motd {
+    pub name: str
+    pub line1: str
+    pub line2: str
+    pub online: u32
+    pub max: u32
+    /// Unix time in milliseconds.
+    pub time_ms: u64
+    /// Any UUID; Eaglercraft uses it to cache the entry.
+    pub uuid: str
+    pub brand: str
+    pub version: str
+}
+
+/// The JSON text that EaglercraftX reads from a text frame after `accept: motd`.
+pub fn eagler_motd_json(motd: Motd) -> str {
+    let brand = json_escape(motd.brand)
+    let version = json_escape(motd.version)
+    let name = json_escape(motd.name)
+    let line1 = json_escape(motd.line1)
+    let line2 = json_escape(motd.line2)
+    let uuid = json_escape(motd.uuid)
+    let online = motd.online
+    let max = motd.max
+    let time = motd.time_ms
+    "{\"brand\":\"$brand\",\"cracked\":true,\"data\":{\"cache\":true,\"icon\":false,\"max\":$max,\"motd\":[\"$line1\",\"$line2\"],\"online\":$online,\"players\":[]},\"name\":\"$name\",\"secure\":false,\"time\":$time,\"type\":\"motd\",\"uuid\":\"$uuid\",\"vers\":\"$brand/$version\"}"
+}

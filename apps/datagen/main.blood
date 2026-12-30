@@ -1,0 +1,118 @@
+namespace datagen
+
+/// `datagen WORK_DIR PACKAGES_DIR`: reads what tools/extract/run.sh left in WORK_DIR and rewrites
+/// the `generated` directories of the packages in PACKAGES_DIR.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: datagen WORK_DIR PACKAGES_DIR")
+        return 2
+    }
+    try {
+        // Reads everything before it writes anything, so bad data leaves the old tables alone.
+        for package in generate(args[0])? {
+            let directory = std.path.join(args[1], "${package.name}/generated")
+            std.sys.Fs.make_dir_all(directory)?
+            remove_generated(directory)?
+            for file in package.files {
+                std.sys.Fs.write(std.path.join(directory, file.name), file.bytes)?
+            }
+            std.sys.Stdio.eprintln("datagen: wrote ${package.files.len()} files to $directory")
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => report("$path: $kind"),
+        std.Malformed { .. } => report("the extracted data is not valid text or hexadecimal"),
+        std.json.Bad { at, .. } => report("the extracted JSON does not match the model at byte $at"),
+        Unexpected { message } => report(message),
+    }
+}
+
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("datagen: $message")
+    1
+}
+
+/// The generated files of one package.
+pub struct PackageOutput { pub name: str, pub files: Vec<Output> }
+
+/// Every generated file, from the JSON under `work`.
+pub fn generate(work: str) -> Vec<PackageOutput>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Unexpected }
+{
+    let version = load<Version>(work, "extracted/version.json")?
+    let blocks = load<Blocks>(work, "extracted/blocks.json")?
+    let behaviors = load<Vec<Behavior>>(work, "extracted/behaviors.json")?
+    let items = load<Vec<Item>>(work, "extracted/items.json")?
+    let entities = load<Vec<Entity>>(work, "extracted/entities.json")?
+    let built_in = load<Vec<Registry>>(work, "extracted/registries.json")?
+    let synced = load<Vec<SyncedRegistry>>(work, "extracted/synced_registries.json")?
+    let tags = load<Vec<RegistryTags>>(work, "extracted/tags.json")?
+    let registries = Registries.new(built_in, synced)
+    let item_facts = load_items(work, items)?
+
+    let files = name_files(registries, blocks.blocks, tags)?
+    files.push(Output { name: "version.blood", bytes: version_file(version) })
+    files.push(Output { name: "registries.blood", bytes: registries_file(registries, synced)? })
+    files.push(Output { name: "tags.blood", bytes: tags_file(registries, tags)? })
+    let tag_files: Vec<NamedJson> = []
+    load_folder(work, TAG_FOLDER, "", mut tag_files)?
+    files.push(Output { name: "tag_parts.blood", bytes: tag_parts_file(registries, tags, tag_files)? })
+    files.push(Output { name: "blocks.blood", bytes: blocks_file(registries, blocks.blocks)? })
+    files.push(Output { name: "states.blood", bytes: states_file(registries, blocks.blocks)? })
+    files.push(Output { name: "shapes.blood", bytes: shapes_file(blocks.shapes) })
+    files.push(Output { name: "items.blood", bytes: items_file(registries, tags, item_facts)? })
+    let recipes = load_recipes(work, RECIPE_FOLDER)?
+    files.push(Output { name: "recipes.blood", bytes: recipes_file(registries, tags, recipes)? })
+    let unlocks = load_unlocks(work)?
+    files.push(Output { name: "recipe_book.blood", bytes: recipe_book_file(registries, tags, recipes, unlocks)? })
+    let brewing = load_recipes(work, BREWING_FOLDER)?
+    files.push(Output { name: "brewing.blood", bytes: brewing_file(registries, brewing)? })
+    let enchantments = load_enchantments(work, registries)?
+    files.push(Output { name: "enchantments.blood", bytes: enchantments_file(registries, tags, enchantments)? })
+    files.push(Output { name: "entities.blood", bytes: entities_file(registries, entities)? })
+    let spawns = load<Vec<BiomeSpawns>>(work, "extracted/spawns.json")?
+    files.push(Output { name: "spawns.blood", bytes: spawns_file(registries, spawns)? })
+    let effects = load<Vec<Effect>>(work, "extracted/effects.json")?
+    let potions = load<Vec<Potion>>(work, "extracted/potions.json")?
+    files.push(Output { name: "effects.blood", bytes: effects_file(registries, effects, potions)? })
+    let attributes = load<Vec<Attribute>>(work, "extracted/attributes.json")?
+    files.push(Output { name: "attributes.blood", bytes: attributes_file(registries, attributes)? })
+    let rules: Vec<Output> = [
+        Output { name: "behaviors.blood", bytes: behaviors_file(registries, blocks.blocks, behaviors)? },
+        Output { name: "properties.blood", bytes: block_properties_file(blocks.blocks) },
+    ]
+    let advancements: Vec<Output> = [
+        Output { name: "advancements.blood", bytes: advancements_file(registries, load_advancements(work)?)? },
+        Output { name: "recipe_advancements.blood", bytes: recipe_advancements_file(recipes, unlocks)? },
+    ]
+    let trades: Vec<Output> = [Output { name: "trades.blood", bytes: trades_file(registries, load_trades(work)?)? }]
+    let trials: Vec<Output> = [Output { name: "configs.blood", bytes: trial_spawners_file(work)? }]
+    let loot = loot_files(move registries, tags, blocks.blocks, load_loot(work)?)?
+    [
+        PackageOutput { name: "gamedata", files: move files },
+        PackageOutput { name: "loot", files: move loot },
+        PackageOutput { name: "trading", files: move trades },
+        PackageOutput { name: "blocks", files: move rules },
+        PackageOutput { name: "advancements", files: move advancements },
+        PackageOutput { name: "trials", files: move trials },
+    ]
+}
+
+/// Removes earlier output, so that names the game dropped do not linger. Leaves other files alone.
+pub fn remove_generated(directory: str)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    for entry in std.sys.Fs.list(directory)? {
+        if !entry.name.ends_with(".blood") { continue }
+        let path = std.path.join(directory, entry.name)
+        let text = std.sys.Fs.read(path)?
+        if text.view_of().starts_with(GENERATED_MARK) { std.sys.Fs.remove(path)? }
+    }
+}
+
+priv fn load<T: std.Json>(directory: str, name: str) -> T
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad }
+{
+    std.json.decode_bytes<T>(std.sys.Fs.read(std.path.join(directory, name))?)?
+}

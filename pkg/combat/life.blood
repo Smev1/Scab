@@ -1,0 +1,145 @@
+/// Health, and the pause between two hits that count.
+namespace combat
+
+/// Ticks of protection after a hit. During the first half, only a harder hit counts.
+priv const PROTECTION: u32 = 20
+pub const FULL_AIR: i32 = 300
+/// Ticks in the cold until it hurts.
+pub const FROZEN: i32 = 140
+priv const THAWS: i32 = 2
+/// How often the cold hurts, in ticks.
+priv const FROST_BITES_EVERY: u64 = 40
+
+@derive(Copy, Eq, Show)
+pub struct Life {
+    pub health: f32
+    pub most_health: f32
+    /// Extra health that goes first and never grows back.
+    pub absorption: f32
+    /// Ticks until any hit counts in full again.
+    pub protection: u32
+    /// How hard the last full hit was, before armor.
+    pub last_hit: f32
+    /// Ticks since death.
+    pub dead_for: u32
+    /// Ticks of breath left.
+    pub air: i32
+    /// Ticks that it still burns. Below zero, how many ticks in a fire it takes to catch fire.
+    pub burning: i32
+    /// Ticks for which the cold got hold of it, up to `FROZEN`.
+    pub frost: i32
+    /// How far it has fallen, in blocks.
+    pub fallen: f64
+}
+
+/// What a hit does once the last one is taken into account.
+@derive(Copy, Eq, Show)
+pub enum Blow {
+    /// The last hit still protects.
+    Ignored
+    /// Harder than the last hit by this much. It hurts without knocking back or showing.
+    Harder(f32)
+    Full(f32)
+}
+
+pub fn Life.new(most_health: f32) -> Life {
+    Life {
+        health: most_health
+        most_health
+        absorption: 0.0
+        protection: 0
+        last_hit: 0.0
+        dead_for: 0
+        air: FULL_AIR
+        burning: 0
+        frost: 0
+        fallen: 0.0
+    }
+}
+
+pub fn Life.is_dead(life: Life) -> bool { life.health <= 0.0 }
+
+/// Whether a hit is so recent that it still shows.
+pub fn Life.is_flinching(life: Life) -> bool { life.protection > PROTECTION / 2 }
+
+/// Takes a hit of kind `damage`, before armor. Follow with `lose`, once armor took its share.
+pub fn Life.take_blow(mut life: Life, damage: u16, amount: f32) -> Blow {
+    let through = gamedata.damage_tag.BYPASSES_COOLDOWN.contains(damage)
+    if life.is_flinching() && !through {
+        if amount <= life.last_hit { return .Ignored }
+        let more = amount - life.last_hit
+        life.last_hit = amount
+        return .Harder(more)
+    }
+    life.last_hit = amount
+    life.protection = PROTECTION
+    .Full(amount)
+}
+
+/// Takes health, the absorption first. Answers how much health it cost.
+pub fn Life.lose(mut life: Life, amount: f32) -> f32 {
+    let absorbed = std.f32.min(life.absorption, amount)
+    life.absorption -= absorbed
+    let lost = std.f32.min(amount - absorbed, life.health)
+    life.health -= lost
+    lost
+}
+
+/// The dead stay dead.
+pub fn Life.heal(mut life: Life, amount: f32) {
+    if life.is_dead() { return }
+    life.health = std.f32.min(life.health + amount, life.most_health)
+}
+
+/// Sets it on fire for at least this many ticks.
+pub fn Life.ignite(mut life: Life, ticks: i32) {
+    life.burning = std.num.max(life.burning, ticks)
+    life.frost = 0
+}
+
+/// A tick in the flames, which catch on only after a while and then burn on for this many ticks.
+pub fn Life.touch_fire(mut life: Life, ticks: i32) {
+    life.frost = 0
+    if life.burning < 0 { life.burning += 1 }
+    if life.burning >= 0 { life.ignite(ticks) }
+}
+
+/// Water puts the fire out. `slowness` is how many ticks of flames it withstands next time.
+pub fn Life.cool(mut life: Life, slowness: i32) { life.burning = -slowness }
+
+/// A tick of burning. Answers whether it hurts now, which it does once a second.
+pub fn Life.burn(mut life: Life) -> bool {
+    if life.burning <= 0 { return false }
+    life.burning -= 1
+    (life.burning + 1) % 20 == 0
+}
+
+/// A tick with `cold` things around that make it colder, or none, and then it thaws.
+pub fn Life.chill(mut life: Life, cold: i32) {
+    life.frost = if cold > 0 { std.num.min(life.frost + cold, FROZEN) } else { std.num.max(life.frost - THAWS, 0) }
+}
+
+/// Whether the cold hurts in this tick of its life.
+pub fn Life.is_frostbitten(life: Life, age: u64) -> bool { life.frost >= FROZEN && age % FROST_BITES_EVERY == 0 }
+
+/// A tick of holding its breath or drawing it, with what effects do to it under water. Answers whether it is drowning, which hurts at once
+/// and then every second.
+pub fn Life.breathe(mut life: Life, under_water: bool, breath: Breath = .Runs) -> bool {
+    if under_water && breath is .Rests { return false }
+    if !under_water || breath is .Returns {
+        life.air = std.num.min(life.air + 4, FULL_AIR)
+        return false
+    }
+    life.air -= 1
+    if life.air > -20 { return false }
+    life.air = 0
+    true
+}
+
+/// The damage of a fall onto a block that lets `share` of it through, for a body that lands softly after
+/// up to `safe` blocks.
+pub fn fall_damage(distance: f64, share: f64, safe: f64 = 3.0) -> f32 {
+    // Vanilla's margin, so that a fall of exactly four blocks hurts.
+    let harm = ((distance + 0.000001 - safe) * share).floor()
+    if harm > 0.0 { harm.to_f32() } else { 0.0 }
+}

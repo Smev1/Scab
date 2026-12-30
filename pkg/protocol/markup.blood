@@ -1,0 +1,497 @@
+/// Rich text that people write themselves, for commands and the names of items. Clients leave the game
+/// over text that they cannot read, so this rebuilds it from what they can.
+namespace protocol
+
+/// Texts may hold others this deep.
+priv const MAX_MARKUP_DEPTH: u32 = 16
+
+/// `tag` as packets spell it, or `.None` if it is no text. Leaves out names that mean nothing. Selectors,
+/// which `accepts_selector` checks, stay in it until `fill_in` replaces them, as do scores. Data of the
+/// world is not supported.
+pub fn read_markup(tag: nbt.Tag, accepts_selector: (str) -> bool) -> Option<nbt.Tag> {
+    let read = read_part(tag, 0, accepts_selector)?
+    if fits_packets(read) { .Some(read) } else { .None }
+}
+
+/// Whether no part is too long or too deep to be sent, which functions of data packs can write.
+priv fn fits_packets(tag: nbt.Tag) -> bool {
+    let scratch: Vec<u8> = []
+    let done: Option<()> = try nbt.encode_network_tag_into(tag, mut scratch)
+    done is .Some(_)
+}
+
+/// A style without a text, such as `{"color":"red"}`. Leaves out names that mean nothing.
+pub fn read_text_style(saved: nbt.Compound) -> Option<nbt.Compound> {
+    let out = nbt.Compound.new()
+    for entry in saved.entries_view() {
+        if read_style(entry.name, entry.tag, 0, { _ => false })? is .Some(style) { out.push(entry.name.clone(), style) }
+    }
+    .Some(out)
+}
+
+priv fn read_part(tag: nbt.Tag, depth: u32, accepts_selector: (str) -> bool) -> Option<nbt.Tag> {
+    if depth > MAX_MARKUP_DEPTH { return .None }
+    match tag {
+        .String(_) => .Some(tag.clone()),
+        .List(_) => {
+            let parts = read_parts(tag, depth, accepts_selector)?
+            if parts.len() == 1 { return .Some(parts[0].clone()) }
+            // The first part sets the style of the others.
+            let out = match parts[0].clone() {
+                .Compound(first) => first,
+                .String(words) => {
+                    let first = nbt.Compound.new()
+                    first.push("text", .String(words))
+                    first
+                }
+                _ => return .None,
+            }
+            let extra: Vec<nbt.Tag> = (out.get_list_view("extra") ?? []).to_vec()
+            for i in 1..parts.len() { extra.push(parts[i].clone()) }
+            out.insert("extra", .List(extra))
+            .Some(.Compound(out))
+        }
+        .Compound(saved) => {
+            let out = nbt.Compound.new()
+            read_content(saved, depth, accepts_selector, mut out)?
+            let extra: Option<nbt.Tag> = .None
+            for entry in saved.entries_view() {
+                if entry.name == "extra" {
+                    extra = .Some(.List(read_parts(entry.tag, depth, accepts_selector)?))
+                } else if read_style(entry.name, entry.tag, depth, accepts_selector)? is .Some(style) {
+                    out.push(entry.name.clone(), style)
+                }
+            }
+            if extra is .Some(parts) { out.push("extra", parts) }
+            // Items only stack if their texts are equal, so the names stay in the order they came in.
+            let ordered = nbt.Compound.new()
+            for entry in saved.entries_view() {
+                if out.get_view(entry.name) is .Some(value) { ordered.insert(entry.name.clone(), value.to_owned()) }
+            }
+            .Some(.Compound(ordered))
+        }
+        _ => .None,
+    }
+}
+
+/// The parts of a list, of which there must be some.
+priv fn read_parts(tag: nbt.Tag, depth: u32, accepts_selector: (str) -> bool) -> Option<Vec<nbt.Tag>> {
+    let parts = tag.as_list_view()?
+    if parts.is_empty() { return .None }
+    let out: Vec<nbt.Tag> = []
+    for part in parts { out.push(read_part(part, depth + 1, accepts_selector)?) }
+    .Some(out)
+}
+
+/// Adds what the text says to `out`. As in vanilla, the first kind of content wins.
+priv fn read_content(
+    saved: nbt.Compound,
+    depth: u32,
+    accepts_selector: (str) -> bool,
+    mut out: nbt.Compound,
+) -> Option<()> {
+    if saved.get_str_view("text") is .Some(words) {
+        out.push("text", .String(words.to_owned()))
+    } else if saved.get_str_view("translate") is .Some(key) {
+        out.push("translate", .String(key.to_owned()))
+        if saved.get_view("fallback") is .Some(fallback) {
+            out.push("fallback", .String(fallback.as_str_view()?.to_owned()))
+        }
+        if saved.get_view("with") is .Some(given) {
+            let args: Vec<nbt.Tag> = []
+            for arg in given.as_list_view()? {
+                // Numbers are fine here, but clients take text as well.
+                args.push(if arg.as_f64() is .Some(number) { .String(number_text(number)) } else {
+                    read_part(arg, depth + 1, accepts_selector)?
+                })
+            }
+            out.push("with", .List(args))
+        }
+    } else if saved.get_str_view("keybind") is .Some(key) {
+        out.push("keybind", .String(key.to_owned()))
+    } else if saved.get_compound_view("score") is .Some(score) {
+        let name = score.get_str_view("name")?.to_owned()
+        // Who takes no selectors has no scores to look up either.
+        if !accepts_selector(if name.starts_with("@") { name } else { "@s" }) { return .None }
+        let kept = nbt.Compound.new()
+        kept.push("name", .String(name))
+        kept.push("objective", .String(score.get_str_view("objective")?.to_owned()))
+        out.push("score", .Compound(kept))
+    } else if is_picture(saved) {
+        read_picture(saved, mut out)?
+        if saved.get_view("fallback") is .Some(fallback) {
+            out.push("fallback", read_part(fallback, depth + 1, accepts_selector)?)
+        }
+    } else {
+        let selector = saved.get_str_view("selector")?.to_owned()
+        if !accepts_selector(selector) { return .None }
+        out.push("selector", .String(selector))
+        if saved.get_view("separator") is .Some(separator) {
+            out.push("separator", read_part(separator, depth + 1, accepts_selector)?)
+        }
+    }
+    .Some(())
+}
+
+/// Whether the text is a picture: a texture or the face of a player.
+priv fn is_picture(saved: nbt.Compound) -> bool {
+    !saved.contains("selector") && (saved.contains("sprite") || saved.contains("player"))
+}
+
+priv fn read_picture(saved: nbt.Compound, mut out: nbt.Compound) -> Option<()> {
+    let kind = saved.get_str_view("object") ?? (if saved.contains("sprite") { "atlas" } else { "player" })
+    match kind {
+        "atlas" => {
+            if saved.get_view("atlas") is .Some(atlas) { out.push("atlas", read_identifier(atlas)?) }
+            out.push("sprite", read_identifier(saved.get_view("sprite")?)?)
+        }
+        "player" => {
+            let player = items.Profile.from_nbt(saved.get_view("player")?)?
+            for name in [player.look.body.clone(), player.look.cape.clone(), player.look.elytra.clone()] {
+                if name is .Some(texture) && !is_identifier(texture) { return .None }
+            }
+            out.push("player", .Compound(player.to_nbt()))
+            if saved.get_view("hat") is .Some(hat) { out.push("hat", nbt.Tag.from_bool(hat.as_f64()? != 0.0)) }
+        }
+        _ => return .None,
+    }
+    .Some(())
+}
+
+priv fn read_identifier(tag: nbt.Tag) -> Option<nbt.Tag> {
+    let name = tag.as_str_view()?
+    if !is_identifier(name) { return .None }
+    .Some(.String(name.to_owned()))
+}
+
+priv fn number_text(number: f64) -> str {
+    if number == number.floor() && number.abs() < 1e15 { "${number.to_i64()}" } else { "$number" }
+}
+
+/// A piece of a text's style as packets spell it, `.Some(.None)` for a name that is none, or `.None` for a
+/// value that makes no sense.
+priv fn read_style(
+    name: str,
+    tag: nbt.Tag,
+    depth: u32,
+    accepts_selector: (str) -> bool,
+) -> Option<Option<nbt.Tag>> {
+    let style: nbt.Tag = match name {
+        "color" => {
+            let color = tag.as_str_view()?
+            if !is_color(color) { return .None }
+            .String(color.to_owned())
+        }
+        "bold" | "italic" | "underlined" | "strikethrough" | "obfuscated" => nbt.Tag.from_bool(tag.as_f64()? != 0.0),
+        "shadow_color" => .Int(tag.as_i64()?.to_u32().to_i32()),
+        "insertion" => .String(tag.as_str_view()?.to_owned()),
+        "font" => {
+            let font = tag.as_str_view()?
+            if !is_identifier(font) { return .None }
+            .String(font.to_owned())
+        }
+        "click_event" => .Compound(read_click(tag.as_compound_view()?, depth)?),
+        "hover_event" => .Compound(read_hover(tag.as_compound_view()?, depth, accepts_selector)?),
+        _ => return .Some(.None),
+    }
+    .Some(.Some(style))
+}
+
+priv fn is_identifier(name: str) -> bool {
+    let colons: u32 = 0
+    for b in std.bytes.of_str(name) {
+        if b == ':' { colons += 1 }
+        let good = b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' || b == '/'
+        if !good && b != ':' { return false }
+    }
+    if colons == 0 { return true }
+    colons == 1 && !name.starts_with("..:") && !name.split(":")[0].contains("/")
+}
+
+/// Text that a client could type, which commands in a click have to be.
+priv fn is_typeable(text: str) -> bool {
+    if text.contains("§") { return false }
+    std.bytes.of_str(text).all({ b => b >= ' ' && b != 0x7F })
+}
+
+priv fn read_click(saved: nbt.Compound, depth: u32) -> Option<nbt.Compound> {
+    let action = saved.get_str_view("action")?
+    let out = nbt.Compound.new()
+    out.push("action", .String(action.to_owned()))
+    match action {
+        "open_url" => {
+            let url = saved.get_str_view("url")?
+            if !is_web_address(url) { return .None }
+            out.push("url", .String(url.to_owned()))
+        }
+        "run_command" | "suggest_command" => {
+            let line = saved.get_str_view("command")?
+            if !is_typeable(line) { return .None }
+            out.push("command", .String(line.to_owned()))
+        }
+        "change_page" => {
+            let page = saved.get_i64("page")?
+            if page < 1 || page > std.i32.MAX.to_i64() { return .None }
+            out.push("page", .Int(page.to_i32()))
+        }
+        "show_dialog" => {
+            let dialog: Option<nbt.Tag> = try dialog_or_name(saved.get_view("dialog")?, depth + 1)
+            out.push("dialog", dialog?)
+        }
+        // The server hears of the click.
+        "custom" => {
+            let id = saved.get_str_view("id")?
+            if !is_identifier(id) { return .None }
+            out.push("id", .String(id.to_owned()))
+            if saved.get_view("payload") is .Some(payload) { out.push("payload", payload.to_owned()) }
+        }
+        "copy_to_clipboard" => out.push("value", .String(saved.get_str_view("value")?.to_owned())),
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// Stricter than clients are: Java refuses addresses with characters that belong in none.
+priv fn is_web_address(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    let rest = lower.strip_prefix("https://") ?? lower.strip_prefix("http://") ?? ""
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with(":") { return false }
+    let bytes = std.bytes.of_str(rest)
+    let has_fragment = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '#' {
+            if has_fragment { return false }
+            has_fragment = true
+        } else if b == '%' {
+            if i + 2 >= bytes.len() || !is_hex(bytes[i + 1]) || !is_hex(bytes[i + 2]) { return false }
+        } else if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || std.bytes.of_str("-._~:/?=&+,;@!$'()*").contains(b)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `b` is a digit of a hexadecimal number in small letters.
+priv fn is_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }
+
+priv fn read_hover(
+    saved: nbt.Compound,
+    depth: u32,
+    accepts_selector: (str) -> bool,
+) -> Option<nbt.Compound> {
+    let action = saved.get_str_view("action")?
+    let out = nbt.Compound.new()
+    out.push("action", .String(action.to_owned()))
+    match action {
+        "show_text" => out.push("value", read_part(saved.get_view("value")?, depth + 1, accepts_selector)?),
+        "show_item" => {
+            let stack = clean_stack(items.ItemStack.from_nbt(saved)?, depth + 1)?
+            if !is_known(stack) { return .None }
+            for entry in stack.to_nbt().entries_view() {
+                if entry.name == "count" && stack.count == 1 { continue }
+                out.push(entry.name.clone(), entry.tag.clone())
+            }
+        }
+        "show_entity" => {
+            let kind = saved.get_str_view("id")?
+            let full = with_namespace(kind)
+            let _ = gamedata.EntityType.from_name(full)?
+            out.push("id", .String(full))
+            let id: nbt.Tag = match saved.get_view("uuid")? {
+                .IntArray(words) if words.len() == 4 => .IntArray(words.clone()),
+                .String(text) => {
+                    let parsed: Option<std.Uuid> = try std.Uuid.parse(text)
+                    let id = parsed?
+                    .IntArray([
+                        (id.hi >> 32).to_u32().to_i32(), (id.hi & 0xFFFF_FFFF).to_u32().to_i32(),
+                        (id.lo >> 32).to_u32().to_i32(), (id.lo & 0xFFFF_FFFF).to_u32().to_i32(),
+                    ])
+                }
+                _ => return .None,
+            }
+            out.push("uuid", id)
+            if saved.get_view("name") is .Some(name) {
+                out.push("name", read_part(name, depth + 1, accepts_selector)?)
+            }
+        }
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// Whether this package knows all components of the stack and of those inside it, and so can vouch that
+/// clients read them.
+pub fn is_known(stack: items.ItemStack) -> bool {
+    for component in stack.components.changed_view() {
+        match component {
+            .Other { .. } => return false,
+            .ChargedProjectiles(stacks) | .BundleContents(stacks) => {
+                for inner in stacks { if !is_known(inner) { return false } }
+            }
+            .Swallowed(inner) => if !is_known(inner) { return false },
+            .Container(slots) => for slot in slots { if !is_known_slot(slot) { return false } },
+            .PotDecorations(sides) => {
+                let front_and_back = is_known_slot(sides.front) && is_known_slot(sides.back)
+                if !front_and_back || !is_known_slot(sides.left) || !is_known_slot(sides.right) { return false }
+            }
+            _ => (),
+        }
+    }
+    true
+}
+
+priv fn is_known_slot(slot: Option<items.ItemStack>) -> bool {
+    if slot is .Some(stack) { is_known(stack) } else { true }
+}
+
+/// The stack with its texts as packets spell them, or `.None` if one is no text. Texts of items hold no
+/// selectors.
+pub fn clean_stack(stack: items.ItemStack, depth: u32 = 0) -> Option<items.ItemStack> {
+    if depth > MAX_MARKUP_DEPTH { return .None }
+    let out = stack.clone()
+    for component in stack.components.changed_view() {
+        if clean_component(component, depth)? is .Some(cleaned) { out.components.set(cleaned) }
+    }
+    .Some(out)
+}
+
+priv fn read_item_text(tag: nbt.Tag, depth: u32) -> Option<nbt.Tag> { read_part(tag, depth, { _ => false }) }
+
+/// `.Some(.None)` for a component without text.
+priv fn clean_component(component: items.Component, depth: u32) -> Option<Option<items.Component>> {
+    let cleaned: items.Component = match component {
+        .CustomName(text) => .CustomName(read_item_text(text, depth)?),
+        .ItemName(text) => .ItemName(read_item_text(text, depth)?),
+        .Lore(lines) => {
+            let out: Vec<nbt.Tag> = []
+            for line in lines { out.push(read_item_text(line, depth)?) }
+            .Lore(out)
+        }
+        .WrittenBook(book) => {
+            let pages: Vec<nbt.Tag> = []
+            for page in book.pages { pages.push(read_item_text(page, depth)?) }
+            .WrittenBook(items.WrittenBook { pages, ..book.clone() })
+        }
+        .ChargedProjectiles(stacks) => .ChargedProjectiles(clean_stacks(stacks, depth)?),
+        .BundleContents(stacks) => .BundleContents(clean_stacks(stacks, depth)?),
+        .Swallowed(stack) => .Swallowed(clean_stack(stack, depth + 1)?),
+        .Container(slots) => {
+            let out: Vec<Option<items.ItemStack>> = []
+            for slot in slots { out.push(clean_slot(slot, depth)?) }
+            .Container(out)
+        }
+        .PotDecorations(sides) => .PotDecorations(items.PotDecorations {
+            back: clean_slot(sides.back, depth)?
+            left: clean_slot(sides.left, depth)?
+            right: clean_slot(sides.right, depth)?
+            front: clean_slot(sides.front, depth)?
+        }),
+        _ => return .Some(.None),
+    }
+    .Some(.Some(cleaned))
+}
+
+priv fn clean_stacks(stacks: [items.ItemStack], depth: u32) -> Option<Vec<items.ItemStack>> {
+    let out: Vec<items.ItemStack> = []
+    for stack in stacks { out.push(clean_stack(stack, depth + 1)?) }
+    .Some(out)
+}
+
+priv fn clean_slot(slot: Option<items.ItemStack>, depth: u32) -> Option<Option<items.ItemStack>> {
+    match slot {
+        .Some(stack) => .Some(.Some(clean_stack(stack, depth + 1)?)),
+        .None => .Some(.None),
+    }
+}
+
+/// A part of a text that the server must look up.
+@derive(Eq, Show)
+pub enum LookUp {
+    /// The names of everyone whom a selector finds.
+    Names { selector: str }
+    /// The score of whoever has the name or whom the selector finds.
+    Score { name: str, objective: str }
+}
+
+/// What to look up for `fill_in`, in order.
+pub fn look_ups_in(markup: nbt.Tag) -> Vec<LookUp> {
+    let out: Vec<LookUp> = []
+    match markup {
+        .List(parts) => for part in parts { out.append_move(look_ups_in(part)) },
+        .Compound(saved) => {
+            for entry in saved.entries_view() {
+                match entry.name {
+                    "selector" => if entry.tag is .String(selector) { out.push(.Names(selector.clone())) },
+                    "score" => if entry.tag is .Compound(score) {
+                        out.push(.Score {
+                            name: (score.get_str_view("name") ?? "").to_owned()
+                            objective: (score.get_str_view("objective") ?? "").to_owned()
+                        })
+                    }
+                    "separator" | "extra" | "with" | "fallback" | "hover_event" | "value" | "name" => {
+                        out.append_move(look_ups_in(entry.tag))
+                    }
+                    _ => (),
+                }
+            }
+        }
+        _ => (),
+    }
+    out
+}
+
+/// `markup` with what was looked up in its place: `found` answers each of `look_ups_in`.
+pub fn fill_in(markup: nbt.Tag, found: [Vec<Text>]) -> nbt.Tag {
+    let used: u64 = 0
+    fill_in_from(markup, found, mut used)
+}
+
+/// `used` counts the answers that have their place. This goes through `markup` in the order of
+/// `look_ups_in`, because two selectors that read the same, such as `@r`, may find different players.
+priv fn fill_in_from(markup: nbt.Tag, found: [Vec<Text>], mut used: u64) -> nbt.Tag {
+    match markup {
+        .List(parts) => {
+            let out: Vec<nbt.Tag> = []
+            for part in parts { out.push(fill_in_from(part, found, mut used)) }
+            .List(out)
+        }
+        .Compound(saved) => {
+            let out = nbt.Compound.new()
+            let names: Option<Vec<Text>> = .None
+            let separator = Text.literal(", ").with_color(.Gray).to_nbt()
+            let extra: Vec<nbt.Tag> = []
+            for entry in saved.entries_view() {
+                match entry.name {
+                    "selector" | "score" => {
+                        names = if used < found.len { .Some(found[used].clone()) } else { .Some([]) }
+                        used += 1
+                        out.push("text", .String(""))
+                    }
+                    "separator" => separator = fill_in_from(entry.tag, found, mut used),
+                    "extra" => {
+                        if fill_in_from(entry.tag, found, mut used) is .List(parts) { extra = parts }
+                    }
+                    "with" | "fallback" | "hover_event" | "value" | "name" => {
+                        out.push(entry.name.clone(), fill_in_from(entry.tag, found, mut used))
+                    }
+                    _ => out.push(entry.name.clone(), entry.tag.clone()),
+                }
+            }
+            // The names come first, in the style of this text.
+            let parts: Vec<nbt.Tag> = []
+            for name in names ?? [] {
+                if !parts.is_empty() { parts.push(separator.clone()) }
+                parts.push(name.to_nbt())
+            }
+            parts.append_move(extra)
+            // Clients refuse an empty list.
+            if !parts.is_empty() { out.push("extra", .List(parts)) }
+            .Compound(out)
+        }
+        _ => markup.clone(),
+    }
+}
+
+/// The full id for one that may leave out Minecraft's own namespace.
+priv fn with_namespace(id: view str) -> str { if id.contains(":") { id.to_owned() } else { "minecraft:$id" } }

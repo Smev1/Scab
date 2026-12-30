@@ -1,0 +1,438 @@
+/// Buildings from structure files in a running world: where they come from, saving part of the world as one,
+/// and putting one down. Chunks that are new get theirs from the terrain generator instead.
+namespace bloodcraft
+
+/// All structure files, by their full names. They are all in memory, since redstone may ask for one at any time.
+pub struct Buildings {
+    /// Those of vanilla, and what structures and features consist of, with what packs say about that.
+    pub data: terrain.WorldgenData
+    /// What builds whole structures, by the index of the dimension, from the first time that something asks for it.
+    priv generators: Vec<Option<terrain.WorldGenerator>>
+    /// Those that structure blocks of this world saved, which go before vanilla's.
+    priv on_disk: std.BTreeMap<str, Vec<u8>>
+    /// Those that were saved since the last reload, which go first. The disk need not have them.
+    priv held: std.BTreeMap<str, Held>
+    /// Those of data packs.
+    priv from_packs: std.BTreeMap<str, PackBuilding>
+}
+
+/// A building in the form of its file.
+pub struct Held {
+    pub root: nbt.Compound
+    /// Who saved it. Files do not say.
+    pub author: str
+}
+
+/// The author of a building from a file, as vanilla puts it.
+priv const UNKNOWN: str = "?"
+
+/// The ways to turn and to mirror a building, in the order in which structure blocks and commands count them.
+pub const BUILDING_TURNS: [terrain.QuarterTurn; 4] = [.None, .Right, .Around, .Left]
+pub const BUILDING_MIRRORS: [terrain.Mirror; 3] = [.None, .LeftRight, .FrontBack]
+
+/// The first free height of a flat overworld.
+priv const FLAT_TOP: i32 = -60
+
+/// How a building goes down.
+@derive(Copy)
+pub struct Layout {
+    pub stance: terrain.Stance = terrain.Stance {}
+    /// How much of it stays, from 0 to 1.
+    pub integrity: f32 = 1.0
+    /// What chooses the blocks that go. 0 is another one each time.
+    pub seed: i64 = 0
+    /// Whether nothing reacts to the blocks, nor they to what is beside them.
+    pub strict: bool = false
+    pub entities: bool = true
+}
+
+pub fn Buildings.new() -> Buildings {
+    Buildings { data: terrain.WorldgenData.new(), generators: [.None for _ in world.DIMENSIONS], on_disk: std.BTreeMap.new(), held: std.BTreeMap.new(), from_packs: std.BTreeMap.new() }
+}
+
+pub fn Buildings.find(all: Buildings, name: str) -> Option<Held> {
+    if all.held.get_view(name) is .Some(held) { return .Some(held.to_owned()) }
+    // Damaged files of the world do not count, but those of packs take the ones below them along.
+    let saved: Option<nbt.Compound> = if all.on_disk.get_view(name) is .Some(file) { terrain.unpack_template(file.view_of()) } else { .None }
+    let root = saved ?? terrain.unpack_template(all.packed(name)?.view_of())?
+    .Some(Held { root, author: UNKNOWN.clone() })
+}
+
+/// The structure file in the last of the packs that have one, of which vanilla itself is one.
+priv fn Buildings.packed(all: Buildings, name: str) -> Option<Vec<u8>> {
+    let .Some(found) = all.from_packs.get_view(name) else { return all.data.packed_template(name) }
+    if found.is_under && all.data.packed_template(name) is .Some(own) { return .Some(own) }
+    .Some(found.packed.clone())
+}
+
+/// Forgets what builds from the structure file called `name`, because that changed.
+priv fn Buildings.renew(mut all: Buildings, name: str) {
+    for i in 0..all.generators.len() {
+        if all.generators[i] is .Some(generator) && generator.uses_template(name) { all.generators[i] = .None }
+    }
+}
+
+/// What structures consist of now, with the structure files that go before vanilla's.
+priv fn Buildings.current_data(all: Buildings) -> terrain.WorldgenData {
+    let data = all.data.clone()
+    for (name, found) in all.from_packs.entries_cloned() {
+        if !found.is_under || !data.has_template(name) { data.cover_template(name, found.packed.clone()) }
+    }
+    for (name, packed) in all.on_disk.entries_cloned() {
+        // As in `find`, a damaged one does not count.
+        if !data.has_template(name) || terrain.unpack_template(packed.view_of()) is .Some(_) { data.cover_template(name, packed.clone()) }
+    }
+    for (name, held) in all.held.entries_cloned() {
+        if terrain.pack_template(held.root) is .Some(packed) { data.cover_template(name, packed) }
+    }
+    data
+}
+
+/// The full names of all buildings, for the ends of command lines.
+pub fn Buildings.names(all: Buildings) -> Vec<str> {
+    let names = ["minecraft:$name" for name in all.data.template_names()]
+    for name in all.from_packs.keys_cloned() { names.push(name.clone()) }
+    for name in all.on_disk.keys_cloned() { names.push(name.clone()) }
+    for name in all.held.keys_cloned() { names.push(name.clone()) }
+    names.sort()
+    names.dedup()
+    names
+}
+
+pub fn Buildings.hold(mut all: Buildings, name: str, move held: Held) {
+    all.held.insert(name.clone(), held)
+    all.renew(name)
+}
+
+/// Goes back to what the file has.
+pub fn Buildings.release(mut all: Buildings, name: str) { if all.held.remove(name) is .Some(_) { all.renew(name) } }
+
+/// Call it before the disk task reads the files again.
+pub fn Buildings.forget(mut all: Buildings) {
+    for name in all.held.keys_cloned() { all.renew(name) }
+    all.held = std.BTreeMap.new()
+}
+
+pub fn Buildings.install(mut all: Buildings, files: Vec<(str, Vec<u8>)>) {
+    let old = std.mem.replace(mut all.on_disk, std.BTreeMap.new())
+    for (name, packed) in files {
+        all.on_disk.insert(name.clone(), packed.clone())
+        let is_same = if old.get_view(name) is .Some(before) { before.view_of() == packed.view_of() } else { false }
+        if !is_same { all.renew(name) }
+    }
+    for name in old.keys_cloned() { if !all.on_disk.contains(name) { all.renew(name) } }
+}
+
+/// Those that the packs have now, instead of those that they had.
+pub fn Buildings.install_packs(mut all: Buildings, move found: std.BTreeMap<str, PackBuilding>) {
+    let old = std.mem.replace(mut all.from_packs, found)
+    for (name, now) in all.from_packs.entries_cloned() {
+        let is_same = if old.get_view(name) is .Some(before) {
+            before.is_under == now.is_under && before.packed.view_of() == now.packed.view_of()
+        } else { false }
+        if !is_same { all.renew(name) }
+    }
+    for name in old.keys_cloned() { if !all.from_packs.contains(name) { all.renew(name) } }
+}
+
+/// What was saved is still held, so nothing looks different.
+pub fn Buildings.note_saved(mut all: Buildings, name: str, packed: Vec<u8>) {
+    all.on_disk.insert(name.clone(), packed.clone())
+    if !all.held.contains(name) { all.renew(name) }
+}
+
+/// The part of the world from `low` on as a building. Structure voids stay out of it, and so do players.
+pub fn Game.copy_building(game: Game, low: world.BlockPos, size: world.BlockPos, with_entities: bool) -> nbt.Compound {
+    let copied: Vec<terrain.CopiedBlock> = []
+    let entities: Vec<nbt.Tag> = []
+    if size.x < 1 || size.y < 1 || size.z < 1 {
+        return terrain.write_template(world.BlockPos { x: 0, y: 0, z: 0 }, copied, entities)
+    }
+    for y in 0..size.y {
+        for x in 0..size.x {
+            for z in 0..size.z {
+                let at = world.BlockPos { x, y, z }
+                let pos = moved_by(low, at)
+                let state = game.chunks.block(pos) ?? continue
+                let block = gamedata.block_of(state)
+                if block == gamedata.block.STRUCTURE_VOID { continue }
+                let data: Option<nbt.Compound> = if block.block_entity() is .Some(_) { game.contents_of(pos) } else { .None }
+                copied.push(terrain.CopiedBlock { at, state: state.id, data })
+            }
+        }
+    }
+    if with_entities {
+        let box = gamedata.Box { min: physics.corner(low), max: physics.corner(moved_by(low, size)) }
+        for at in game.entities.touching(box) {
+            // Nothing saves lightning. Vanilla loses what rides something, and so do we.
+            if game.entities.list[at].what is .Bolt(_) || game.entities.list[at].vehicle is .Some(_) { continue }
+            let data = game.entities.saved(at)
+            let from_ = game.entities.list[at].body.position
+            let seen = world.Vec3 { x: from_.x - low.x.to_f64(), y: from_.y - low.y.to_f64(), z: from_.z - low.z.to_f64() }
+            let block = if game.entities.list[at].kind == gamedata.entity.PAINTING && block_in(data, "block_pos") is .Some(hook) {
+                world.BlockPos { x: hook.x - low.x, y: hook.y - low.y, z: hook.z - low.z }
+            } else {
+                seen.block()
+            }
+            entities.push(terrain.template_entity(seen, block, data))
+        }
+    }
+    terrain.write_template(size, copied, entities)
+}
+
+/// What a block keeps, without its place.
+priv fn Game.contents_of(game: Game, pos: world.BlockPos) -> Option<nbt.Compound> {
+    let data = game.data_of_block(pos)?
+    for name in ["x", "y", "z"] { let _ = data.remove(name) }
+    .Some(data)
+}
+
+/// Puts down a building with its corner at `at`, before turning. False if there is nothing to it. All of the
+/// chunks that it reaches have to be there.
+pub fn Game.place_building(mut game: Game, building: terrain.Template, how: Layout, at: world.BlockPos) -> bool {
+    if building.palettes.is_empty() || building.width < 1 || building.height < 1 || building.depth < 1 { return false }
+    let wears = how.integrity < 1.0
+    let dice = if wears { game.building_dice(how.seed) } else { terrain.place_random(at) }
+    let blocks_ = building.palettes[dice.next_below(building.palettes.len().to_i32()).to_u64()]
+    if blocks_.is_empty() && (!how.entities || building.entities.is_empty()) { return false }
+    let kept = [block for block in blocks_ if !wears || dice.next_f32() <= how.integrity]
+    let filled = game.lay_building(building, kept, how, at)
+    for pos in filled {
+        game.start_command(pos, false)
+        game.show_structure_mode(pos)
+    }
+    if how.entities { for each in building.entities { game.move_in(each, how.stance, at) } }
+    true
+}
+
+priv fn Game.building_dice(mut game: Game, seed: i64) -> terrain.Random {
+    terrain.Random.legacy(if seed == 0 { game.random.next().cast_signed() } else { seed })
+}
+
+/// Answers the places of the blocks that got data.
+priv fn Game.lay_building(
+    mut game: Game, building: terrain.Template, kept: Vec<terrain.TemplateBlock>, how: Layout, at: world.BlockPos,
+) -> Vec<world.BlockPos> {
+    let barrier = gamedata.block.BARRIER.default_state()
+    let change = if how.strict { blocks.SILENT } else { blocks.QUIET }
+    let loot = game.building_dice(how.seed)
+    let rules = game.chunks.lend_rules()
+    let placed: Vec<world.BlockPos> = []
+    let filled: Vec<world.BlockPos> = []
+    let dry: Vec<world.BlockPos> = []
+    let sources: Set<world.BlockPos> = []
+    for block in kept {
+        let pos = moved_by(at, how.stance.move_place(block.at))
+        let old = game.chunks.block(pos) ?? continue
+        let state = world.BlockState { id: how.stance.move_state(block.state) }
+        // What was there falls out only of blocks that others without data replace.
+        if block.holds is .Saved(_) || how.strict && old != state { let _ = game.chunks.systems.containers.take(pos) }
+        if block.holds is .Saved(_) { let _ = rules.set_block(mut game, pos, barrier, blocks.SILENT) }
+        if !rules.set_block(mut game, pos, state, change) { continue }
+        placed.push(pos)
+        if block.holds is .Saved { index } {
+            let data = building.contents[index.to_u64()].clone()
+            if terrain.draws_loot(state.id) {
+                let seed = loot.next_i64()
+                if data.contains("LootTable") { data.insert("LootTableSeed", .Long(seed)) }
+            }
+            let kind = gamedata.block_of(state)
+            if kind.block_entity() is .Some(entity) {
+                data.insert("id", .String(gamedata.registry.BLOCK_ENTITY_TYPE.entry_name(entity)))
+                game.chunks.systems.put_saved(pos, state, data)
+                filled.push(pos)
+            }
+        }
+        if terrain.is_source(state.id) {
+            let _ = sources.insert(pos)
+        } else if terrain.takes_water(state.id) {
+            if terrain.with_water(state.id, old.id) is .Some(wet) { game.let_water_in(mut rules, pos, wet) }
+            if !terrain.is_source(old.id) { dry.push(pos) }
+        }
+    }
+    game.soak_building(mut rules, move dry, sources)
+    if !how.strict {
+        for pos in placed {
+            let state = game.chunks.block(pos) ?? continue
+            let settled = rules.settle(game, pos, state)
+            if settled != state { let _ = rules.set_block(mut game, pos, settled, blocks.SILENT) }
+            rules.update_neighbors(mut game, pos, gamedata.block_of(settled))
+        }
+    }
+    for pos in filled { rules.update_comparators(mut game, pos) }
+    game.finish_rules(rules)
+    filled
+}
+
+priv fn Game.let_water_in(mut game: Game, mut rules: blocks.Rules, pos: world.BlockPos, wet: u16) {
+    let state = world.BlockState { id: wet }
+    let _ = rules.set_block(mut game, pos, state, blocks.CHANGE)
+    rules.schedule_fluid(pos, state)
+}
+
+/// Spreads water from the land through blocks of the building that can hold it, but not from water that
+/// came with the building.
+priv fn Game.soak_building(mut game: Game, mut rules: blocks.Rules, move dry: Vec<world.BlockPos>, sources: Set<world.BlockPos>) {
+    let sides: [world.Face; 5] = [.Up, .North, .East, .South, .West]
+    loop {
+        let left: Vec<world.BlockPos> = []
+        for pos in dry {
+            let own = (game.chunks.block(pos) ?? world.AIR).id
+            let from = own
+            for side in sides {
+                if terrain.is_source(from) { break }
+                let beside = pos.neighbor(side)
+                let near = (game.chunks.block(beside) ?? world.AIR).id
+                if terrain.is_source(near) && !sources.contains(beside) { from = near }
+            }
+            if !terrain.is_source(from) {
+                left.push(pos)
+            } else if terrain.with_water(own, from) is .Some(wet) {
+                game.let_water_in(mut rules, pos, wet)
+            }
+        }
+        if left.len() == dry.len() { return }
+        dry = left
+    }
+}
+
+/// Puts one entity of a building into the world. As in vanilla, without those that rode it.
+priv fn Game.move_in(mut game: Game, entity: terrain.TemplateEntity, stance: terrain.Stance, at: world.BlockPos) {
+    let (_, data) = entity.moved_in(stance, at)
+    let _ = data.remove("Passengers")
+    let _ = game.wake_entity(data)
+}
+
+/// What the server knows of vanilla's world generation, for commands and structure blocks. Call it before anyone joins.
+pub fn Game.know_worldgen(mut game: Game, data: terrain.WorldgenData) {
+    game.buildings.data = data.clone()
+    game.name_worldgen()
+}
+
+/// Has commands know the names of structures and the like.
+pub fn Game.name_worldgen(mut game: Game) {
+    for what in [command.Worldgen.Structure, .Pool, .Feature] {
+        let names: Set<str> = []
+        for name in game.worldgen_names(what) { let _ = names.insert(name.clone()) }
+        game.commands.tree.know_worldgen(what, names)
+    }
+}
+
+pub fn Game.worldgen_names(game: Game, what: command.Worldgen) -> Vec<str> {
+    let data = game.buildings.data
+    let names = match what {
+        .Structure => data.structures(),
+        .Pool => data.pools(),
+        .Feature => data.features(),
+    }
+    [command.full_name(name) for name in names]
+}
+
+/// Loads what builds structures in this dimension, unless it is there already, which holds the game up for about half a
+/// second. Vanilla has it ready, but it takes too much memory for something that most servers never use. False if this
+/// server has no `server.jar` to take it from.
+priv fn Game.prepare_generator(mut game: Game) -> bool {
+    let nth = game.here.index()
+    if game.buildings.generators[nth] is .Some(_) { return true }
+    let flat_top: Option<i32> = if game.config.flat && game.here is .Overworld { .Some(FLAT_TOP) } else { .None }
+    let made = try terrain.WorldGenerator.load_for_commands(
+        game.buildings.current_data(), "minecraft:normal", game.here.name(), game.config.world_seed, game.here.height(), flat_top,
+    )
+    match made {
+        .Ok(generator) => {
+            for problem in generator.problems() {
+                game.log(protocol.Text.literal(describe_problem(problem)))
+            }
+            game.buildings.generators[nth] = .Some(generator)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// How building a whole structure went.
+@derive(Copy, Eq, Show)
+pub enum Built { Done, Unsuitable, Unloaded }
+
+/// Builds the structure called `name` as it would start in the chunk of `at`, as far as that is known.
+pub fn Game.build_structure(mut game: Game, name: str, at: world.BlockPos) -> Built {
+    if !game.prepare_generator() { return .Unsuitable }
+    let .Some(generator) = game.buildings.generators[game.here.index()] else { return .Unsuitable }
+    let scratch = generator.new_scratch()
+    let .Some(planned) = generator.plan_structure(mut scratch, name, at.chunk()) else { return .Unsuitable }
+    let (low, high) = planned.chunks()
+    // Vanilla would load them.
+    if !game.chunks.are_ready(low, high) { return .Unloaded }
+    let made = generator.build(planned, game.chunks.copies(low, high), game.random.next().cast_signed())
+    game.settle_in(made)
+    .Done
+}
+
+/// Builds what connects to a joint called `target` at `at`, `levels` buildings of `pool` and others deep. Unlike vanilla,
+/// does not load chunks that are not there: it leaves out what would be in them or beside them, and builds nothing if
+/// that concerns the first building.
+pub fn Game.build_from_pool(mut game: Game, pool: str, target: str, levels: i32, at: world.BlockPos, keeps_joints: bool) -> Built {
+    if !game.prepare_generator() { return .Unsuitable }
+    let .Some(generator) = game.buildings.generators[game.here.index()] else { return .Unsuitable }
+    let scratch = generator.new_scratch()
+    let .Some(planned) = generator.plan_buildings(mut scratch, pool, target, levels, at) else { return .Unsuitable }
+    // Without levels, vanilla does not build even the first one, and calls that a success.
+    if levels < 1 { return .Done }
+    let (first_low, first_high) = planned.first_chunks()
+    if !game.chunks.are_ready(first_low, first_high) { return .Unloaded }
+    let (low, high) = planned.chunks()
+    let made = generator.build(planned, game.chunks.copies(low, high), game.random.next().cast_signed(), keeps_joints)
+    game.settle_in(made)
+    .Done
+}
+
+pub fn Game.build_feature(mut game: Game, name: str, at: world.BlockPos) -> Built {
+    let chunk = at.chunk()
+    // Features also change the chunks beside their own.
+    let (low, high) = (world.ChunkPos { x: chunk.x - 1, z: chunk.z - 1 }, world.ChunkPos { x: chunk.x + 1, z: chunk.z + 1 })
+    if !game.chunks.are_ready(low, high) { return .Unloaded }
+    let around = game.chunks.copies(chunk, chunk)
+    if !game.prepare_generator() { return .Unsuitable }
+    let .Some(generator) = game.buildings.generators[game.here.index()] else { return .Unsuitable }
+    let made = generator.build_feature(game.buildings.data, name, at, around, game.random.next().cast_signed())
+    let .Some(placement) = made else { return .Unsuitable }
+    game.settle_in(placement)
+    .Done
+}
+
+/// Whether blocks can change in all chunks from `low` to `high`.
+priv fn ChunkStore.are_ready(store: ChunkStore, low: world.ChunkPos, high: world.ChunkPos) -> bool {
+    for x in low.x..high.x + 1 {
+        for z in low.z..high.z + 1 { if !store.is_ready(world.ChunkPos { x, z }) { return false } }
+    }
+    true
+}
+
+/// The chunks from `low` to `high` and those around them, by x, then z, without those that are not there.
+priv fn ChunkStore.copies(store: ChunkStore, low: world.ChunkPos, high: world.ChunkPos) -> Vec<world.Chunk> {
+    let found: Vec<world.Chunk> = []
+    for x in low.x - 1..high.x + 2 {
+        for z in low.z - 1..high.z + 2 {
+            // Those at the edge only have to be there, for others to look at.
+            if store.map.get_view(world.ChunkPos { x, z }) is .Some(entry) { found.push(entry.chunk.clone()) }
+        }
+    }
+    found
+}
+
+/// Puts into the world what the terrain generator built.
+priv fn Game.settle_in(mut game: Game, made: terrain.Placement) {
+    let rules = game.chunks.lend_rules()
+    for write in made.writes { let _ = rules.set_block(mut game, write.at, world.BlockState { id: write.new }, blocks.BUILT) }
+    let filled: Vec<world.BlockPos> = []
+    for data in made.contents {
+        let pos = saved_pos(data) ?? continue
+        let block = gamedata.block_of(game.chunks.block(pos) ?? continue)
+        game.chunks.systems.containers.put_saved(pos, block, data.clone())
+        filled.push(pos)
+        rules.update_comparators(mut game, pos)
+    }
+    game.finish_rules(rules)
+    for pos in filled { game.start_command(pos, false) }
+    for entity in made.entities { let _ = game.wake_entity(entity) }
+}

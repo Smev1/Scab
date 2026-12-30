@@ -1,0 +1,672 @@
+namespace terrain
+
+// A small made-up data pack, and hashes of what the official 26.4.1 server generated from it. The rules
+// and functions are arranged so that a few chunks reach every kind of condition, fluid and biome source.
+
+/// A file's path under `worldgen/`, and its JSON.
+const FILES: [(str, str); 21] = [
+    ("noise/surface", """
+        {"base_octave": -4, "octave_count": 2, "base_amplitude": 1.0}
+        """),
+    ("noise/surface_secondary", """
+        {"base_octave": -5, "octave_count": 2, "base_amplitude": 1.0}
+        """),
+    ("noise/clay_bands_offset", """
+        {"base_octave": -6, "octave_count": 1, "base_amplitude": 1.0}
+        """),
+    ("noise/badlands_surface", """
+        {"base_octave": -3, "octave_count": 1, "base_amplitude": 1.0}
+        """),
+    ("noise/badlands_pillar", """
+        {"base_octave": -2, "octave_count": 1, "base_amplitude": 1.0}
+        """),
+    ("noise/badlands_pillar_roof", """
+        {"base_octave": -5, "octave_count": 1, "base_amplitude": 1.0}
+        """),
+    ("noise/iceberg_surface", """
+        {"base_octave": -4, "octave_count": 1, "base_amplitude": 3.0}
+        """),
+    ("noise/iceberg_pillar", """
+        {"base_octave": -4, "octave_count": 1, "base_amplitude": 3.0}
+        """),
+    ("noise/iceberg_pillar_roof", """
+        {"base_octave": -4, "octave_count": 1, "base_amplitude": 3.0}
+        """),
+    ("noise/offset", """
+        {"base_octave": -4, "octave_count": 3, "base_amplitude": 1.5}
+        """),
+    ("noise/patch", """
+        {"base_octave": -3, "octave_count": 1, "base_amplitude": 1.0}
+        """),
+    ("world_preset/normal", """
+        {
+            "dimensions": {
+                "minecraft:overworld": {
+                    "type": "minecraft:overworld",
+                    "generator": {
+                        "type": "noise",
+                        "biome_source": {"type": "multi_noise", "preset": "overworld"},
+                        "settings": "overworld"
+                    }
+                },
+                "minecraft:the_nether": {
+                    "type": "minecraft:the_nether",
+                    "generator": {
+                        "type": "noise",
+                        "biome_source": {"type": "multi_noise", "preset": "nether"},
+                        "settings": "nether"
+                    }
+                },
+                "minecraft:the_end": {
+                    "type": "minecraft:the_end",
+                    "generator": {"type": "noise", "biome_source": {"type": "the_end"}, "settings": "end"}
+                }
+            }
+        }
+        """),
+    ("density_function/overworld/depth", """
+        {
+            "type": "add",
+            "left": {
+                "type": "gradient",
+                "axis": "y",
+                "tiling": "clamp_to_edge",
+                "from_coordinate": -64,
+                "to_coordinate": 128,
+                "from_value": 1.4,
+                "to_value": -0.4
+            },
+            "right": {
+                "type": "mul",
+                "left": {"type": "noise", "noise": "offset", "xz_scale": 0.5, "y_scale": 0.0},
+                "right": 0.1
+            }
+        }
+        """),
+    ("noise_settings/overworld", """
+        {
+            "noise": {"min_y": -64, "height": 384},
+            "sea_level": 63,
+            "legacy_random_source": false,
+            "disable_mob_generation": false,
+            "spawn_target": [],
+            "default_fluid": "water",
+            "material_rule": "test",
+            "aquifers": {
+                "barrier": {"type": "noise", "noise": "patch", "xz_scale": 1.0, "y_scale": 0.5},
+                "fluid_level_floodedness": {
+                    "type": "add",
+                    "left": {"type": "noise", "noise": "patch", "xz_scale": 0.5, "y_scale": 0.5},
+                    "right": 0.2
+                },
+                "fluid_level_spread": {"type": "noise", "noise": "patch", "xz_scale": 1.0, "y_scale": 1.0},
+                "lava": {"type": "noise", "noise": "patch", "xz_scale": 1.0, "y_scale": 1.0},
+                "exclusion": {
+                    "type": "sub",
+                    "left": {"type": "noise", "noise": "offset", "xz_scale": 0.3, "y_scale": 0.3},
+                    "right": 1.0
+                },
+                "surface_level": {
+                    "type": "add",
+                    "left": 50.0,
+                    "right": {
+                        "type": "mul",
+                        "left": {"type": "noise", "noise": "offset", "xz_scale": 0.5, "y_scale": 0.0},
+                        "right": 18.0
+                    }
+                }
+            },
+            "noise_router": {
+                "temperature": {"type": "noise", "noise": "offset", "xz_scale": 0.9, "y_scale": 0.0},
+                "vegetation": {"type": "noise", "noise": "patch", "xz_scale": 0.31, "y_scale": 0.0},
+                "continents": {
+                    "type": "add",
+                    "left": {"type": "noise", "noise": "patch", "xz_scale": 0.23, "y_scale": 0.0},
+                    "right": 0.1
+                },
+                "erosion": {"type": "noise", "noise": "offset", "xz_scale": 0.7, "y_scale": 0.0},
+                "depth": "overworld/depth",
+                "ridges": {"type": "noise", "noise": "patch", "xz_scale": 0.45, "y_scale": 0.0},
+                "chunk_surface_level": {
+                    "type": "add",
+                    "left": 50.0,
+                    "right": {
+                        "type": "mul",
+                        "left": {"type": "noise", "noise": "offset", "xz_scale": 0.5, "y_scale": 0.0},
+                        "right": 18.0
+                    }
+                },
+                "final_density": {
+                    "type": "add",
+                    "left": {
+                        "type": "upscale",
+                        "input": {
+                            "type": "add",
+                            "left": {"type": "mul", "left": "overworld/depth", "right": 0.8},
+                            "right": {
+                                "type": "mul",
+                                "left": {"type": "noise", "noise": "offset", "xz_scale": 1.0, "y_scale": 1.0},
+                                "right": 0.35
+                            }
+                        },
+                        "x": {"cell_size": 4, "mode": "interpolate_linear"},
+                        "y": {"cell_size": 8, "mode": "interpolate_linear"},
+                        "z": {"cell_size": 4, "mode": "interpolate_linear"}
+                    },
+                    "right": -0.25
+                }
+            }
+        }
+        """),
+    ("material_condition/on_floor", """
+        {
+            "type": "stone_depth",
+            "offset": 0,
+            "add_surface_depth": false,
+            "secondary_depth_range": 0,
+            "surface_type": "floor"
+        }
+        """),
+    ("material_rule/test", """
+        {
+            "type": "sequence",
+            "sequence": [
+                {
+                    "type": "condition",
+                    "if_true": {
+                        "type": "vertical_gradient",
+                        "random_name": "bedrock_floor",
+                        "true_at_and_below": {"above_bottom": 0},
+                        "false_at_and_above": {"above_bottom": 5}
+                    },
+                    "then_run": {"type": "block", "result_state": "bedrock"}
+                },
+                {
+                    "type": "ore_vein",
+                    "density": {"type": "noise", "noise": "patch", "xz_scale": 0.7, "y_scale": 0.7},
+                    "richness": 0.4,
+                    "filler_gap": {"type": "noise", "noise": "offset", "xz_scale": 2.0, "y_scale": 2.0},
+                    "ore_block": "copper_ore",
+                    "raw_ore_block": "raw_copper_block",
+                    "filler_block": "granite",
+                    "raw_ore_chance": 0.2
+                },
+                {
+                    "type": "condition",
+                    "if_true": {"type": "above_preliminary_surface"},
+                    "then_run": {
+                        "type": "sequence",
+                        "sequence": [
+                            {
+                                "type": "condition",
+                                "if_true": {"type": "hole"},
+                                "then_run": {
+                                    "type": "condition",
+                                    "if_true": "on_floor",
+                                    "then_run": {"type": "block", "result_state": "gravel"}
+                                }
+                            },
+                            {
+                                "type": "condition",
+                                "if_true": {
+                                    "type": "biome",
+                                    "biome_is": ["badlands", "wooded_badlands", "eroded_badlands", "desert"]
+                                },
+                                "then_run": {
+                                    "type": "condition",
+                                    "if_true": {
+                                        "type": "stone_depth",
+                                        "offset": 8,
+                                        "add_surface_depth": false,
+                                        "secondary_depth_range": 6,
+                                        "surface_type": "floor"
+                                    },
+                                    "then_run": {"type": "bandlands"}
+                                }
+                            },
+                            {
+                                "type": "condition",
+                                "if_true": "on_floor",
+                                "then_run": {
+                                    "type": "sequence",
+                                    "sequence": [
+                                        {
+                                            "type": "condition",
+                                            "if_true": {"type": "steep"},
+                                            "then_run": {"type": "block", "result_state": "andesite"}
+                                        },
+                                        {
+                                            "type": "condition",
+                                            "if_true": {
+                                                "type": "not",
+                                                "invert": {
+                                                    "type": "water",
+                                                    "offset": -1,
+                                                    "surface_depth_multiplier": 0,
+                                                    "add_stone_depth": false
+                                                }
+                                            },
+                                            "then_run": {"type": "block", "result_state": "sand"}
+                                        },
+                                        {
+                                            "type": "condition",
+                                            "if_true": {"type": "temperature"},
+                                            "then_run": {"type": "block", "result_state": "snow_block"}
+                                        },
+                                        {
+                                            "type": "condition",
+                                            "if_true": {
+                                                "type": "noise_threshold",
+                                                "noise": "patch",
+                                                "min_threshold": 0.3,
+                                                "max_threshold": 9.0
+                                            },
+                                            "then_run": {"type": "block", "result_state": "coarse_dirt"}
+                                        },
+                                        {"type": "block", "result_state": "grass_block"}
+                                    ]
+                                }
+                            },
+                            {
+                                "type": "condition",
+                                "if_true": {
+                                    "type": "stone_depth",
+                                    "offset": 0,
+                                    "add_surface_depth": true,
+                                    "secondary_depth_range": 0,
+                                    "surface_type": "floor"
+                                },
+                                "then_run": {
+                                    "type": "condition",
+                                    "if_true": {
+                                        "type": "water",
+                                        "offset": -6,
+                                        "surface_depth_multiplier": -1,
+                                        "add_stone_depth": true
+                                    },
+                                    "then_run": {"type": "block", "result_state": "dirt"}
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "type": "condition",
+                    "if_true": {
+                        "type": "stone_depth",
+                        "offset": 0,
+                        "add_surface_depth": false,
+                        "secondary_depth_range": 0,
+                        "surface_type": "ceiling"
+                    },
+                    "then_run": {"type": "block", "result_state": "tuff"}
+                },
+                {
+                    "type": "condition",
+                    "if_true": {
+                        "type": "noise_threshold",
+                        "noise": "patch",
+                        "min_threshold": 0.7,
+                        "max_threshold": 9.0,
+                        "is_3d": true
+                    },
+                    "then_run": {"type": "block", "result_state": "calcite"}
+                },
+                {
+                    "type": "condition",
+                    "if_true": {
+                        "type": "not",
+                        "invert": {
+                            "type": "y_above",
+                            "anchor": {"absolute": 0},
+                            "surface_depth_multiplier": 2,
+                            "add_stone_depth": true
+                        }
+                    },
+                    "then_run": {"type": "block", "result_state": "deepslate"}
+                },
+                {"type": "block", "result_state": "stone"}
+            ]
+        }
+        """),
+    ("noise_settings/nether", """
+        {
+            "noise": {"min_y": 0, "height": 128},
+            "sea_level": 32,
+            "legacy_random_source": true,
+            "disable_mob_generation": false,
+            "spawn_target": [],
+            "default_fluid": "lava",
+            "material_rule": {
+                "type": "sequence",
+                "sequence": [
+                    {
+                        "type": "condition",
+                        "if_true": "on_floor",
+                        "then_run": {"type": "block", "result_state": "soul_sand"}
+                    },
+                    {"type": "block", "result_state": "netherrack"}
+                ]
+            },
+            "noise_router": {
+                "temperature": {"type": "noise", "noise": "offset", "xz_scale": 0.3, "y_scale": 0.0},
+                "vegetation": {"type": "noise", "noise": "patch", "xz_scale": 0.2, "y_scale": 0.0},
+                "continents": 0.0,
+                "erosion": 0.0,
+                "depth": 0.0,
+                "ridges": 0.0,
+                "chunk_surface_level": 0.0,
+                "final_density": {"type": "noise", "noise": "offset", "xz_scale": 0.9, "y_scale": 0.9}
+            }
+        }
+        """),
+    ("noise_settings/end", """
+        {
+            "noise": {"min_y": 0, "height": 128},
+            "sea_level": 32,
+            "legacy_random_source": true,
+            "disable_mob_generation": false,
+            "spawn_target": [],
+            "default_fluid": "air",
+            "material_rule": {"type": "block", "result_state": "end_stone"},
+            "noise_router": {
+                "temperature": 0.0,
+                "vegetation": 0.0,
+                "continents": 0.0,
+                "erosion": {"type": "noise", "noise": "offset", "xz_scale": 0.2, "y_scale": 0.0},
+                "depth": 0.0,
+                "ridges": 0.0,
+                "chunk_surface_level": 0.0,
+                "final_density": {
+                    "type": "add",
+                    "left": {"type": "noise", "noise": "patch", "xz_scale": 0.5, "y_scale": 0.5},
+                    "right": -0.1
+                }
+            }
+        }
+        """),
+    ("carver/cave", """
+        {
+            "type": "cave",
+            "probability": 0.3,
+            "y": {
+                "type": "weighted_list",
+                "distribution": [
+                    {
+                        "weight": 2,
+                        "data": {"type": "uniform", "min_inclusive": {"above_bottom": 8}, "max_inclusive": {"absolute": 80}}
+                    },
+                    {
+                        "weight": 1,
+                        "data": {
+                            "type": "trapezoid",
+                            "min_inclusive": {"absolute": 0},
+                            "max_inclusive": {"absolute": 90},
+                            "plateau": 20
+                        }
+                    },
+                    {
+                        "weight": 1,
+                        "data": {
+                            "type": "biased_to_bottom",
+                            "min_inclusive": {"absolute": 0},
+                            "max_inclusive": {"absolute": 70},
+                            "inner": 8
+                        }
+                    },
+                    {
+                        "weight": 1,
+                        "data": {
+                            "type": "very_biased_to_bottom",
+                            "min_inclusive": {"absolute": 0},
+                            "max_inclusive": {"absolute": 70}
+                        }
+                    },
+                    {"weight": 1, "data": {"relative_to_sea_level": -4}}
+                ]
+            },
+            "count": {
+                "type": "weighted_list",
+                "distribution": [
+                    {"weight": 3, "data": {"type": "very_biased_to_bottom", "min_inclusive": 0, "max_inclusive": 14}},
+                    {"weight": 1, "data": {"type": "biased_to_bottom", "min_inclusive": 1, "max_inclusive": 3}},
+                    {"weight": 1, "data": {"type": "trapezoid", "min": 0, "max": 6, "plateau": 2}},
+                    {
+                        "weight": 1,
+                        "data": {
+                            "type": "clamped",
+                            "source": {
+                                "type": "clamped_normal",
+                                "mean": 2.0,
+                                "deviation": 2.0,
+                                "min_inclusive": -3,
+                                "max_inclusive": 8
+                            },
+                            "min_inclusive": 0,
+                            "max_inclusive": 4
+                        }
+                    }
+                ]
+            },
+            "thickness": {"type": "trapezoid", "min": 0.0, "max": 3.0, "plateau": 1.0},
+            "weird_thickness_bias": true,
+            "room_vertical_radius_multiplier": {"type": "uniform", "min_inclusive": 0.1, "max_exclusive": 0.9},
+            "horizontal_radius_multiplier": {"type": "uniform", "min_inclusive": 0.7, "max_exclusive": 1.4},
+            "vertical_radius_multiplier": {"type": "clamped_normal", "mean": 1.0, "deviation": 0.3, "min": 0.8, "max": 1.3},
+            "floor_level": {"type": "uniform", "min_inclusive": -1.0, "max_exclusive": -0.4}
+        }
+        """),
+    ("carver/canyon", """
+        {
+            "type": "canyon",
+            "probability": 0.05,
+            "y": {"type": "uniform", "min_inclusive": {"absolute": 10}, "max_inclusive": {"below_top": 300}},
+            "vertical_rotation": {"type": "uniform", "min_inclusive": -0.125, "max_exclusive": 0.125},
+            "shape": {
+                "distance_factor": {"type": "uniform", "min_inclusive": 0.75, "max_exclusive": 1.0},
+                "thickness": {"type": "trapezoid", "min": 0.0, "max": 6.0, "plateau": 2.0},
+                "width_smoothness": 3,
+                "horizontal_radius_factor": {"type": "uniform", "min_inclusive": 0.75, "max_exclusive": 1.0},
+                "vertical_radius_default_factor": 1.0,
+                "vertical_radius_center_factor": 0.5,
+                "y_scale": 3.0
+            }
+        }
+        """),
+    ("carver/nether_cave", """
+        {
+            "type": "cave",
+            "probability": 0.3,
+            "y": {"type": "uniform", "min_inclusive": {"absolute": 0}, "max_inclusive": {"below_top": 1}},
+            "count": 4,
+            "thickness": 1.5,
+            "room_vertical_radius_multiplier": 0.5,
+            "horizontal_radius_multiplier": 1.0,
+            "vertical_radius_multiplier": 1.0,
+            "start_vertical_radius_multiplier": 5.0,
+            "floor_level": -0.7
+        }
+        """),
+]
+
+/// The server had these in its biome files, by id: every fourth biome is as cold, and every eighth `frozen`.
+const BIOME_TEMPERATURES: [str; 4] = ["-0.5", "0.2", "0.6", "2.0"]
+/// Every third biome has the same carvers.
+const BIOME_CARVERS: [str; 3] = ["[\"minecraft:cave\", \"minecraft:canyon\"]", "\"minecraft:canyon\"", "[\"minecraft:nether_cave\"]"]
+
+priv struct Expected {
+    pos: world.ChunkPos
+    /// The start of the SHA-256 of the ids by y, z, x, as little-endian 16-bit numbers.
+    biomes: u64
+    blocks: u64
+}
+
+const OVERWORLD: [Expected; 4] = [
+    Expected { pos: world.ChunkPos { x: 0, z: 0 }, biomes: 0x868d5c37c491b1ae, blocks: 0x17fbd62f15d0bd96 },
+    Expected { pos: world.ChunkPos { x: -40, z: 7 }, biomes: 0x123143196522e4fe, blocks: 0xae68c43ac9f1b3ca },
+    Expected { pos: world.ChunkPos { x: 100, z: -90 }, biomes: 0x1ecdbc518fb3dd9c, blocks: 0xd8d12ab888084d31 },
+    Expected { pos: world.ChunkPos { x: 4, z: 4 }, biomes: 0x815819d42d1abcef, blocks: 0xa22af9db21b05336 },
+]
+const NETHER_CHUNKS: [Expected; 4] = [
+    Expected { pos: world.ChunkPos { x: 0, z: 0 }, biomes: 0xc404e15023f45b64, blocks: 0xe430f1a200c472b0 },
+    Expected { pos: world.ChunkPos { x: -40, z: 7 }, biomes: 0x0627cb5337c62ec7, blocks: 0x741acfff2df61159 },
+    Expected { pos: world.ChunkPos { x: 100, z: -90 }, biomes: 0xaeb4a2af2608da05, blocks: 0xcaa53c226fe0f58c },
+    Expected { pos: world.ChunkPos { x: 4, z: 4 }, biomes: 0x0e5bdc66cac82d26, blocks: 0x63062f2527493adc },
+]
+const END: [Expected; 2] = [
+    Expected { pos: world.ChunkPos { x: 0, z: 0 }, biomes: 0xe2100d8e520e60e9, blocks: 0xe695279e655a1540 },
+    Expected { pos: world.ChunkPos { x: 100, z: -90 }, biomes: 0x7601b03f23519014, blocks: 0x897f96b94ae9a2b8 },
+]
+
+priv fn test_pack() -> WorldgenData {
+    let data = WorldgenData.new()
+    for (file, json) in FILES { data.add(file.clone(), std.bytes.of_str(json)) }
+    for (file, json) in FEATURE_FILES { data.add(file.clone(), std.bytes.of_str(json)) }
+    for id in 0..gamedata.registry.BIOME.len() {
+        data.add(biome_file(id), std.bytes.of_str(biome_json(id, BIOME_FEATURES[id.to_u64() % 3])))
+    }
+    data
+}
+
+priv fn biome_file(id: u16) -> str { "biome/${local_name(gamedata.registry.BIOME.entry_name(id))}" }
+
+priv fn biome_json(id: u16, features: str) -> str {
+    let modifier = if id % 8 == 1 { "frozen" } else { "none" }
+    let (temperature, carvers) = (BIOME_TEMPERATURES[id.to_u64() % 4], BIOME_CARVERS[id.to_u64() % 3])
+    "{\"temperature\": $temperature, \"temperature_modifier\": \"$modifier\", \"carvers\": $carvers, \"features\": $features}"
+}
+
+const NETHER_HEIGHT: world.Height = world.Height { min_section: 0, sections: 16 }
+
+priv fn short_hash(ids: [u16]) -> u64 {
+    let bytes: Vec<u8> = Vec.with_capacity(ids.len() * 2)
+    for id in ids {
+        bytes.push((id & 0xff).to_u8())
+        bytes.push((id >> 8).to_u8())
+    }
+    std.bytes.load_u64_be(std.crypto.sha256(bytes), 0)
+}
+
+/// Describes the chunks that differ from what the server made, sharing one worker's scratch between them.
+priv fn differences(dimension: str, height: world.Height, expected: [Expected]) -> Vec<str> fails { DataError } {
+    let t = WorldGenerator.load(test_pack(), "minecraft:normal", dimension, 5, height)?
+    let s = t.new_scratch()
+    let wrong: Vec<str> = []
+    for want in expected {
+        let chunk = t.generate_terrain(mut s, want.pos)
+        let biomes: Vec<u16> = []
+        let blocks: Vec<u16> = []
+        for y in height.min_y()..height.end_y() {
+            for z in 0..16i32 {
+                for x in 0..16i32 {
+                    biomes.push(chunk.biome(x, y, z).id)
+                    blocks.push(chunk.block(x, y, z).id)
+                }
+            }
+        }
+        if short_hash(biomes) != want.biomes { wrong.push("biomes at ${want.pos.x} ${want.pos.z}") }
+        if short_hash(blocks) != want.blocks { wrong.push("blocks at ${want.pos.x} ${want.pos.z}") }
+    }
+    wrong
+}
+
+test "Overworld chunks match vanilla" { assert differences("minecraft:overworld", world.OVERWORLD_HEIGHT, OVERWORLD)? == [] }
+
+test "Nether chunks match vanilla" { assert differences("the_nether", NETHER_HEIGHT, NETHER_CHUNKS)? == [] }
+
+test "End chunks match vanilla" { assert differences("the_end", NETHER_HEIGHT, END)? == [] }
+
+priv fn pack_error(file: str, json: str) -> str {
+    let data = test_pack()
+    data.add(file.clone(), std.bytes.of_str(json))
+    try {
+        let _ = WorldGenerator.load(data, "normal", "overworld", 5, world.OVERWORLD_HEIGHT)?
+        "none"
+    } catch {
+        DataError.Missing { file: missing } => "missing $missing"
+        DataError.Invalid { file: bad, reason } => "$bad: $reason"
+    }
+}
+
+test "bad data packs are refused" {
+    assert pack_error("material_rule/test", "{\"type\": \"wobble\"}").contains("wobble")
+    assert pack_error("material_rule/test", "\"absent\"") == "missing material_rule/absent"
+    assert pack_error("material_rule/test", "\"test\"").starts_with("material_rule/test: ")
+    assert pack_error("material_rule/test", "{\"type\": \"block\", \"result_state\": \"wobble\"}").contains("wobble")
+    assert pack_error("noise_settings/overworld", "{}").starts_with("noise_settings/overworld: byte ")
+    assert pack_error("carver/cave", "{}").starts_with("carver/cave: byte ")
+    assert pack_error("carver/cave", "{\"type\": \"wobble\"}") == "carver/cave: unknown carver"
+    assert pack_error("biome/plains", "{}").starts_with("biome/plains: byte ")
+    assert pack_error("world_preset/normal", "[]").starts_with("world_preset/normal: byte ")
+}
+
+priv fn file_text(name: str) -> str {
+    for (file, json) in FILES { if file == name { return json.clone() } }
+    ""
+}
+
+priv fn land_hash(t: WorldGenerator, at: world.ChunkPos) -> u64 {
+    let s = t.new_scratch()
+    let chunk = t.generate_terrain(mut s, at)
+    let blocks: Vec<u16> = []
+    for y in t.height.min_y()..t.height.end_y() { for x in 0i32..16 { for z in 0i32..16 { blocks.push(chunk.block(x, y, z).id) } } }
+    short_hash(blocks)
+}
+
+test "packs shape the land" {
+    let at = world.ChunkPos { x: 4, z: 4 }
+    let data = test_pack()
+    // Glass where the pack's function is above 0, which is east of x 72, and everything else as before.
+    data.add_from_pack("noise", "a:hills", b"{\"base_octave\": -5}".to_vec())
+    data.add_from_pack("density_function", "a:east", std.bytes.of_str("""
+        {"type": "add", "left": {"type": "gradient", "axis": "x", "from_coordinate": 71, "to_coordinate": 73, "from_value": -90.0, "to_value": 90.0},
+            "right": {"type": "noise", "noise": "a:hills", "xz_scale": 1.0, "y_scale": 1.0}}
+        """))
+    data.add_from_pack("material_rule", "test", std.bytes.of_str("""
+        {"type": "ore_vein", "ore_block": "glass", "raw_ore_block": "glass", "filler_block": "glass", "raw_ore_chance": 0.0,
+            "density": "a:east", "richness": 1.0, "filler_gap": 0.0}
+        """))
+    data.add_from_pack("noise_settings", "overworld", std.bytes.of_str(file_text("noise_settings/overworld").replace("\"sea_level\": 63", "\"sea_level\": 71")))
+    let t = WorldGenerator.load(data, "normal", "overworld", 5, world.OVERWORLD_HEIGHT)?
+    assert t.problems().is_empty() && t.sea_level() == 71 && t.has_first_animals()
+    let s = t.new_scratch()
+    let chunk = t.generate_terrain(mut s, at)
+    let glass = [0u64; 2]
+    for y in world.OVERWORLD_HEIGHT.min_y()..world.OVERWORLD_HEIGHT.end_y() {
+        for x in 0i32..16 { for z in 0i32..16 { if chunk.block(x, y, z) == gamedata.state.GLASS { glass[(x / 8).to_u64()] += 1 } } }
+    }
+    assert glass[1] > 1000 && glass[0] < glass[1] / 100
+}
+
+test "a dimension keeps the game's own shapes where those of a pack do not work" {
+    let own = WorldGenerator.load(test_pack(), "normal", "overworld", 5, world.OVERWORLD_HEIGHT)?
+    let at = world.ChunkPos { x: 4, z: 4 }
+    for (directory, name, json, problem) in [
+        ("noise_settings", "overworld", "{}", "noise_settings/overworld: byte ")
+        ("material_rule", "test", "\"a:absent\"", "missing material_rule/a:absent")
+        ("carver", "cave", "{\"type\": \"wobble\"}", "carver/cave: unknown carver")
+    ] {
+        let data = test_pack()
+        data.add_from_pack(directory, name, std.bytes.of_str(json))
+        data.add_from_pack("noise", "surface", b"{\"base_octave\": -3}".to_vec())
+        data.add_from_pack("template_pool", "a:rooms", b"{}".to_vec())
+        let t = WorldGenerator.load(data, "normal", "overworld", 5, world.OVERWORLD_HEIGHT)?
+        let problems = [
+            match found { .Missing { file } => "missing $file", .Invalid { file, reason } => "$file: $reason" }
+            for found in t.problems()
+        ]
+        assert problems.len() == 1 && problems[0].starts_with(problem)
+        assert land_hash(t, at) == land_hash(own, at)
+    }
+}
+
+test "the largest and smallest seeds make chunks" {
+    for seed in [std.i64.MAX, std.i64.MIN] {
+        let t = WorldGenerator.load(test_pack(), "minecraft:normal", "minecraft:overworld", seed, world.OVERWORLD_HEIGHT)?
+        let s = t.new_scratch()
+        let pool = new_chunk_pool()
+        defer release_chunk_pool(move pool)
+        let chunk = t.generate(pool, mut s, world.ChunkPos { x: 4, z: 4 }).chunk
+        assert chunk.block(0, world.OVERWORLD_HEIGHT.min_y(), 0) != gamedata.state.AIR
+    }
+}

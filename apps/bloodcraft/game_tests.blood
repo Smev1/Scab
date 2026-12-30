@@ -1,0 +1,432 @@
+/// Plays the game with messages alone: no sockets, threads or clock.
+namespace bloodcraft
+
+priv const THRESHOLD: u32 = 256
+
+priv fn settings() -> protocol.ClientSettings {
+    protocol.ClientSettings {
+        language: "en_us"
+        view_distance: 3
+        chat: .Full
+        chat_colors: true
+        skin_parts: 0x7F
+        left_handed: false
+        listed: true
+    }
+}
+
+priv fn joining(id: u64, name: str) -> ToGame {
+    let profile = protocol.Profile { id: protocol.offline_id(name), name: name.clone(), properties: [] }
+    .Joined(NewPlayer { connection: ConnectionId { raw: id }, address: "10.0.0.$id", profile, settings: settings() })
+}
+
+priv fn says(id: u64, move packet: protocol.PlayPacket) -> ToGame {
+    .Packet { from_: ConnectionId { raw: id }, packet }
+}
+
+/// A new flat world for `config`. Everyone starts at its spawn point, not somewhere around it.
+priv fn new_game(move config: Config) -> Game {
+    let game = Game.new(config, WorldState.new("test"))
+    game.rules.set_number(.RespawnRadius, 0)
+    game
+}
+
+/// What a worker answers in a flat world that was never saved.
+priv fn do_flat_job(move order: ChunkOrder) -> ChunkAnswer {
+    let source = ChunkSource.flat()
+    let pools = new_chunk_pools()
+    defer release_chunk_pools(move pools)
+    let folders = [Folders { chunks: "/region", entities: "/entities" } for _ in world.DIMENSIONS]
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        do_job(move order, folders, THRESHOLD, source, pools, PointTable.new(), mut source.maker())
+    }
+}
+
+priv fn do_overworld_job(move job: ChunkJob) -> ChunkResult {
+    let ChunkAnswer { result, .. } = do_flat_job(ChunkOrder { dimension: .Overworld, job })
+    result
+}
+
+/// Runs a tick and then does the other tasks' jobs, whose results arrive before the next one. The disk
+/// forgets everything.
+priv fn step(mut game: Game, move messages: Vec<ToGame>) {
+    game.tick(move messages, game.age * 50)
+    for order in move std.mem.replace(mut game.work, []) { game.install_chunk(do_flat_job(move order)) }
+    for job in move std.mem.replace(mut game.disk, []) {
+        match move job {
+            // There are none.
+            .LoadPacks { .. } | .CreatePack { .. } | .LoadStructures => (),
+            .SaveStructure { who, name, .. } => game.install(.StructureSaved { who, name, packed: .None }),
+            .LoadPlayer { who, .. } => game.install(.PlayerLoaded { who, player: .None, advancements: .None }),
+            .LoadStatistics { who, .. } => game.install(.StatisticsLoaded { who, counts: stats.Counts.new() }),
+            .SaveChunk { dimension, chunk, .. } => game.install(.ChunkSaved { dimension, pos: chunk.chunk.pos }),
+            .LoadMap { number } => game.install(.MapLoaded { number, saved: .None }),
+            .SaveMap { .. } | .SavePlayer { .. } | .SaveAdvancements { .. } | .SaveStatistics { .. } | .SaveLevel { .. } | .Finish => (),
+        }
+    }
+    // New players join at once, although the land where they start has to load first.
+    while !game.starts.is_empty() {
+        game.queue_work()
+        for order in move std.mem.replace(mut game.work, []) { game.install_chunk(do_flat_job(move order)) }
+        game.tick_starts()
+    }
+}
+
+/// The ids of all packets for one player since the last call, which empties the outbox.
+priv fn sent_to(mut game: Game, id: u64) -> Vec<u32> {
+    let frames = protocol.FrameDecoder.new(protocol.MAX_FRAME)
+    frames.enable_compression()
+    for order in game.outbox {
+        if order is .Send { to, wire } && to.raw == id { frames.feed(wire) }
+    }
+    game.outbox.clear()
+    let packet: Vec<u8> = []
+    let ids: Vec<u32> = []
+    loop {
+        let more = frames.next(mut packet) catch { _ => assert false }
+        if !more { break }
+        // Ids of 128 and up take a second byte.
+        ids.push(packet[0].to_u32() & 0x7F | (if packet[0] >= 0x80 { packet[1].to_u32() << 7 } else { 0 }))
+    }
+    ids
+}
+
+priv fn number(kind: protocol.id.PlayClientbound) -> u32 { kind.index().to_u32() }
+
+/// A game with Alice (2) and Bob (3), both settled in.
+/// Only in the wild do mobs appear by themselves.
+priv fn two_players(wild: bool = false) -> Game {
+    let game = new_game(Config { compression_threshold: THRESHOLD, flat: !wild })
+    game.rules.set_flag(.SpawnMobs, wild)
+    step(mut game, [joining(2, "Alice"), joining(3, "Bob")])
+    step(mut game, [says(2, .TeleportAccepted(1)), says(3, .TeleportAccepted(1))])
+    for _ in 0..20 {
+        step(mut game, [says(2, .ChunkBatchReceived(64.0)), says(3, .ChunkBatchReceived(64.0))])
+    }
+    game.outbox.clear()
+    game
+}
+
+test "a player who joins gets the world around them" {
+    let game = new_game(Config { compression_threshold: THRESHOLD })
+    step(mut game, [joining(2, "Alice")])
+    step(mut game, [])
+    let first = sent_to(mut game, 2)
+    assert first[0] == number(.Login)
+    assert first.contains(number(.PlayerPosition))
+    let chunks: Vec<u32> = []
+    for _ in 0..4 {
+        if chunks.contains(number(.LevelChunkWithLight)) { break }
+        step(mut game, [])
+        chunks = sent_to(mut game, 2)
+    }
+    assert chunks.contains(number(.LevelChunkWithLight))
+    // Unanswered batches hold up the rest.
+    step(mut game, [])
+    assert !sent_to(mut game, 2).contains(number(.LevelChunkWithLight))
+}
+
+test "players appear to each other, move and leave" {
+    let game = two_players()
+    assert game.players[0].sees.contains(game.players[1].entity)
+    let to = world.Vec3 { x: 2.5, y: -60.0, z: 0.5 }
+    let move_ = protocol.Movement { position: .Some(to), rotation: .None, on_ground: true }
+    step(mut game, [says(3, .Move(move_))])
+    step(mut game, [])
+    assert game.players[1].position == to
+    let seen = sent_to(mut game, 2)
+    assert seen.contains(number(.MoveEntityPos))
+    step(mut game, [.Left(ConnectionId { raw: 3 })])
+    let gone = sent_to(mut game, 2)
+    assert gone.contains(number(.RemoveEntities))
+    assert gone.contains(number(.PlayerInfoRemove))
+    assert game.players.len() == 1
+}
+
+test "impossible moves put the player back" {
+    let game = two_players()
+    let before = game.players[0].position
+    let far = world.Vec3 { x: 500.0, y: -60.0, z: 0.5 }
+    let move_ = protocol.Movement { position: .Some(far), rotation: .None, on_ground: true }
+    step(mut game, [says(2, .Move(move_))])
+    assert game.players[0].position == before
+    assert sent_to(mut game, 2).contains(number(.PlayerPosition))
+    // Until the client confirms, its moves are about a place where it is not.
+    let near = world.Vec3 { x: 1.5, y: -60.0, z: 0.5 }
+    let next = protocol.Movement { position: .Some(near), rotation: .None, on_ground: true }
+    step(mut game, [says(2, .Move(next))])
+    assert game.players[0].position == before
+    step(mut game, [says(2, .TeleportAccepted(2)), says(2, .Move(next))])
+    assert game.players[0].position == near
+}
+
+test "blocks break and go up for everyone" {
+    let game = two_players()
+    let ground = world.BlockPos { x: 2, y: -61, z: 2 }
+    step(mut game, [says(2, .BlockAction { action: .StartBreaking, pos: ground, face: .Up, sequence: 7 })])
+    assert game.chunks.block(ground) == .Some(world.AIR)
+    assert sent_to(mut game, 3).contains(number(.BlockUpdate))
+
+    let log = items.ItemStack.new(gamedata.item.OAK_LOG)
+    let use_ = protocol.BlockUse {
+        hand: .Main
+        pos: world.BlockPos { x: 3, y: -61, z: 2 }
+        face: .West
+        cursor: world.Vec3 { x: 0.0, y: 0.5, z: 0.5 }
+        inside: false
+        sequence: 8
+    }
+    step(mut game, [says(2, .SetCreativeSlot { slot: 36, item: .Some(log) }), says(2, .UseItemOn(use_))])
+    let sideways = gamedata.with_property(gamedata.state.OAK_LOG, "axis", "x")
+    assert game.chunks.block(ground) == sideways
+    let seen = sent_to(mut game, 2)
+    assert seen.contains(number(.BlockUpdate))
+    assert seen.contains(number(.BlockChangedAck))
+}
+
+test "every block action is acknowledged" {
+    let game = two_players()
+    let ground = world.BlockPos { x: 2, y: -61, z: 2 }
+    let before = game.chunks.block(ground)
+    step(mut game, [says(2, .BlockAction { action: .ChangeFace, pos: ground, face: .North, sequence: 7 })])
+    assert sent_to(mut game, 2).contains(number(.BlockChangedAck))
+    assert game.chunks.block(ground) == before
+}
+
+test "blocks out of reach and inside players stay as they are" {
+    let game = two_players()
+    let far = world.BlockPos { x: 12, y: -61, z: 0 }
+    step(mut game, [says(2, .BlockAction { action: .StartBreaking, pos: far, face: .Up, sequence: 1 })])
+    assert game.chunks.block(far) == .Some(gamedata.state.GRASS_BLOCK)
+
+    let stone = items.ItemStack.new(gamedata.item.STONE)
+    let feet = protocol.BlockUse {
+        hand: .Main
+        pos: world.BlockPos { x: 0, y: -61, z: 0 }
+        face: .Up
+        cursor: world.Vec3 { x: 0.5, y: 1.0, z: 0.5 }
+        inside: false
+        sequence: 2
+    }
+    step(mut game, [says(2, .SetCreativeSlot { slot: 36, item: .Some(stone) }), says(2, .UseItemOn(feet))])
+    assert game.chunks.block(world.BlockPos { x: 0, y: -60, z: 0 }) == .Some(world.AIR)
+}
+
+test "chat reaches everyone and bad characters end the connection" {
+    let game = two_players()
+    step(mut game, [says(2, .Chat(protocol.ChatLine { text: "hello" }))])
+    assert sent_to(mut game, 3).contains(number(.PlayerChat))
+    step(mut game, [says(2, .Chat(protocol.ChatLine { text: "a\nb" }))])
+    assert game.players[0].leaving
+    assert sent_to(mut game, 2).contains(number(.Disconnect))
+}
+
+test "a second login of the same player ends the first" {
+    let game = two_players()
+    step(mut game, [joining(4, "Alice")])
+    assert game.players[0].leaving
+    step(mut game, [])
+    assert !game.players[2].leaving
+    let _ = sent_to(mut game, 3)
+    step(mut game, [.Left(ConnectionId { raw: 2 })])
+    let seen = sent_to(mut game, 3)
+    assert !seen.contains(number(.PlayerInfoRemove))
+    assert !seen.contains(number(.SystemChat))
+}
+
+test "players who log in at once do not overfill the server" {
+    let game = new_game(Config { compression_threshold: THRESHOLD, max_players: 1 })
+    step(mut game, [joining(2, "Alice"), joining(3, "Bob")])
+    assert game.players.len() == 1
+    assert sent_to(mut game, 3) == [number(.Disconnect)]
+}
+
+test "clients that stop answering are dropped" {
+    let game = two_players()
+    for _ in 0u64..2 * PING_EVERY / 50 { step(mut game, []) }
+    assert game.players[0].leaving
+}
+
+test "a view moves with its player" {
+    let view = View.new(world.ChunkPos { x: 0, z: 0 }, 2)
+    let store = ChunkStore.new(THRESHOLD, new_rules(0, 0))
+    let disk: Vec<DiskJob> = []
+    let out = protocol.Packets.new(.Some(THRESHOLD))
+    for _ in 0..40 {
+        view.claim_chunks(mut store)
+        while store.has_idle_workers() && view.load_next(mut store) {}
+        store.queue_work(mut Entities.new(0), mut disk, 0)
+        view.send_chunks(mut store, mut out)
+        view.answered(64.0)
+        let jobs: Vec<ChunkJob> = []
+        std.mem.swap(mut jobs, mut store.jobs)
+        for job in move jobs { store.install(do_overworld_job(move job)) }
+    }
+    assert view.has(world.ChunkPos { x: 3, z: 0 })
+    assert view.has(world.ChunkPos { x: 3, z: 3 })
+    assert !view.has(world.ChunkPos { x: 4, z: 0 })
+    view.change(world.ChunkPos { x: 10, z: 0 }, 2, mut out)
+    assert !view.has(world.ChunkPos { x: 3, z: 0 })
+    assert view.contains(world.ChunkPos { x: 13, z: 0 })
+}
+
+test "workers get the nearest chunks first, and never a long queue" {
+    let view = View.new(world.ChunkPos { x: 0, z: 0 }, 10)
+    let store = ChunkStore.new(THRESHOLD, new_rules(0, 0))
+    let disk: Vec<DiskJob> = []
+    let out = protocol.Packets.new(.Some(THRESHOLD))
+    view.claim_chunks(mut store)
+    while store.has_idle_workers() && view.load_next(mut store) {}
+    store.queue_work(mut Entities.new(0), mut disk, 0)
+    // The chunk where the player stands, and what it needs around it.
+    assert store.jobs.len() == 9
+    for job in store.jobs { assert job is .Load(pos) && pos.x.abs() <= 1 && pos.z.abs() <= 1 }
+
+    // Nobody loads what the player left behind before a worker was free.
+    for job in move std.mem.replace(mut store.jobs, []) { store.install(do_overworld_job(move job)) }
+    view.change(world.ChunkPos { x: 100, z: 0 }, 10, mut out)
+    view.claim_chunks(mut store)
+    while store.has_idle_workers() && view.load_next(mut store) {}
+    store.queue_work(mut Entities.new(0), mut disk, 0)
+    assert store.jobs.len() >= 9
+    for job in store.jobs { assert job is .Load(pos) && pos.x > 90 }
+}
+
+test "game rules follow Minecraft's registry" {
+    let registry = gamedata.registry.GAME_RULE
+    let at: u64 = 0
+    for id in 0..registry.len() {
+        let name = registry.entry_name(id)
+        if name == "minecraft:max_minecart_speed" { continue }
+        assert world.GameRule.of(at).name() == name
+        assert world.GameRule.from_name(name) == .Some(world.GameRule.of(at))
+        at += 1
+    }
+}
+
+priv fn clicks(window: u32, slot: i16, kind: menus.ClickKind, button: i8 = 0) -> ToGame {
+    let click = menus.Click { slot, button, kind }
+    says(2, .WindowClick { click: protocol.WindowClick { window, state: 0, click, changed: [], carried: .None } })
+}
+
+priv fn holding(item: gamedata.Item, count: u8) -> Option<items.ItemStack> {
+    .Some(items.ItemStack.new(item, count))
+}
+
+test "a player crafts at a table and gets the grid back" {
+    let game = two_players()
+    let table = world.BlockPos { x: 2, y: -60, z: 2 }
+    let _ = game.chunks.set_block(table, gamedata.state.CRAFTING_TABLE)
+    game.players[0].mode = .Survival
+    game.players[0].inventory[36] = holding(gamedata.item.OAK_LOG, 3)
+    let use_ = protocol.BlockUse {
+        hand: .Main
+        pos: table
+        face: .Up
+        cursor: world.Vec3 { x: 0.5, y: 1.0, z: 0.5 }
+        inside: false
+        sequence: 1
+    }
+    step(mut game, [says(2, .UseItemOn(use_))])
+    assert sent_to(mut game, 2).contains(number(.OpenScreen))
+    let window = game.players[0].window.number
+    assert window != 0
+
+    // The hotbar starts at slot 37 of this window. Put the logs in the grid and take one round.
+    step(mut game, [clicks(window, 37, .Pickup), clicks(window, 1, .Pickup), clicks(window, 0, .Pickup)])
+    assert game.players[0].window.menu.carried == holding(gamedata.item.OAK_PLANKS, 4)
+    // Clicks for a window that is not open change nothing.
+    step(mut game, [clicks(window + 1, 1, .Pickup), clicks(window, 9999, .Pickup), clicks(window, -7, .QuickMove)])
+    assert game.players[0].window.menu.carried == holding(gamedata.item.OAK_PLANKS, 4)
+
+    // When the table goes, the window closes and everything returns.
+    let _ = game.chunks.set_block(table, world.AIR)
+    step(mut game, [])
+    assert sent_to(mut game, 2).contains(number(.ContainerClose))
+    assert game.players[0].window.number == 0
+    let logs = 0u32
+    let planks = 0u32
+    for slot in game.players[0].inventory {
+        if slot is .Some(stack) && stack.item == gamedata.item.OAK_LOG { logs += stack.count.to_u32() }
+        if slot is .Some(stack) && stack.item == gamedata.item.OAK_PLANKS { planks += stack.count.to_u32() }
+    }
+    assert logs == 2 && planks == 4
+}
+
+test "only creative players make items from nothing" {
+    let game = two_players()
+    game.players[0].mode = .Survival
+    step(mut game, [says(2, .SetCreativeSlot { slot: 36, item: holding(gamedata.item.DIAMOND, 1) })])
+    assert game.players[0].inventory[36] is .None
+}
+
+test "survival players use up what they place" {
+    let game = two_players()
+    game.players[0].mode = .Survival
+    game.players[0].inventory[36] = holding(gamedata.item.STONE, 2)
+    let use_ = protocol.BlockUse {
+        hand: .Main
+        pos: world.BlockPos { x: 3, y: -61, z: 2 }
+        face: .Up
+        cursor: world.Vec3 { x: 0.5, y: 1.0, z: 0.5 }
+        inside: false
+        sequence: 1
+    }
+    step(mut game, [says(2, .UseItemOn(use_))])
+    assert game.players[0].inventory[36] == holding(gamedata.item.STONE, 1)
+}
+
+test "thrown items leave the inventory and lie on the ground" {
+    let game = two_players()
+    game.players[0].mode = .Survival
+    game.players[0].inventory[36] = holding(gamedata.item.STONE, 5)
+    step(mut game, [says(2, .DropItem { whole_stack: false })])
+    assert game.players[0].inventory[36] == holding(gamedata.item.STONE, 4)
+    // The whole stack goes with a click outside the window.
+    step(mut game, [clicks(0, 36, .Pickup), clicks(0, menus.OUTSIDE, .Pickup)])
+    assert game.players[0].inventory[36] is .None
+    let lying = 0u32
+    for entity in game.entities.list {
+        if entity.what is .Item(item) { lying += item.stack.count.to_u32() }
+    }
+    assert lying == 5
+}
+
+test "a click right after a window opens is safe and the cursor's stack is kept" {
+    let game = two_players()
+    let table = world.BlockPos { x: 2, y: -60, z: 2 }
+    let _ = game.chunks.set_block(table, gamedata.state.CRAFTING_TABLE)
+    game.players[0].inventory[36] = holding(gamedata.item.STONE, 5)
+    let use_ = protocol.BlockUse {
+        hand: .Main
+        pos: table
+        face: .Up
+        cursor: world.Vec3 { x: 0.5, y: 1.0, z: 0.5 }
+        inside: false
+        sequence: 1
+    }
+    let hasty = protocol.WindowClick {
+        window: 1
+        state: 0
+        click: menus.Click { slot: 1, button: 0, kind: .Pickup }
+        changed: [(1i16, .None), (9i16, .None), (45i16, .None), (46i16, .None), (-1i16, .None)]
+        carried: .None
+    }
+    step(mut game, [clicks(0, 36, .Pickup), says(2, .UseItemOn(use_)), says(2, .WindowClick { click: hasty })])
+    assert game.players[0].window.number == 1
+    assert game.players[0].inventory[36] == holding(gamedata.item.STONE, 5)
+}
+
+test "clients get new light only where they lack a neighbor of the chunk" {
+    let game = two_players()
+    let _ = sent_to(mut game, 2)
+    let x = 0i32
+    while game.players[0].view.has(world.ChunkPos { x: x + 1, z: 0 }) { x += 1 }
+    for (chunk, wanted) in [(x, true), (0i32, false)] {
+        assert game.chunks.set_block(world.BlockPos { x: chunk * 16 + 8, y: -50, z: 8 }, gamedata.state.GLOWSTONE) is .Some(_)
+        step(mut game, [])
+        let seen = sent_to(mut game, 2)
+        assert seen.contains(number(.BlockUpdate))
+        assert seen.contains(number(.LightUpdate)) == wanted
+    }
+}

@@ -1,0 +1,396 @@
+/// Lays the extracted data out as the tables that `pkg/gamedata` reads. Row types and what their
+/// fields mean are in pkg/gamedata/tables.blood.
+namespace datagen
+
+/// What a row holds where it has no id: `gamedata.NONE`.
+priv const NONE: u64 = 65535
+
+/// Registry names and entries by network id: the game's own first, then the synchronized ones.
+pub struct Registries {
+    pub all: Vec<Registry>
+    /// Index in `all` of each synchronized registry, in the order it is sent.
+    pub synced: Vec<u64>
+    priv ids: Map<str, u64>
+}
+
+pub fn Registries.new(built_in: Vec<Registry>, synced: Vec<SyncedRegistry>) -> Registries {
+    let all = built_in.clone()
+    let order: Vec<u64> = []
+    for registry in synced {
+        order.push(all.len())
+        all.push(Registry {
+            name: registry.name.clone()
+            entries: [entry.name.clone() for entry in registry.entries]
+        })
+    }
+    let ids: Map<str, u64> = Map.new()
+    for registry in all {
+        for i in 0..registry.entries.len() {
+            ids.insert("${registry.name}/${registry.entries[i]}", i)
+        }
+    }
+    Registries { all: move all, synced: move order, ids: move ids }
+}
+
+pub fn Registries.index_of(registries: Registries, name: str) -> u64 fails { Unexpected } {
+    for i in 0..registries.all.len() {
+        if registries.all[i].name == name { return i }
+    }
+    fail Unexpected { message: "no registry $name" }
+}
+
+/// The network id of `entry` in `registry`.
+pub fn Registries.id(registries: Registries, registry: str, entry: str) -> u64
+    fails { Unexpected }
+{
+    let .Some(id) = registries.ids.lookup("$registry/$entry") else {
+        fail Unexpected { message: "no $entry in $registry" }
+    }
+    id
+}
+
+/// Like `id`, or `NONE` if there is no entry.
+pub fn Registries.id_or_none(registries: Registries, registry: str, entry: Option<str>) -> u64
+    fails { Unexpected }
+{
+    match entry {
+        .Some(name) => registries.id(registry, name)?,
+        .None => NONE,
+    }
+}
+
+pub fn version_file(version: Version) -> Vec<u8> {
+    let source = Source.new("gamedata")
+    source.blank_line()
+    source.constant("MINECRAFT_VERSION", "str", "\"${version.name}\"")
+    source.constant("PROTOCOL_VERSION", "u32", "${version.protocol}")
+    source.constant("DATA_VERSION", "u32", "${version.data_version}")
+    Source.finish(move source)
+}
+
+pub fn registries_file(registries: Registries, synced: Vec<SyncedRegistry>) -> Vec<u8>
+    fails { Unexpected, std.Malformed }
+{
+    let rows: Vec<str> = []
+    let names: Vec<str> = []
+    let order: Vec<u64> = []
+    let nbt_starts: Vec<u64> = []
+    let nbt = std.bytes.Bytes.new()
+    let built_in = registries.all.len() - synced.len()
+    for i in 0..registries.all.len() {
+        let name = registries.all[i].name.clone()
+        let entries = registries.all[i].entries.clone()
+        let first_nbt = if i < built_in { NONE } else { nbt_starts.len() }
+        let first = names.len()
+        rows.push(
+            "RegistryRow { name: \"$name\", first: $first, count: ${entries.len()}, first_nbt: $first_nbt }"
+        )
+        for entry in entries { names.push("\"$entry\"") }
+        let by_name: Vec<u64> = [id for id in 0..entries.len()]
+        by_name.sort_by { a, b => entries[a].cmp(entries[b]) }
+        for id in by_name { order.push(id) }
+        if i >= built_in {
+            for entry in synced[i - built_in].entries {
+                nbt_starts.push(nbt.len())
+                nbt.push_hex_decoded(entry.nbt)?
+            }
+        }
+    }
+    nbt_starts.push(nbt.len())
+    expect_u16(names.len(), "registry entries")?
+
+    let source = Source.new("gamedata")
+    source.rows("REGISTRIES", "RegistryRow", rows)
+    source.rows("ENTRY_NAMES", "str", names)
+    source.numbers("ENTRY_ORDER", "u16", order)
+    source.numbers("SYNCED_REGISTRIES", "u8", registries.synced)
+    source.numbers("NBT_STARTS", "u32", nbt_starts)
+    source.bytes("NBT", nbt)
+    Source.finish(move source)
+}
+
+pub fn tags_file(registries: Registries, sets: Vec<RegistryTags>) -> Vec<u8>
+    fails { Unexpected }
+{
+    let set_rows: Vec<str> = []
+    let rows: Vec<str> = []
+    let ids: Vec<u64> = []
+    for set in sets {
+        let registry = registries.index_of(set.registry)?
+        set_rows.push(
+            "TagSetRow { registry: $registry, first: ${rows.len()}, count: ${set.tags.len()} }"
+        )
+        for tag in set.tags {
+            rows.push(
+                "TagRow { name: \"${tag.name}\", first: ${ids.len()}, count: ${tag.ids.len()} }"
+            )
+            for id in tag.ids { ids.push(id) }
+        }
+    }
+    expect_u16(ids.len(), "tag members")?
+
+    let source = Source.new("gamedata")
+    source.rows("TAG_SETS", "TagSetRow", set_rows)
+    source.rows("TAGS", "TagRow", rows)
+    source.numbers("TAG_IDS", "u16", ids)
+    Source.finish(move source)
+}
+
+pub const TAG_FOLDER: str = "generated/data/minecraft/tags"
+
+/// Which tags list other tags, as data packs need it: they can change the inner ones. `files` holds every tag of the game,
+/// such as `minecraft:block/logs`.
+pub fn tag_parts_file(registries: Registries, sets: Vec<RegistryTags>, files: Vec<NamedJson>) -> Vec<u8> fails { Unexpected } {
+    let texts: Map<str, std.json.Value> = Map.new()
+    for file in files { texts.insert(file.name.clone(), file.json.clone()) }
+    let rows: Vec<str> = []
+    let parts: Vec<u64> = []
+    let index: u64 = 0
+    for set in sets {
+        let folder = set.registry.replace("minecraft:", "")
+        let first_tag = index
+        for tag in set.tags {
+            let .Some(json) = texts.get_cloned("minecraft:$folder/${tag.name.replace("minecraft:", "")}") else {
+                fail Unexpected { message: "no file of the tag ${tag.name} in ${set.registry}" }
+            }
+            let (first, has_tags) = (parts.len(), false)
+            let members: Vec<u64> = []
+            for value in list_at(json, "values") {
+                let .Some(name) = value.as_str() else { fail Unexpected { message: "${tag.name} lists ${value.encode()}" } }
+                if name.starts_with("#") {
+                    let .Some(inner) = set.tags.find_index({ other => other.name == name[1..name.len()] }) else {
+                        fail Unexpected { message: "${tag.name} lists $name" }
+                    }
+                    has_tags = true
+                    parts.push(INNER_TAG + first_tag + inner)
+                    for id in set.tags[inner].ids { if !members.contains(id) { members.push(id) } }
+                } else {
+                    let id = registries.id(set.registry, name)?
+                    parts.push(id)
+                    if !members.contains(id) { members.push(id) }
+                }
+            }
+            if members != tag.ids { fail Unexpected { message: "the file of ${tag.name} does not say what is in it" } }
+            if has_tags {
+                rows.push("TagPartsRow { tag: $index, first: $first, count: ${parts.len() - first} }")
+            } else {
+                parts.truncate(first)
+            }
+            index += 1
+        }
+    }
+    expect_u16(parts.len(), "parts of tags")?
+    let source = Source.new("gamedata")
+    source.rows("TAG_PART_ROWS", "TagPartsRow", rows)
+    source.numbers("TAG_PARTS", "u16", parts)
+    Source.finish(move source)
+}
+
+/// Added to what stands for a tag, so that it is no entry. `gamedata.Tag.parts` knows it.
+priv const INNER_TAG: u64 = 32768
+
+pub fn blocks_file(registries: Registries, blocks: Vec<Block>) -> Vec<u8> fails { Unexpected } {
+    let rows: Vec<str> = []
+    let block_properties: Vec<u64> = []
+    let properties: Vec<Property> = []
+    for block in blocks {
+        let first_property = block_properties.len()
+        for property in block.properties {
+            let known = properties.find_index { p => p == property }
+            block_properties.push(known ?? properties.len())
+            if known is .None { properties.push(property.clone()) }
+        }
+        let item = registries.id("minecraft:item", block.item)?
+        let block_entity = registries.id_or_none("minecraft:block_entity_type", block.block_entity)?
+        let sounds = registries.id_or_none("minecraft:block_sound_set", block.sounds)?
+        let row = "BlockRow { first_state: ${block.first_state}, default_state: ${block.default_state}"
+        row.push(", state_count: ${block.states.len()}, first_property: $first_property")
+        row.push(", property_count: ${block.properties.len()}, item: $item")
+        row.push(", block_entity: $block_entity, sounds: $sounds")
+        row.push(", hardness: ${float(block.hardness)}")
+        row.push(", blast_resistance: ${float(block.blast_resistance)}")
+        row.push(", friction: ${float(block.friction)}")
+        row.push(", speed_factor: ${float(block.speed_factor)}")
+        row.push(", jump_factor: ${float(block.jump_factor)}")
+        row.push(", loot_table: \"${block.loot_table ?? ""}\" }")
+        rows.push(move row)
+    }
+    let property_rows: Vec<str> = []
+    let values: Vec<str> = []
+    for property in properties {
+        let first = values.len()
+        property_rows.push(
+            "PropertyRow { name: \"${property.name}\", first_value: $first, value_count: ${property.values.len()} }"
+        )
+        for value in property.values { values.push("\"$value\"") }
+    }
+
+    let source = Source.new("gamedata")
+    source.rows("BLOCKS", "BlockRow", rows)
+    source.numbers("BLOCK_PROPERTIES", "u8", block_properties)
+    source.rows("PROPERTIES", "PropertyRow", property_rows)
+    source.rows("PROPERTY_VALUES", "str", values)
+    Source.finish(move source)
+}
+
+/// `StateFlag`'s variants in order, as the extractor spells them.
+priv const STATE_FLAGS: [str; 32] = [
+    "air", "solid", "liquid", "replaceable", "random_ticks", "needs_tool", "lava_ignites",
+    "conducts_redstone", "signal_source", "analog_output", "full_cube", "occludes",
+    "shape_occludes_light", "skylight_passes", "suffocates", "motion_blocking",
+    "motion_blocking_no_leaves", "ocean_floor", "opaque_down", "opaque_up", "opaque_north",
+    "opaque_south", "opaque_west", "opaque_east", "sturdy_down", "sturdy_up", "sturdy_north",
+    "sturdy_south", "sturdy_west", "sturdy_east", "walk_through",
+    "mobs_appear_on",
+]
+
+pub fn states_file(registries: Registries, blocks: Vec<Block>) -> Vec<u8> fails { Unexpected } {
+    let owners: Vec<u64> = []
+    let fact_ids: Vec<u64> = []
+    let map_colors: Vec<u64> = []
+    let facts: Vec<str> = []
+    let known: Map<str, u64> = Map.new()
+    for id in 0..blocks.len() {
+        if blocks[id].first_state != owners.len() {
+            fail Unexpected { message: "states of ${blocks[id].name} do not follow the last block's" }
+        }
+        for state in blocks[id].states {
+            owners.push(id)
+            map_colors.push(state.map_color)
+            let row = state_row(registries, state)?
+            let fact = known.lookup(row) ?? facts.len()
+            fact_ids.push(fact)
+            if fact == facts.len() {
+                known.insert(row.clone(), fact)
+                facts.push(move row)
+            }
+        }
+    }
+
+    let source = Source.new("gamedata")
+    source.numbers("STATE_BLOCKS", "u16", owners)
+    source.numbers("STATE_FACT_IDS", "u16", fact_ids)
+    source.numbers("STATE_MAP_COLORS", "u8", map_colors)
+    source.rows("STATE_FACTS", "StateFacts", facts)
+    Source.finish(move source)
+}
+
+priv fn state_row(registries: Registries, state: State) -> str fails { Unexpected } {
+    let flags: u64 = 0
+    for flag in state.flags {
+        let bit = STATE_FLAGS.len()
+        for i in 0..STATE_FLAGS.len() {
+            if STATE_FLAGS[i] == flag { bit = i }
+        }
+        if bit == STATE_FLAGS.len() { fail Unexpected { message: "unknown state flag $flag" } }
+        flags |= 1 << bit
+    }
+    let fluid = registries.id("minecraft:fluid", state.fluid)?
+    let row = "StateFacts { flags: $flags, light: ${state.light}, opacity: ${state.opacity}"
+    row.push(", piston: PistonReaction.${variant(state.piston)}, fluid: $fluid")
+    row.push(", fluid_level: ${state.fluid_level}")
+    row.push(", collision: Shape { index: ${state.collision} }")
+    row.push(", outline: Shape { index: ${state.outline} } }")
+    row
+}
+
+pub fn shapes_file(shapes: Vec<Vec<Vec<f64>>>) -> Vec<u8> {
+    let starts: Vec<u64> = [0]
+    let boxes: u64 = 0
+    let edges: Vec<str> = []
+    for shape in shapes {
+        for box in shape {
+            for edge in box { edges.push(float(edge)) }
+        }
+        boxes += shape.len()
+        starts.push(boxes)
+    }
+    let source = Source.new("gamedata")
+    source.numbers("SHAPE_STARTS", "u16", starts)
+    source.rows("BOX_EDGES", "f64", edges)
+    Source.finish(move source)
+}
+
+pub fn entities_file(registries: Registries, entities: Vec<Entity>) -> Vec<u8> fails { Unexpected } {
+    let rows: Vec<str> = []
+    let attribute_starts: Vec<u64> = [0]
+    let attributes: Vec<str> = []
+    let seat_starts: Vec<u64> = [0]
+    let seats: Vec<str> = []
+    for entity in entities {
+        for seat in entity.seats {
+            if seat.len() != 3 { fail Unexpected { message: "a seat with ${seat.len()} numbers" } }
+            seats.push("Seat { left: ${float(seat[0])}, up: ${float(seat[1])}, ahead: ${float(seat[2])} }")
+        }
+        seat_starts.push(seats.len())
+        for (name, value) in entity.attributes.entries() {
+            let id = registries.id("minecraft:attribute", name)?
+            attributes.push("AttributeRow { attribute: $id, base: ${float(value)} }")
+        }
+        attribute_starts.push(attributes.len())
+        let flags = bit(entity.track_deltas, 0) | bit(entity.fire_immune, 1)
+            | bit(entity.summonable, 2) | bit(entity.saved, 3) | bit(entity.peaceful, 4)
+        let row = "EntityRow { category: SpawnCategory.${variant(entity.category)}"
+        row.push(", width: ${float(entity.width)}, height: ${float(entity.height)}")
+        row.push(", eye_height: ${float(entity.eye_height)}, sinks: ${float(entity.sinks)}")
+        row.push(", tracking_range: ${entity.tracking_range}")
+        row.push(", update_interval: ${entity.update_interval}, flags: $flags")
+        row.push(", loot_table: \"${entity.loot_table ?? ""}\" }")
+        rows.push(move row)
+    }
+    let source = Source.new("gamedata")
+    source.rows("ENTITIES", "EntityRow", rows)
+    source.numbers("ENTITY_ATTRIBUTE_STARTS", "u16", attribute_starts)
+    source.rows("ENTITY_ATTRIBUTES", "AttributeRow", attributes)
+    source.numbers("SEAT_STARTS", "u16", seat_starts)
+    source.rows("SEATS", "Seat", seats)
+    Source.finish(move source)
+}
+
+priv fn bit(set: bool, place: u64) -> u64 { if set { 1 << place } else { 0 } }
+
+/// The enum variant for a snake_case word: `push_pull` is `PushPull`.
+priv fn variant(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let capital = true
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c == '_' {
+            capital = true
+        } else {
+            out.push_byte(if capital && c >= 'a' && c <= 'z' { c - 32 } else { c })
+            capital = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn expect_u16(count: u64, what: str) fails { Unexpected } {
+    if count >= NONE { fail Unexpected { message: "$count $what do not fit in 16 bits" } }
+}
+
+/// The mobs of each biome, in the order of the biome registry.
+pub fn spawns_file(registries: Registries, biomes: Vec<BiomeSpawns>) -> Vec<u8> fails { Unexpected } {
+    let rows: Vec<str> = []
+    let starts: Vec<u64> = [0]
+    let animals: Vec<str> = []
+    for at in 0..biomes.len() {
+        let biome = biomes[at]
+        if registries.id("minecraft:worldgen/biome", biome.biome)? != at {
+            fail Unexpected { message: "${biome.biome} is out of order" }
+        }
+        for mob in biome.mobs {
+            let id = registries.id("minecraft:entity_type", mob.entity)?
+            let row = "Spawner { kind: EntityType { id: $id }, category: SpawnCategory.${variant(mob.category)}"
+            row.push(", weight: ${mob.weight}, least: ${mob.least}, most: ${mob.most} }")
+            rows.push(move row)
+        }
+        starts.push(rows.len())
+        animals.push(float(biome.animals))
+    }
+    let source = Source.new("gamedata")
+    source.rows("SPAWNERS", "Spawner", rows)
+    source.numbers("SPAWNER_STARTS", "u16", starts)
+    source.rows("ANIMAL_CHANCES", "f32", animals)
+    Source.finish(move source)
+}

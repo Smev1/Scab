@@ -1,0 +1,222 @@
+namespace bloodcraft
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(text) catch { _ => assert false }
+    out
+}
+
+priv fn feed(mut session: Session, lobby: Lobby, text: str) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    let bytes = hex(text)
+    session.receive(mut bytes, lobby, mut events)
+    events
+}
+
+/// The private key and salt of the exchange in `pkg/protocol/key_exchange_tests.blood`.
+priv fn secrets() -> Secrets {
+    let key: [u8; 32] = [0; 32]
+    for i in 0u64..32 { key[i] = (i + 1).to_u8() }
+    Secrets { key, salt: 0x0123_4567_89AB_CDEF, session_id: std.Uuid.nil() }
+}
+
+/// Handshake to log in with the right version, then "Alice" says hello.
+pub const HANDSHAKE: str = "10008b06096c6f63616c686f737463dd02"
+priv const HELLO: str = "170005416c69636510920508d5d83eed93d292f193afe7d7"
+
+test "a client goes from handshake to the game" {
+    let lobby = Lobby.new(Config { online_mode: false })
+    let session = Session.new(secrets())
+    assert feed(mut session, lobby, HANDSHAKE).is_empty()
+    assert feed(mut session, lobby, HELLO).is_empty()
+    assert !session.out.is_empty()
+    // Acknowledged, then compressed: settings, no known packs, finished.
+    assert feed(mut session, lobby, "0103").is_empty()
+    assert feed(mut session, lobby, "10000005656e5f75730800017f01000100").is_empty()
+    assert feed(mut session, lobby, "03000700").is_empty()
+    let events = feed(mut session, lobby, "020003")
+    assert events.len() == 1
+    assert events[0] is .Joined { profile, settings }
+        && profile.name == "Alice"
+        && settings.view_distance == 8
+    assert session.is_playing()
+}
+
+test "a client with another version hears which one to use" {
+    let lobby = Lobby.new(Config { online_mode: false })
+    let session = Session.new(secrets())
+    let _ = feed(mut session, lobby, "10008a06096c6f63616c686f737463dd02")
+    assert session.is_closed()
+    assert !session.out.is_empty()
+}
+
+test "a full server lets nobody in" {
+    let lobby = Lobby.new(Config { max_players: 1, online_mode: false })
+    lobby.online = 1
+    let session = Session.new(secrets())
+    let _ = feed(mut session, lobby, HANDSHAKE)
+    let _ = feed(mut session, lobby, HELLO)
+    assert session.is_closed()
+}
+
+test "packets out of order end the session" {
+    let lobby = Lobby.new(Config { online_mode: false })
+    let early = Session.new(secrets())
+    let _ = feed(mut early, lobby, HANDSHAKE)
+    let _ = feed(mut early, lobby, "0103")
+    assert early.is_closed()
+    assert early.fault == .Some(.BadValue)
+    let twice = Session.new(secrets())
+    let _ = feed(mut twice, lobby, HANDSHAKE)
+    let _ = feed(mut twice, lobby, HELLO)
+    let _ = feed(mut twice, lobby, HELLO)
+    assert twice.is_closed()
+}
+
+/// Alice's half of the exchange: her packet with her public key and digest.
+priv const KEY: str =
+    "4e012c302a300506032b656e0321005714769d116bf76436ae74bc793d2c30ad1903c59ac5273805c7e2698b410c36916fe151858349ef522ac7705d61ac3ac0efa28b2def28cc88452f1863afc560"
+
+test "in online mode Mojang decides who gets in, and then all is encrypted" {
+    let lobby = Lobby.new(Config {})
+    let session = Session.new(secrets())
+    let _ = feed(mut session, lobby, HANDSHAKE)
+    assert feed(mut session, lobby, HELLO).is_empty()
+    let claims = feed(mut session, lobby, KEY)
+    assert claims.len() == 1
+    assert claims[0] is .Claims { name, server_id }
+        && name == "Alice"
+        && server_id == "9VRM236PV5PATFV8OF649DUD188NTL9KO586O1T7"
+    let _ = session.out.take_wire()
+    let profile = protocol.Profile { id: std.Uuid { hi: 1, lo: 2 }, name: "Alice", properties: [] }
+    session.on_verdict(.Confirmed(profile))
+    let plain = std.bytes.Bytes.new()
+    session.seal(session.out.take_wire(), mut plain)
+    assert plain == hex("020601")
+    let _ = feed(mut session, lobby, "0105")
+    assert !session.is_closed()
+    // From the vectors in `pkg/protocol`: the first bytes 0, 1, 2 for the client.
+    let sealed = std.bytes.Bytes.new()
+    session.seal(hex("000102"), mut sealed)
+    assert sealed == hex("ebd914")
+}
+
+test "players whom Mojang does not know stay out" {
+    let lobby = Lobby.new(Config {})
+    let verdicts: Vec<Verdict> = [.Denied, .Unknown]
+    for verdict in move verdicts {
+        let session = Session.new(secrets())
+        let _ = feed(mut session, lobby, HANDSHAKE)
+        let _ = feed(mut session, lobby, HELLO)
+        let _ = feed(mut session, lobby, KEY)
+        let _ = session.out.take_wire()
+        session.on_verdict(move verdict)
+        assert session.is_closed()
+        assert !session.out.is_empty()
+    }
+}
+
+test "nobody skips the key exchange" {
+    let lobby = Lobby.new(Config {})
+    let session = Session.new(secrets())
+    let _ = feed(mut session, lobby, HANDSHAKE)
+    let _ = feed(mut session, lobby, HELLO)
+    let _ = feed(mut session, lobby, "0103")
+    assert session.is_closed()
+    let eager = Session.new(secrets())
+    let _ = feed(mut eager, lobby, HANDSHAKE)
+    let _ = feed(mut eager, lobby, HELLO)
+    let _ = feed(mut eager, lobby, KEY)
+    // Encryption cannot start before Mojang has answered.
+    let _ = feed(mut eager, lobby, "0105")
+    assert eager.is_closed()
+}
+
+test "a plugin that made sure who it is spares the player the exchange" {
+    let lobby = Lobby.new(Config {})
+    let session = Session.new(secrets())
+    let _ = feed(mut session, lobby, HANDSHAKE)
+    assert session.vouch(protocol.Profile { id: std.Uuid { hi: 1, lo: 2 }, name: "Alicia", properties: [] })
+    assert feed(mut session, lobby, HELLO).is_empty()
+    assert session.known_profile() is .Some(profile) && profile.name == "Alicia" && profile.id.lo == 2
+    assert session.place() == .Login && !session.compresses()
+    assert feed(mut session, lobby, "0103").is_empty()
+    assert session.place() == .Configuration && session.compresses()
+    // Too late for another name.
+    assert !session.vouch(protocol.Profile { id: std.Uuid.nil(), name: "Bob", properties: [] })
+}
+
+test "a plugin decides when an older client encrypts and compresses" {
+    let lobby = Lobby.new(Config { online_mode: false })
+    let session = Session.new(secrets())
+    let _ = feed(mut session, lobby, HANDSHAKE)
+    let _ = feed(mut session, lobby, HELLO)
+    assert session.encrypt(std.bytes.of_str("sixteen letters!"))
+    session.steer(true)
+    // `login_acknowledged` with the header of compression: 02 00 03, as OpenSSL encrypts it.
+    let _ = feed(mut session, lobby, "80d9f2")
+    assert !session.is_closed() && session.place() == .Configuration
+    assert !session.encrypt(std.bytes.of_str("sixteen letters!"))
+}
+
+/// How a client with `config` gets to the point where it has the registries.
+priv fn configuring(lobby: Lobby) -> Session {
+    let session = Session.new(secrets())
+    for sent in [HANDSHAKE, HELLO, "0103", "10000005656e5f75730800017f01000100", "03000700"] {
+        assert feed(mut session, lobby, sent).is_empty()
+    }
+    session
+}
+
+/// The frame of a client that says something about the pack with the id 0.
+priv fn about_pack(answer: str) -> str { "13000600000000000000000000000000000000$answer" }
+
+priv fn pack(required: bool) -> protocol.PackOffer {
+    protocol.PackOffer { id: std.Uuid.nil(), url: "https://example.com/a.zip", hash: "", required, prompt: .None }
+}
+
+test "the client enters once it is done with the resource pack" {
+    let lobby = Lobby.new(Config { online_mode: false, pack: .Some(pack(true)) })
+    let session = configuring(lobby)
+    assert session.is_choosing()
+    // It cannot go on by itself.
+    let hasty = configuring(lobby)
+    let _ = feed(mut hasty, lobby, "020003")
+    assert hasty.is_closed()
+    for answer in ["03", "04"] {
+        let _ = feed(mut session, lobby, about_pack(answer))
+        assert session.is_choosing()
+    }
+    let _ = feed(mut session, lobby, about_pack("00"))
+    assert !session.is_choosing() && !session.is_closed()
+    assert feed(mut session, lobby, "020003").len() == 1
+    assert session.is_playing()
+}
+
+test "who declines a required resource pack may not enter" {
+    let strict = Lobby.new(Config { online_mode: false, pack: .Some(pack(true)) })
+    let refused = configuring(strict)
+    let _ = feed(mut refused, strict, about_pack("01"))
+    assert refused.is_closed()
+    // One that could not load it may, as in vanilla.
+    let unlucky = configuring(strict)
+    let _ = feed(mut unlucky, strict, about_pack("02"))
+    assert !unlucky.is_closed() && !unlucky.is_choosing()
+    let relaxed = Lobby.new(Config { online_mode: false, pack: .Some(pack(false)) })
+    let free = configuring(relaxed)
+    let _ = feed(mut free, relaxed, about_pack("01"))
+    assert !free.is_closed() && !free.is_choosing()
+    // There is no such answer.
+    let broken = configuring(relaxed)
+    let _ = feed(mut broken, relaxed, about_pack("08"))
+    assert broken.is_closed()
+}
+
+test "a client whose player decides must show that it is there" {
+    let lobby = Lobby.new(Config { online_mode: false, pack: .Some(pack(false)) })
+    let session = configuring(lobby)
+    assert session.ask_alive(7)
+    let _ = feed(mut session, lobby, "0a00040000000000000007")
+    assert session.ask_alive(8)
+    assert !session.ask_alive(9)
+}

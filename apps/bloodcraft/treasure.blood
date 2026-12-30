@@ -1,0 +1,414 @@
+/// The maps in chests that lead to buried treasure, camps, temples and more. Finding a structure can take seconds,
+/// so a worker does it. Meanwhile the chest keeps its loot table and looks empty, and the window of whoever opened
+/// it waits.
+namespace bloodcraft
+
+/// How far away a structure may be, each step as long as structures of its kind are apart.
+pub const TREASURE_STEPS: i32 = 50
+/// Cartographers know more of the world.
+priv const CARTOGRAPHER_STEPS: i32 = 100
+/// How much land the maps of cartographers show: 512 blocks along each side.
+priv const CARTOGRAPHER_ZOOM: u8 = 2
+/// Packs may ask for up to 1000. Vanilla then stands still for minutes, and here it would hold up all other maps.
+priv const MOST_TREASURE_STEPS: i32 = 100
+/// How much loot may wait for maps at once. More of it comes with maps to nowhere, or a farm could fill the memory.
+priv const MOST_DIGS: u64 = 256
+
+/// One map that a worker makes.
+pub struct MapWish {
+    /// The structures that it may lead to.
+    names: Vec<str>
+    zoom: u8
+    skips_known: bool
+    /// How far away it may be, like `TREASURE_STEPS`.
+    steps: i32
+}
+
+pub struct MapHunt {
+    ticket: u64
+    origin: world.BlockPos
+    wishes: Vec<MapWish>
+    /// Where maps lead already.
+    known: Set<terrain.StructureId>
+}
+
+pub struct MapsFound {
+    ticket: u64
+    /// By wish. `.None` where no structure is near enough.
+    found: Vec<Option<FoundMap>>
+    /// What counts as known from now on.
+    claimed: Vec<terrain.StructureId>
+}
+
+pub struct FoundMap { place: world.BlockPos, chart: maps.Chart, leads_to: terrain.StructureId }
+
+/// Where the items go once the maps are there.
+@derive(Copy, Eq)
+pub enum DigPlace {
+    Block { pos: world.BlockPos }
+    /// By its entity id.
+    Vehicle { id: u32 }
+    /// The offers of a villager at this level, by its entity id.
+    Shop { id: u32, level: u32 }
+    /// What held them is gone, so they fall there.
+    Air { corner: world.Vec3 }
+    /// Sand or gravel that somebody brushes.
+    Dust { pos: world.BlockPos }
+    /// It is gone, with all that was in it.
+    Lost
+    /// A player gets them, by their entity id. If they left, they fall where they were found.
+    Hands { id: u32 }
+    /// A command waits, with this ticket for `Game.resume`, and rolls again itself.
+    Command { ticket: u64 }
+}
+
+/// Loot that has to be rolled again once the map is there that `charts` misses.
+pub struct Unrolled {
+    pub charts: drops.Charts
+    /// The loot table and what it is rolled for. Commands know that themselves.
+    pub table: Option<(str, Cause)> = Option.None
+}
+
+priv struct Dig {
+    ticket: u64
+    dimension: world.Dimension
+    place: DigPlace
+    origin: world.BlockPos
+    roll: Roll
+    /// Players who wait to look inside.
+    watchers: Vec<ConnectionId>
+}
+
+pub struct Treasures {
+    /// Structures that a map leads to, or whose own chests had maps. Others look for the next ones.
+    known: Set<terrain.StructureId>
+    /// Only the first is with a worker, because the next one has to know what it found.
+    digs: Vec<Dig> = []
+    last_ticket: u64 = 0
+    /// The ticket of the one that is with a worker.
+    busy: Option<u64> = .None
+    /// What the command that goes on now knows already.
+    resumed: Option<drops.Charts> = .None
+}
+
+pub fn Treasures.new(move known: Set<terrain.StructureId>) -> Treasures { Treasures { known } }
+
+pub fn load_known(saved: nbt.Compound) -> Set<terrain.StructureId> {
+    let known: Set<terrain.StructureId> = []
+    if saved.get_view("structures") is .Some(.List(entries)) {
+        for entry in entries {
+            let .Compound(each) = entry else { continue }
+            let (.Some(name), .Some(x), .Some(z)) = (each.get_str_view("name"), each.get_i64("x"), each.get_i64("z")) else { continue }
+            known.insert(terrain.StructureId { name: name.to_owned(), chunk: world.ChunkPos { x: chunk_part(x), z: chunk_part(z) } })
+        }
+    }
+    known
+}
+
+/// No chunk is farther away than this, whatever a file says.
+priv fn chunk_part(saved: i64) -> i32 { std.num.clamp(saved, -2_000_000, 2_000_000).to_i32() }
+
+pub fn save_known(known: Set<terrain.StructureId>) -> nbt.Compound {
+    let entries: Vec<nbt.Tag> = []
+    for id in known.items() {
+        let entry = nbt.Compound.new()
+        entry.push("name", .String(id.name.clone()))
+        entry.push("x", .Int(id.chunk.x))
+        entry.push("z", .Int(id.chunk.z))
+        entries.push(.Compound(entry))
+    }
+    let saved = nbt.Compound.new()
+    saved.push("structures", .List(entries))
+    saved
+}
+
+/// Finds and draws the maps. Runs on a worker.
+pub fn ChunkSource.draw_maps(source: ChunkSource, dimension: world.Dimension, mut maker: ChunkMaker, hunt: MapHunt) -> MapsFound {
+    let nth = dimension.index()
+    let done = MapsFound { ticket: hunt.ticket, found: [], claimed: [] }
+    let .Some(generator) = source.generators[nth] else { return done }
+    let scratch = maker.scratches[nth].take() ?? generator.new_scratch()
+    let known = hunt.known.clone()
+    for wish in hunt.wishes {
+        // Nobody needs a map to where they are.
+        if wish.skips_known && generator.structure_around(mut scratch, wish.names, hunt.origin) is .Some(home) {
+            if known.insert(home.clone()) { done.claimed.push(home) }
+        }
+        let place = if wish.skips_known {
+            generator.locate_structure(mut scratch, wish.names, hunt.origin, wish.steps, known)
+        } else {
+            generator.locate_structure(mut scratch, wish.names, hunt.origin, wish.steps)
+        }
+        let .Some(found) = place else {
+            done.found.push(.None)
+            continue
+        }
+        if wish.skips_known && known.insert(found.id.clone()) { done.claimed.push(found.id.clone()) }
+        let at = found.position
+        let chart = maps.Chart.around(at.x, at.z, std.num.min(wish.zoom, maps.LARGEST), dimension.name())
+        chart.shows_all = true
+        let survey = terrain.BiomeSurvey.new()
+        let height = generator.sea_level()
+        chart.sketch { x, z =>
+            let biome = generator.biome_of_block(mut scratch, mut survey, world.BlockPos { x, y: height, z })
+            gamedata.biome_tag.WATER_ON_MAP_OUTLINES.contains(biome.id)
+        }
+        done.found.push(.Some(FoundMap { place: at, chart, leads_to: found.id.clone() }))
+    }
+    maker.scratches[nth] = .Some(scratch)
+    done
+}
+
+/// Whether the items for this place wait for their maps.
+pub fn Game.is_digging(game: Game, place: DigPlace) -> bool {
+    game.treasures.digs.any({ dig => dig.place == place && dig.dimension == game.here })
+}
+
+/// Whether a player has to wait before looking into this place. Its window opens once the maps are there.
+pub fn Game.waits_for_maps(mut game: Game, who: u64, place: DigPlace) -> bool {
+    let here = game.here
+    let .Some(at) = game.treasures.digs.find_index({ dig => dig.place == place && dig.dimension == here }) else { return false }
+    let connection = game.players[who].connection
+    if !game.treasures.digs[at].watchers.contains(connection) { game.treasures.digs[at].watchers.push(connection) }
+    true
+}
+
+/// The items for this place fall to the ground once they are complete, because what should hold them is gone.
+pub fn Game.dig_in_air(mut game: Game, place: DigPlace, corner: world.Vec3) {
+    let here = game.here
+    let .Some(at) = game.treasures.digs.find_index({ dig => dig.place == place && dig.dimension == here }) else { return }
+    game.treasures.digs[at].place = .Air { corner }
+}
+
+/// The sand that hides something at `pos` is gone, and with it what a worker still looks for.
+pub fn Game.lose_dust(mut game: Game, pos: world.BlockPos) {
+    let here = game.here
+    for dig in mut game.treasures.digs { if dig.place == DigPlace.Dust(pos) && dig.dimension == here { dig.place = .Lost } }
+}
+
+/// Keeps what a loot table gave until its maps are there. `origin` is where they are looked for from.
+pub fn Game.dig(mut game: Game, place: DigPlace, origin: world.BlockPos, move roll: Roll) {
+    game.treasures.last_ticket += 1
+    game.treasures.digs.push(Dig {
+        ticket: game.treasures.last_ticket, dimension: game.here, place, origin, roll, watchers: []
+    })
+    game.search_for_first()
+}
+
+/// Like `dig`, for loot that is rolled again.
+pub fn Game.dig_again(mut game: Game, place: DigPlace, move again: Unrolled) {
+    let .Some((_, from_)) = again.charts.missing else { return }
+    // Nobody looks at the random numbers of these.
+    game.dig(place, from_.block(), Roll { stacks: [], maps: [], random: std.rand.seeded(0), again: .Some(again) })
+}
+
+/// What a roll knows of maps when it starts. Without structures none leads anywhere, so nobody has to wait.
+pub fn Game.new_charts(game: Game, seed: u64) -> drops.Charts {
+    if game.structures.is_empty() || game.treasures.digs.len() >= MOST_DIGS { drops.Charts.none(seed) } else { drops.Charts.new(seed) }
+}
+
+/// Starts the roll of a command, or starts it again if the command waited. `await_maps` has to follow before the
+/// command changes anything.
+pub fn Game.command_run(mut game: Game) -> drops.Run {
+    let seed = game.random.next()
+    drops.Run.new(game.treasures.resumed.take() ?? game.new_charts(seed))
+}
+
+/// Has the command wait if its roll misses a map.
+pub fn Game.await_maps(mut game: Game, charts: drops.Charts) fails { Refusal } {
+    if charts.missing is .None { return }
+    let ticket = game.pause()?
+    game.dig_again(.Command(ticket), Unrolled { charts: charts.clone() })
+    fail Refusal.waiting()
+}
+
+/// The corner of a block with this in the middle of its floor.
+pub fn around(at: world.Vec3) -> world.Vec3 { physics.add(at, world.Vec3 { x: -0.5, y: 0.0, z: -0.5 }) }
+
+priv fn Game.search_for_first(mut game: Game) {
+    if game.treasures.digs.is_empty() || game.treasures.busy is .Some(_) { return }
+    let dig = game.treasures.digs[0]
+    let steps = if dig.place is .Shop { .. } { CARTOGRAPHER_STEPS } else { TREASURE_STEPS }
+    let wishes = [
+        MapWish {
+            names: game.structures.under(map.target.structures), zoom: map.target.zoom, skips_known: map.target.skip_known_chunks, steps
+        }
+        for map in dig.roll.maps
+    ]
+    if dig.roll.again is .Some(again) && again.charts.missing is .Some((wish, _)) {
+        wishes.push(MapWish {
+            names: if wish.destination.starts_with("#") { game.structures.under(wish.destination[1..wish.destination.len()]) } else { [wish.destination.clone()] }
+            zoom: wish.zoom, steps: std.num.min(wish.radius.to_i32(), MOST_TREASURE_STEPS), skips_known: wish.skips_known
+        })
+    }
+    game.treasures.busy = .Some(dig.ticket)
+    let hunt = MapHunt { ticket: dig.ticket, origin: dig.origin, wishes, known: game.treasures.known.clone() }
+    game.work.push(ChunkOrder { dimension: dig.dimension, job: .DrawMaps { hunt } })
+}
+
+/// Puts the items with their maps where they belong.
+pub fn Game.finish_dig(mut game: Game, move answer: MapsFound) {
+    if game.treasures.digs.is_empty() || game.treasures.digs[0].ticket != answer.ticket { return }
+    let .Ok(Dig { ticket, dimension, place, origin, roll, watchers, .. }) = (try game.treasures.digs.remove(0)) else { return }
+    game.treasures.busy = .None
+    game.enter(dimension)
+    if roll.again.take() is .Some(again) {
+        for id in answer.claimed { game.treasures.known.insert(id.clone()) }
+        let chart: Option<drops.Chart> = .None
+        if answer.found.len() > 0 && answer.found[0] is .Some(FoundMap { place: at, chart: drawn }) {
+            chart = .Some(drops.Chart { number: game.atlas.add(drawn.clone()), x: at.x, z: at.z })
+        }
+        again.charts.answer(chart)
+        if game.roll_again(mut again) is .Some(stacks) {
+            roll.stacks = stacks
+        } else if again.charts.missing is .Some(_) {
+            // The next map. Nobody else gets in between, so that its watchers and its place stay.
+            roll.again = .Some(again)
+            let next = Dig { ticket, dimension, place, origin, roll, watchers }
+            game.treasures.last_ticket += 1
+            next.ticket = game.treasures.last_ticket
+            let _ = try game.treasures.digs.insert(0, next)
+            game.search_for_first()
+            return
+        } else {
+            game.treasures.resumed = .Some(again.charts)
+        }
+    }
+    match place {
+        .Block(pos) => {
+            // It may be gone from memory by now. Then whoever opens it next gets other items.
+            if game.has_loot_table(pos) {
+                game.write_maps(mut roll, answer)
+                game.fill_block(pos, roll)
+                game.slots_changed(pos)
+                for who in watchers {
+                    let .Some(i) = game.find(who) else { continue }
+                    if game.may_look(i) && game.is_near(i, pos) { let _ = game.open_container(i, pos) }
+                }
+            }
+        }
+        .Vehicle(id) => {
+            if game.entities.find(id) is .Some(at) && game.entities.list[at].rest.contains("LootTable") {
+                game.write_maps(mut roll, answer)
+                game.fill_cargo(at, roll)
+                for who in watchers {
+                    let .Some(i) = game.find(who) else { continue }
+                    if game.may_look(i) && game.is_cargo_near(i, id) { game.open_cargo(i, at) }
+                }
+            }
+        }
+        .Shop { id, level } => {
+            game.add_maps_for_sale(id, level, answer)
+            for who in watchers {
+                let .Some(i) = game.find(who) else { continue }
+                let .Some(at) = game.entities.find(id) else { break }
+                let .Some(me) = game.mob_at(at) else { break }
+                if !game.may_look(i) || !game.players[i].can_hit(game.entities.list[at].body.bounds(), WINDOW_LEEWAY) { continue }
+                let _ = game.visit_shop(i, me, .Main)
+            }
+        }
+        .Air(corner) => {
+            game.write_maps(mut roll, answer)
+            for stack in move roll.stacks { game.spill_over(corner, stack) }
+        }
+        .Dust(pos) => {
+            game.write_maps(mut roll, answer)
+            game.hide_find(pos, roll.stacks)
+        }
+        .Lost => (),
+        .Hands(id) => if game.find_player(id) is .Some(who) {
+            game.visit(.Player(who))
+            for stack in move roll.stacks { game.present(who, stack) }
+        } else {
+            for stack in move roll.stacks { game.spill_over(physics.corner(origin), stack) }
+        }
+        .Command(ticket) => {
+            game.resume(ticket)
+            game.treasures.resumed = .None
+        }
+    }
+    game.search_for_first()
+}
+
+/// What loot comes to now, or `.None` if it misses another map or belongs to a command.
+priv fn Game.roll_again(mut game: Game, mut again: Unrolled) -> Option<Vec<items.ItemStack>> {
+    let .Some((name, cause)) = again.table else { return .None }
+    let run = drops.Run.new(again.charts.clone())
+    let stacks = game.roll_in(name, cause, mut run)
+    again.charts = run.charts
+    if again.charts.missing is .Some(_) { .None } else { .Some(stacks) }
+}
+
+/// Whether a player who asked for a window still wants it.
+priv fn Game.may_look(game: Game, who: u64) -> bool {
+    let player = game.players[who]
+    player.is_here && !player.leaving && !player.vitals.life.is_dead() && player.window.source is .Player
+}
+
+/// Looks for what the maps of a cartographer could show, before it is clear which of them it sells.
+pub fn Game.dig_for_shop(mut game: Game, me: Me, wanted: Vec<trading.MapWanted>) {
+    let unfinished = [
+        UnfinishedMap {
+            stack: 0, is_needed: true, target: loot.MapTarget {
+                structures: map.structures.clone(), decoration: map.decoration, zoom: CARTOGRAPHER_ZOOM, skip_known_chunks: true
+            }
+        }
+        for map in wanted
+    ]
+    let Entity { id, body, .. } = game.entities.list[me.at]
+    let place = DigPlace.Shop { id, level: game.entities.mobs[me.slot].trade.level }
+    if game.is_digging(place) { return }
+    let random = std.rand.seeded(game.entities.random.next())
+    game.dig(place, body.position.block(), Roll { stacks: [], maps: unfinished, random })
+}
+
+/// Has the maps for a villager go to the mob that it turned into.
+pub fn Game.dig_for_heir(mut game: Game, from_: u32, to: u32) {
+    for dig in mut game.treasures.digs {
+        if dig.place is .Shop { id, level } && id == from_ { dig.place = .Shop { id: to, level } }
+    }
+}
+
+/// Which of the wishes a map was, if it leads somewhere.
+priv fn MapsFound.nth_of(answer: MapsFound, wanted: Vec<trading.MapWanted>, map: trading.MapWanted) -> Option<u32> {
+    let nth = wanted.find_index({ each => each == map })?
+    if nth < answer.found.len() && answer.found[nth] is .Some(_) { .Some(nth.to_u32()) } else { .None }
+}
+
+priv fn Game.add_maps_for_sale(mut game: Game, id: u32, level: u32, answer: MapsFound) {
+    let .Some(at) = game.entities.find(id) else { return }
+    let .Some(me) = game.mob_at(at) else { return }
+    let wanted = trading.maps_in(game.set_of_offers(me, level), game.entities.mobs[me.slot].trade.clothes)
+    let offers = game.pick_offers(me, level, { map => answer.nth_of(wanted, map) })
+    // Only those for sale get a number, and only what they show is known from now on.
+    for offer in mut offers {
+        let .Some(nth) = map_number(offer.gives) else { continue }
+        let .Some(FoundMap { place, chart, leads_to }) = answer.found[nth.to_u64()].clone() else { continue }
+        game.treasures.known.insert(leads_to)
+        offer.gives.components.set(.MapId(game.atlas.add(chart)))
+        offer.gives.components.set(.MapMarks([items.MapMark {
+            key: "+", kind: wanted[nth.to_u64()].decoration, x: place.x.to_f64(), z: place.z.to_f64(), turn: 180.0,
+        }]))
+    }
+    game.add_to_shop(me, offers)
+    game.update_prices(me)
+}
+
+/// Gives the maps their numbers and marks, and takes out those that lead nowhere if the loot table says so.
+pub fn Game.write_maps(mut game: Game, mut roll: Roll, answer: MapsFound) {
+    for id in answer.claimed { game.treasures.known.insert(id.clone()) }
+    let useless: Vec<u64> = []
+    for i in 0..roll.maps.len() {
+        let UnfinishedMap { stack, target, is_needed } = roll.maps[i].clone()
+        if i < answer.found.len() && answer.found[i] is .Some(FoundMap { place, chart, .. }) {
+            roll.stacks[stack].components.set(.MapId(game.atlas.add(chart.clone())))
+            roll.stacks[stack].components.set(.MapMarks([items.MapMark {
+                key: "+", kind: target.decoration, x: place.x.to_f64(), z: place.z.to_f64(), turn: 180.0,
+            }]))
+        } else if is_needed {
+            useless.push(stack)
+        }
+    }
+    roll.stacks = [roll.stacks[i].clone() for i in 0..roll.stacks.len() if !useless.contains(i)]
+    roll.maps = []
+}

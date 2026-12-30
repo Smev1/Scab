@@ -1,0 +1,111 @@
+/// Byte fields that the Java, Eagler and RakNet codecs share: big-endian numbers, VarInts and length-prefixed text.
+namespace editions
+
+/// Builds a packet field by field.
+pub struct Writer { pub bytes: Vec<u8> }
+
+pub fn writer() -> Writer { Writer { bytes: [] } }
+
+pub fn Writer.u8(mut w: Writer, value: u8) { w.bytes.push(value) }
+
+pub fn Writer.u16_be(mut w: Writer, value: u16) { w.bytes.push_u16_be(value) }
+
+pub fn Writer.u32_be(mut w: Writer, value: u32) { w.bytes.push_u32_be(value) }
+
+pub fn Writer.u64_be(mut w: Writer, value: u64) { w.bytes.push_u64_be(value) }
+
+pub fn Writer.f32_be(mut w: Writer, value: f32) { w.bytes.push_u32_be(std.f32.to_bits(value)) }
+
+pub fn Writer.f64_be(mut w: Writer, value: f64) { w.bytes.push_u64_be(std.f64.to_bits(value)) }
+
+pub fn Writer.raw(mut w: Writer, bytes: [u8]) { w.bytes.push_bytes(bytes) }
+
+/// A VarInt, as Java and Eaglercraft write numbers and lengths.
+pub fn Writer.var_int(mut w: Writer, value: u32) {
+    let left = value
+    while left >= 0x80 {
+        w.bytes.push((left & 0x7F | 0x80).to_u8())
+        left >>= 7
+    }
+    w.bytes.push(left.to_u8())
+}
+
+/// A UTF-8 text with a VarInt length, as Java strings and Eagler handshake strings.
+pub fn Writer.var_string(mut w: Writer, text: str) {
+    w.var_int(text.len().to_u32())
+    w.bytes.push_str(text)
+}
+
+/// A UTF-8 text with a big-endian 16-bit length, as RakNet strings.
+pub fn Writer.short_string(mut w: Writer, text: str) {
+    w.u16_be(text.len().to_u16())
+    w.bytes.push_str(text)
+}
+
+/// Reads fields from a packet. Every reader returns `.None` when the bytes end early.
+pub struct Reader { bytes: Vec<u8>, at: u64 }
+
+pub fn reader(bytes: [u8]) -> Reader { Reader { bytes: bytes.to_vec(), at: 0 } }
+
+pub fn Reader.left(r: Reader) -> u64 { r.bytes.len() - r.at }
+
+pub fn Reader.raw(mut r: Reader, count: u64) -> Option<Vec<u8>> {
+    if count > r.left() { return .None }
+    let start = r.at
+    r.at += count
+    .Some(r.bytes[start..r.at].to_vec())
+}
+
+pub fn Reader.u8(mut r: Reader) -> Option<u8> {
+    if r.left() < 1 { return .None }
+    let value = r.bytes[r.at]
+    r.at += 1
+    .Some(value)
+}
+
+pub fn Reader.u16_be(mut r: Reader) -> Option<u16> {
+    if r.left() < 2 { return .None }
+    let value = std.bytes.load_u16_be(r.bytes, r.at)
+    r.at += 2
+    .Some(value)
+}
+
+pub fn Reader.u32_be(mut r: Reader) -> Option<u32> {
+    if r.left() < 4 { return .None }
+    let value = std.bytes.load_u32_be(r.bytes, r.at)
+    r.at += 4
+    .Some(value)
+}
+
+pub fn Reader.u64_be(mut r: Reader) -> Option<u64> {
+    if r.left() < 8 { return .None }
+    let value = std.bytes.load_u64_be(r.bytes, r.at)
+    r.at += 8
+    .Some(value)
+}
+
+pub fn Reader.f32_be(mut r: Reader) -> Option<f32> {
+    let bits = r.u32_be() ?? return .None
+    .Some(std.f32.from_bits(bits))
+}
+
+pub fn Reader.f64_be(mut r: Reader) -> Option<f64> {
+    let bits = r.u64_be() ?? return .None
+    .Some(std.f64.from_bits(bits))
+}
+
+pub fn Reader.var_int(mut r: Reader) -> Option<u32> {
+    let value: u64 = 0
+    for i in 0u64..5 {
+        let .Some(byte) = r.u8() else { return .None }
+        value |= (byte.to_u64() & 0x7F) << (7 * i)
+        if byte < 0x80 { return .Some((value & 0xFFFF_FFFF).to_u32()) }
+    }
+    .None
+}
+
+pub fn Reader.var_string(mut r: Reader) -> Option<str> {
+    let .Some(length) = r.var_int() else { return .None }
+    let .Some(bytes) = r.raw(length.to_u64()) else { return .None }
+    .Some(std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None })
+}

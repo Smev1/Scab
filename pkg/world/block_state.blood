@@ -1,0 +1,20 @@
+namespace world
+
+/// A block together with its properties, as the network id of its state in the pinned Minecraft
+/// version. `gamedata` maps ids to names and properties; id 0 is always air.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BlockState { pub id: u16 }
+
+pub const AIR: BlockState = BlockState { id: 0 }
+
+/// A biome, as its index in the `minecraft:worldgen/biome` registry the server sends to clients.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Biome { pub id: u16 }
+
+/// The air of the void and of caves. This package can't look them up in `gamedata`, whose tests check
+/// that they are still right.
+priv const VOID_AIR: BlockState = BlockState { id: 19478 }
+priv const CAVE_AIR: BlockState = BlockState { id: 19479 }
+
+/// Whether this is one of the three kinds of air.
+pub fn BlockState.is_air(state: BlockState) -> bool { state == AIR || state == VOID_AIR || state == CAVE_AIR }

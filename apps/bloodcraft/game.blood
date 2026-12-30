@@ -1,0 +1,936 @@
+/// The game: every piece of changing state, advanced one tick at a time. Takes and gives messages,
+/// so tests can play without sockets, threads or a clock.
+namespace bloodcraft
+
+pub const TICKS_PER_SECOND: u64 = 20
+
+/// The name of the dimension that every world has.
+priv const OVERWORLD: str = "minecraft:overworld"
+
+/// Ticks between questions whether a client still answers.
+priv const CHORES_MS: u64 = 50
+/// In milliseconds, since ticks can be short or long.
+priv const PING_EVERY: u64 = 15_000
+priv const MINUTE_MS: u64 = 60_000
+/// Ticks until the disk is asked again for what it refused.
+priv const RETRY_EVERY: u64 = 5 * TICKS_PER_SECOND
+/// Ticks between saves of the players and the state of the world.
+priv const SAVE_EVERY: u64 = 30 * TICKS_PER_SECOND
+/// Ticks between looks for chunks that nobody sees.
+priv const UNLOAD_EVERY: u64 = 10 * TICKS_PER_SECOND
+
+pub struct Game {
+    pub config: Config
+    /// The dimension that `chunks`, `entities`, `border` and `sprouting` belong to now. See `enter`.
+    here: world.Dimension
+    /// The same of every dimension, by its index. At the place of `here` is nothing of use.
+    parked: Vec<Realm>
+    pub chunks: ChunkStore
+    /// Everyone on the server, wherever they are.
+    pub players: Vec<Player>
+    pub entities: Entities
+    /// For the network task, in order.
+    pub outbox: Vec<ToNetwork>
+    /// Who may join and who may do what.
+    pub access: admin.Access
+    pub properties: admin.Properties
+    /// For the storage task, in order.
+    pub files: Vec<FileJob>
+    /// Whether the storage task is reading the whitelist, and what commands did to it since.
+    pub awaits_whitelist: bool
+    pub whitelist_edits: Vec<WhitelistEdit>
+    pub lookups: Lookups
+    /// What Mojang signs the chat keys of players with. Empty until it answers.
+    pub mojang_keys: Vec<signing.PublicKey>
+    /// The messages in the command that a player typed and that runs now.
+    pub spoken: Vec<SpokenArgument>
+    /// The `store` stages of the line that is running.
+    pub stores: Vec<Store>
+    pub runs: Runs
+    /// What the running command comes to, for `execute store`.
+    pub result: i32
+    /// What the command block that runs now has heard.
+    pub block_run: BlockRun
+    pub chain: Chain
+    pub buildings: Buildings
+    /// Minecarts that run their command at the end of the entities' tick, by their ids.
+    pub command_carts: Vec<u32>
+    /// Commands from RCON and their answers.
+    pub remote: RemoteRuns
+    pub plugins: PluginDesk = PluginDesk {}
+    /// Lines for the console.
+    pub console: Vec<str>
+    /// The time in seconds since 1970. The game loop sets it before every tick.
+    pub now: i64
+    pub rules: world.GameRules
+    pub difficulty: world.Difficulty
+    /// Where players appear who have no place of their own.
+    pub spawn: world.Vec3
+    pub spawn_dimension: world.Dimension
+    /// Where they look.
+    pub spawn_turn: world.Rotation
+    /// By their number in the registry of world clocks.
+    pub clocks: Vec<Clock>
+    pub weather: Weather
+    pub border: Border
+    pub kept: KeptChunks
+    pub teams: scores.Teams
+    pub scores: scores.Board
+    pub boss_bars: Vec<BossBar>
+    pub sequences: RandomSequences
+    pub stopwatches: Stopwatches
+    pub fight: DragonFight
+    /// Sorted by time.
+    pub schedule: Vec<Planned>
+    pub storage: CommandStorage
+    commands: Commands
+    random: std.rand.Rng
+    /// For the disk task, in order.
+    pub disk: Vec<DiskJob>
+    /// For the workers.
+    pub work: Vec<ChunkOrder>
+    /// What `/locate` can look for, and who waits for it.
+    pub structures: StructureNames
+    /// By the index of the dimension. Nothing for flat ones.
+    pub land_facts: Vec<Option<LandFacts>>
+    pub searches: Searches
+    pub treasures: Treasures
+    pub trader_times: TraderTimes
+    pub raids: Raids
+    pub bells: Vec<Bell>
+    /// Everyone on the way to another dimension.
+    pub journeys: Vec<Journey>
+    pub tickets: Vec<PortalTicket>
+    /// Players whose saves the disk task is reading, or who wait for a place to start.
+    arriving: Vec<NewPlayer>
+    /// The searches for those who have no save.
+    starts: Map<ConnectionId, Newcomer>
+    /// Ends the server after this tick, as `/stop` does.
+    pub stopping: bool
+    /// Whether changes go to the disk without anyone asking. `/save-off` turns that off for backups.
+    pub autosaves: bool
+    /// What the save holds besides the fields here.
+    level: anvil.Level
+    /// The same for clocks, of which there may be more than this server knows.
+    saved_clocks: Vec<anvil.Clock>
+    pub biomes: terrain.BiomeBook
+    pub sleepers: Sleepers
+    /// Ticks since the world began, with those in which it was frozen. `time` leaves them out.
+    age: u64
+    /// How many those were.
+    held: u64
+    pub pace: Pace
+    /// Counts for the chores that need not keep up with a race of `/tick sprint`: it grows with every
+    /// tick, but in a race only every `CHORES_MS`.
+    chores: u64
+    chores_ms: u64
+    /// When this tick began, by any clock that only goes forward.
+    clock_ms: u64
+    /// Where bone meal wants a flower. `tick_growth` sees to them.
+    sprouting: Vec<world.BlockPos>
+    next_entity: u32
+    /// The packet about recipes, the same for everyone.
+    recipes: protocol.Packets
+    pub catalog: advancements.Catalog
+    /// Whether data packs changed the advancements.
+    pub has_own_catalog: bool
+    /// Functions that players get as a reward this tick: the player's entity, and the function's name.
+    pub owed: Vec<(u32, str)>
+    /// A block as it was before a change, for conditions that ask about that moment.
+    pub recalled: Option<(world.BlockPos, world.BlockState)>
+    pub atlas: Atlas
+}
+
+pub fn Game.new(
+    config: Config,
+    move saved: WorldState,
+    move access: admin.Access = admin.Access.new(),
+    move properties: admin.Properties = admin.Properties.new(),
+) -> Game {
+    let recipes = protocol.Packets.new(.Some(config.compression_threshold))
+    recipes.recipes()
+    let WorldState {
+        level, clocks, weather, rules, borders, teams, scores, boss_bars, maps, known, trader_times, raids, sequences, stopwatches, forced, fight, schedule, storage
+    } = move saved
+    fight.start(config.world_seed)
+    if !level.initialized {
+        level.initialized = true
+        level.game_mode = config.mode
+        level.difficulty = config.difficulty
+        level.spawn = anvil.Spawn { pos: config.spawn.block(), ..level.spawn }
+    }
+    let catalog = advancements.Catalog.vanilla()
+    let at = level.spawn.pos
+    let age = std.num.max(level.game_time, 0).to_u64()
+    let parked: Vec<Realm> = []
+    for dimension in world.DIMENSIONS {
+        let at = dimension.index()
+        parked.push(Realm.new(dimension, config, level.game_time, borders[at], forced[at].clone(), raids[at].clone()))
+    }
+    let Realm { chunks: loaded, entities, border, kept, sprouting, raids: wars } =
+        Realm.new(.Overworld, config, level.game_time, borders[0], forced[0].clone(), raids[0].clone())
+    let game = Game {
+        config: config.clone()
+        here: .Overworld
+        parked
+        chunks: loaded
+        players: []
+        entities
+        outbox: []
+        access
+        properties
+        files: []
+        awaits_whitelist: false
+        whitelist_edits: []
+        lookups: Lookups.new()
+        mojang_keys: []
+        spoken: []
+        stores: []
+        runs: Runs.new()
+        result: 1
+        block_run: BlockRun.new()
+        chain: Chain.new(.None)
+        buildings: Buildings.new()
+        command_carts: []
+        remote: RemoteRuns.new()
+        console: []
+        now: 0
+        rules
+        difficulty: level.difficulty
+        spawn: middle(at)
+        spawn_dimension: world.Dimension.from_name(level.spawn.dimension) ?? .Overworld
+        spawn_turn: level.spawn.rotation
+        clocks: load_clocks(clocks)
+        weather: Weather.load(weather)
+        border
+        kept
+        teams
+        scores
+        boss_bars
+        sequences
+        stopwatches
+        fight
+        schedule
+        storage
+        commands: Commands.new(catalog, gamedata.Tags { added: config.added.clone() })
+        random: std.rand.seeded(config.seed)
+        disk: []
+        work: []
+        structures: StructureNames {}
+        land_facts: [.None for _ in world.DIMENSIONS]
+        searches: Searches {}
+        treasures: Treasures.new(known)
+        trader_times
+        raids: wars
+        bells: []
+        journeys: []
+        tickets: []
+        arriving: []
+        starts: []
+        stopping: false
+        autosaves: true
+        level
+        saved_clocks: clocks
+        age
+        biomes: terrain.BiomeBook.new()
+        sleepers: Sleepers { active: 0, asleep: 0 }
+        held: 0
+        pace: Pace.new()
+        clock_ms: 0
+        chores: 0
+        chores_ms: 0
+        sprouting
+        next_entity: 1
+        recipes
+        catalog
+        has_own_catalog: false
+        owed: []
+        recalled: .None
+        atlas: Atlas.new(maps)
+    }
+    for dimension in world.DIMENSIONS {
+        game.enter(dimension)
+        game.keep_forced_chunks()
+    }
+    game.enter(.Overworld)
+    game.load_packs()
+    game
+}
+
+/// The number of the tick before this one.
+pub fn Game.last_tick(game: Game) -> u64 { if game.age == 0 { 0 } else { game.age - 1 } }
+
+/// Advances the world by a twentieth of a second. `now_ms` is any clock that only goes forward.
+pub fn Game.tick(mut game: Game, move messages: Vec<ToGame>, now_ms: u64) {
+    game.begin_tick(now_ms)
+    for message in move messages { game.hear(move message) }
+    game.end_tick()
+}
+
+/// The first part of a tick. `Plugins.tick` calls the parts by itself, so that plugins judge each message
+/// after the game heard the ones before it.
+pub fn Game.begin_tick(mut game: Game, now_ms: u64) {
+    game.age += 1
+    // The clock may show anything when the server starts.
+    if game.age == 1 { game.stopwatches.start(now_ms) }
+    game.clock_ms = now_ms
+    game.ask_for_keys()
+    game.enter(.Overworld)
+}
+
+/// Handles what came from the network, between `begin_tick` and `end_tick`.
+pub fn Game.hear(mut game: Game, move message: ToGame) {
+    match move message {
+        .Joined(player) => game.await_save(move player),
+        .Packet { from_, packet } => game.receive(from_, move packet, game.clock_ms),
+        .Judged { from_, packet, verdict } => {
+            game.plugins.verdict = verdict
+            game.receive(from_, move packet, game.clock_ms)
+            game.plugins.verdict = .Allow
+        }
+        .Left(who) => game.leave(who),
+        .Note { plugin, bytes } => game.plugins.news.push(News { event: .Note { bytes }, only: .Some(plugin) }),
+        .Line(line) => game.console.push(line),
+    }
+}
+
+/// The rest of a tick: the world moves, and everyone gets their packets.
+pub fn Game.end_tick(mut game: Game) {
+    let now_ms = game.clock_ms
+    // Nobody can sleep anywhere else.
+    game.enter(.Overworld)
+    game.tick_sleep()
+    let has_chores = !game.pace.is_racing() || now_ms >= game.chores_ms + CHORES_MS
+    if has_chores {
+        game.chores += 1
+        game.chores_ms = now_ms
+    }
+    let moves = game.pace.take_step()
+    if moves {
+        game.tick_functions()
+        game.tick_schedule()
+        game.tick_sky()
+    } else {
+        game.held += 1
+    }
+    // Before chunks unload, since crafters may wait for a map that was just read.
+    game.tick_maps()
+    for dimension in world.DIMENSIONS {
+        game.enter(dimension)
+        if moves { game.border.tick() }
+        if moves && dimension is .End { game.tick_fight() }
+        if game.is_awake() { game.tick_dimension(moves, has_chores) }
+    }
+    game.tick_journeys()
+    game.tick_returning()
+    game.tick_starts()
+    game.enter(.Overworld)
+    game.settle_guesses()
+    game.count_time()
+    game.tick_advancements()
+    game.answer_remotes()
+    game.check_pings(now_ms)
+    game.dismiss_idle(now_ms)
+    if has_chores && game.chores % TICKS_PER_SECOND == 0 { game.send_time() }
+    if has_chores && game.autosaves && game.chores % SAVE_EVERY == 0 { game.save_players_and_level() }
+    game.flush()
+}
+
+priv fn Game.receive(mut game: Game, from_: ConnectionId, move packet: protocol.PlayPacket, now_ms: u64) {
+    let .Some(who) = game.find(from_) else { return }
+    if game.players[who].leaving { return }
+    game.enter(game.players[who].dimension)
+    game.handle(who, move packet, now_ms)
+}
+
+/// Lets everything in the dimension that the game works on live for a tick, unless the world stands
+/// still, and shows it to the players there.
+priv fn Game.tick_dimension(mut game: Game, moves: bool, has_chores: bool) {
+    if moves { game.chunks.systems.sculk.now = game.time() }
+    game.tick_spreads()
+    game.tick_players()
+    game.follow_cameras()
+    game.measure_players()
+    game.tick_mining()
+    // First, so that nothing lives on in chunks that everyone just left.
+    game.claim_chunks()
+    game.wake_entities()
+    if moves {
+        game.tick_raids()
+        game.tick_blocks()
+        game.tick_thunder()
+        game.spawn_mobs()
+        game.send_strays()
+        game.send_phantoms()
+        game.send_patrols()
+        game.send_traders()
+        game.tick_spawners()
+        game.tick_entities()
+        game.tick_moving_blocks()
+        game.tick_machines()
+        game.tick_hearts()
+        game.tick_bells()
+        game.tick_hives()
+        game.tick_beacons()
+        game.tick_conduits()
+        game.tick_geysers()
+        game.tick_footfalls()
+        game.tick_sculk()
+    } else {
+        game.chunks.systems.containers.forget_kept()
+    }
+    game.check_windows()
+    game.check_writers()
+    game.send_block_changes()
+    game.send_light_changes()
+    game.send_slots()
+    game.show_equipment()
+    game.show_attributes()
+    game.track_players()
+    game.track_entities()
+    game.show_waypoints()
+    game.bury_entities()
+    game.claim_chunks()
+    for player in mut game.players {
+        if player.is_here { player.view.send_chunks(mut game.chunks, mut player.out) }
+    }
+    game.load_chunks()
+    if has_chores { game.save_and_unload() }
+}
+
+/// Keeps the chunks loaded that players see.
+priv fn Game.claim_chunks(mut game: Game) {
+    for player in mut game.players {
+        if !player.is_here { continue }
+        if player.mode is .Spectator && !game.rules.on(.SpectatorsGenerateChunks) {
+            player.view.release_chunks(mut game.chunks)
+        } else {
+            player.view.claim_chunks(mut game.chunks)
+        }
+    }
+}
+
+/// Gives the workers the nearest chunks that players lack. The players take turns, so that nobody waits
+/// for the whole view of somebody else.
+priv fn Game.load_chunks(mut game: Game) {
+    // One each tick, however much the players ask for.
+    if (try game.kept.awaited.pop()) is .Ok(pos) { game.chunks.load(pos) }
+    let count = game.players.len()
+    let without: u64 = 0
+    let turn = game.age
+    while without < count && game.chunks.has_idle_workers() {
+        let who = turn % count
+        turn += 1
+        let found = game.players[who].is_here && game.players[who].view.has_claim() && game.players[who].view.load_next(mut game.chunks)
+        without = if found { 0 } else { without + 1 }
+    }
+    while game.chunks.has_idle_workers() && (try game.kept.awaited.pop()) is .Ok(pos) { game.chunks.load(pos) }
+}
+
+/// Every chunk in turn, and the rest now and then, so that a crash costs little.
+priv fn Game.save_and_unload(mut game: Game) {
+    game.mark_entities_unsaved(false)
+    if game.autosaves { game.chunks.autosave() }
+    if game.chores % RETRY_EVERY == 0 { game.chunks.retry() }
+    if game.chores % UNLOAD_EVERY == 0 { game.chunks.unload() }
+}
+
+/// Queues saves for everything that changed, as `/save-all` does.
+pub fn Game.save_all(mut game: Game) {
+    let back = game.here
+    for dimension in world.DIMENSIONS {
+        game.enter(dimension)
+        game.wake_entities()
+        game.mark_entities_unsaved(true)
+        game.chunks.save_all()
+    }
+    game.enter(back)
+    game.save_players_and_level()
+}
+
+priv fn Game.save_players_and_level(mut game: Game) {
+    for i in 0..game.players.len() { game.save_player(i) }
+    game.save_level()
+    game.save_maps()
+}
+
+/// Saves a player who goes, with what the cursor and a crafting grid held.
+priv fn Game.save_leaving(mut game: Game, who: u64) {
+    if game.players[who].leaving { return }
+    let back = game.here
+    game.enter(game.players[who].dimension)
+    game.close_window(who)
+    // First out of bed, or they come back lying in it.
+    game.get_up(who)
+    game.award_custom(who, gamedata.custom_stat.LEAVE_GAME)
+    game.save_player(who)
+    game.take_vehicle(who)
+    game.enter(back)
+}
+
+priv fn Game.save_player(mut game: Game, who: u64) {
+    // Saved when they were told to leave. The same player may be back since, with a newer save.
+    if game.players[who].leaving { return }
+    let id = game.players[who].profile.id
+    let player = game.players[who].to_saved()
+    let back = game.here
+    game.enter(game.players[who].dimension)
+    game.add_vehicle(who, mut player.rest)
+    game.enter(back)
+    game.disk.push(.SavePlayer { id, player })
+    if game.players[who].progress.save(game.catalog, anvil.DATA_VERSION) is .Some(json) {
+        game.disk.push(.SaveAdvancements { id, json })
+    }
+    if game.players[who].statistics.is_loaded {
+        game.disk.push(.SaveStatistics { id, counts: game.players[who].statistics.counts.clone() })
+    }
+}
+
+priv fn Game.save_level(mut game: Game) {
+    let level = game.level.clone()
+    let borders = [realm.border for realm in game.parked]
+    borders[game.here.index()] = game.border
+    let forced = [realm.kept.forced.clone() for realm in game.parked]
+    forced[game.here.index()] = game.kept.forced.clone()
+    let raids = [realm.raids.clone() for realm in game.parked]
+    raids[game.here.index()] = game.raids.clone()
+    level.difficulty = game.difficulty
+    level.spawn.pos = game.spawn.block()
+    level.spawn.dimension = game.spawn_dimension.name()
+    level.game_time = game.time()
+    level.spawn.rotation = game.spawn_turn
+    game.disk.push(.SaveLevel { state: WorldState {
+        level
+        clocks: save_clocks(game.clocks, game.saved_clocks)
+        weather: game.weather.save()
+        borders
+        forced
+        teams: game.teams.clone()
+        scores: game.scores.clone()
+        boss_bars: game.boss_bars.clone()
+        sequences: game.sequences.clone()
+        stopwatches: game.stopwatches.clone()
+        clock_ms: game.clock_ms
+        fight: game.fight.clone()
+        schedule: game.schedule.clone()
+        storage: game.storage.clone()
+        rules: game.rules.clone()
+        maps: game.atlas.count
+        known: game.treasures.known.clone()
+        trader_times: game.trader_times
+        raids
+    } })
+}
+
+/// Takes in what the disk task finished.
+pub fn Game.install(mut game: Game, move result: DiskResult) {
+    match move result {
+        .ChunkSaved { dimension, pos } => {
+            game.enter(dimension)
+            game.chunks.saved(pos)
+            game.enter(.Overworld)
+        }
+        .ChunkFailed { dimension, chunk, entities } => {
+            let pos = chunk.chunk.pos
+            game.enter(dimension)
+            if game.chunks.save_failed(chunk) && entities is .Some(list) { game.entities.keep_refused(pos, list) }
+            game.enter(.Overworld)
+        }
+        .PlayerLoaded { who, player, advancements: progress } => {
+            if player is .None && game.arriving.any({ other => other.connection == who }) {
+                let search = game.search_start()
+                game.starts.insert(who, Newcomer { search, progress })
+                game.seek_start(who)
+            } else {
+                game.admit(who, player, progress, game.spawn)
+            }
+        }
+        .StatisticsLoaded { who, counts } => game.install_statistics(who, counts),
+        .MapLoaded { number, saved } => game.install_map(number, saved),
+        .PacksLoaded { library, problems } => game.install_library(library, problems),
+        .StructuresLoaded { files } => game.buildings.install(files),
+        .StructureSaved { who, name, packed } => game.finish_structure(who, name, packed),
+        // Comes only once the game is over.
+        .Finished(_) => (),
+        .PlayerDamaged(who) => {
+            if game.take_arriving(who) is .Some(_) {
+                game.turn_away(who, protocol.Text.literal(
+                    "The server cannot read your saved data. Its owner finds the reason in the log.",
+                ))
+            }
+        }
+    }
+}
+
+/// Sends every player away and queues saves for everything. Call `tick` no more after this.
+pub fn Game.stop(mut game: Game) {
+    let reason = protocol.Text.translated("multiplayer.disconnect.server_shutdown")
+    for i in 0..game.players.len() { game.kick(i, reason) }
+    for player in move std.mem.replace(mut game.arriving, []) { game.turn_away(player.connection, reason) }
+    game.save_all()
+    game.flush()
+}
+
+pub fn Game.find(game: Game, who: ConnectionId) -> Option<u64> {
+    game.players.find_index { player => player.connection == who }
+}
+
+/// Tells a player why they must go. The game forgets them when the network task reports `Left`.
+pub fn Game.kick(mut game: Game, who: u64, reason: protocol.Text) {
+    if game.players[who].leaving { return }
+    game.save_leaving(who)
+    game.players[who].out.disconnect(reason)
+    game.players[who].leaving = true
+}
+
+/// Shows a line in everybody's chat.
+pub fn Game.announce(mut game: Game, text: protocol.Text) {
+    game.log(text)
+    let packets = game.packets()
+    packets.message(text)
+    for player in mut game.players { player.out.append(packets) }
+}
+
+/// An empty buffer whose packets can go to any player.
+pub fn Game.packets(game: Game) -> protocol.Packets {
+    protocol.Packets.new(.Some(game.config.compression_threshold))
+}
+
+/// Appends packets to every player who sees the entity. That never includes the entity itself.
+pub fn Game.send_to_watchers(mut game: Game, entity: u32, packets: protocol.Packets) {
+    if packets.is_empty() { return }
+    for player in mut game.players {
+        if player.sees.contains(entity) { player.out.append(packets) }
+    }
+}
+
+/// Plays a sound for everyone in this dimension who is near enough to hear it, except perhaps one player whose client plays
+/// it by itself.
+pub fn Game.play_sound(mut game: Game, sound: protocol.Sound, except: Option<u64> = .None) {
+    let packets = game.packets()
+    packets.sound(protocol.Sound { seed: game.entities.random.next(), ..sound })
+    game.send_in_earshot(packets, sound, except)
+}
+
+/// Like `play_sound`, for a sound of the entity at a place in the list, which may be silent.
+pub fn Game.play_sound_of(mut game: Game, at: u64, sound: protocol.Sound) {
+    if !game.entities.list[at].is_silent { game.play_sound(sound) }
+}
+
+/// The same for a sound that moves along with the entity.
+pub fn Game.play_sound_from(mut game: Game, entity: u32, sound: protocol.Sound, except: Option<u64> = .None) {
+    if game.entities.place_of(entity) is .Some(at) && game.entities.list[at].is_silent { return }
+    let packets = game.packets()
+    packets.sound_from(entity, protocol.Sound { seed: game.entities.random.next(), ..sound })
+    game.send_in_earshot(packets, sound, except)
+}
+
+/// Sends a sound, which `packets` holds, to those who are near enough to hear it.
+pub fn Game.send_in_earshot(mut game: Game, packets: protocol.Packets, sound: protocol.Sound, except: Option<u64>) {
+    let range = 16.0 * std.f64.max(sound.volume.to_f64(), 1.0)
+    for i in 0..game.players.len() {
+        if except == .Some(i) || !game.players[i].is_here { continue }
+        if physics.distance_squared(game.players[i].position, sound.at) > range * range { continue }
+        game.players[i].out.append(packets)
+    }
+}
+
+/// Sends away someone who is not in the game yet.
+priv fn Game.turn_away(mut game: Game, who: ConnectionId, reason: protocol.Text) {
+    let refusal = game.packets()
+    refusal.disconnect(reason)
+    game.outbox.push(.Send { to: who, wire: refusal.take_wire() })
+    game.outbox.push(.Close(who))
+}
+
+/// Has a new player's save read. They join when it is there.
+priv fn Game.await_save(mut game: Game, move who: NewPlayer) {
+    // The network task refuses most of these sooner, but it hears of new players and bans late, so some
+    // come this far.
+    let id = who.profile.id
+    let others = game.players.count({ player => !player.leaving && player.profile.id != id })
+        + game.arriving.count({ player => player.profile.id != id })
+    let is_full = others >= game.config.max_players.to_u64()
+    if game.access.refusal(id, who.address, is_full, game.now) is .Some(reason) {
+        game.turn_away(who.connection, refusal_text(reason))
+        return
+    }
+    // The same player again, perhaps from another computer: the newer connection wins. The older one
+    // is saved now, before the save is read.
+    let duplicate = protocol.Text.translated("multiplayer.disconnect.duplicate_login")
+    for i in 0..game.players.len() {
+        if game.players[i].profile.id == who.profile.id { game.kick(i, duplicate) }
+    }
+    if game.arriving.find_index({ other => other.profile.id == who.profile.id }) is .Some(at) {
+        let older = game.arriving[at].connection
+        let _ = game.take_arriving(older)
+        game.turn_away(older, duplicate)
+    }
+    game.disk.push(.LoadPlayer { who: who.connection, id: who.profile.id })
+    game.arriving.push(who)
+}
+
+/// Lets those join for whom there is a place to start now.
+pub fn Game.tick_starts(mut game: Game) {
+    if game.starts.is_empty() { return }
+    let waiting: Vec<ConnectionId> = [who for who in game.starts.keys_view()]
+    for who in waiting { game.seek_start(who) }
+}
+
+/// A new player for whom the server looks for a place to start.
+priv struct Newcomer {
+    search: StartSearch
+    /// Their advancements, if there is a file of them all the same.
+    progress: Option<std.json.Value>
+}
+
+priv fn Game.seek_start(mut game: Game, who: ConnectionId) {
+    let .Some(newcomer) = game.starts.remove(who) else { return }
+    let place = game.find_start(mut newcomer.search)
+    if place is .Some(at) {
+        game.admit(who, .None, newcomer.progress.take(), at)
+        // After they joined, so that the chunks stay loaded in between.
+        game.end_search(newcomer.search)
+    } else {
+        game.starts.insert(who, newcomer)
+    }
+}
+
+/// Lets an arriving player join. Those without a save start at `place`.
+priv fn Game.admit(
+    mut game: Game, who: ConnectionId, move saved: Option<anvil.SavedPlayer>, progress: Option<std.json.Value>, place: world.Vec3,
+) {
+    let .Some(arrived) = game.take_arriving(who) else { return }
+    // Someone may have banned them since.
+    if game.access.refusal(arrived.profile.id, arrived.address, false, game.now) is .Some(reason) {
+        game.turn_away(who, refusal_text(reason))
+        return
+    }
+    // Not before: the counts need a player to go to, and finding a place for a new one takes a while.
+    game.disk.push(.LoadStatistics { who, id: arrived.profile.id })
+    game.join(arrived, saved, progress, place)
+}
+
+/// Someone who asked to join, unless they are gone again. If a search for their place runs, it ends.
+priv fn Game.take_arriving(mut game: Game, who: ConnectionId) -> Option<NewPlayer> {
+    if game.starts.remove(who) is .Some(newcomer) { game.end_search(newcomer.search) }
+    let .Some(at) = game.arriving.find_index({ player => player.connection == who }) else { return .None }
+    game.arriving.try_remove(at)
+}
+
+priv fn Game.join(
+    mut game: Game, move who: NewPlayer, move saved: Option<anvil.SavedPlayer>, progress: Option<std.json.Value>, place: world.Vec3,
+) {
+    let config = game.config.clone()
+    let entity = game.next_entity
+    game.next_entity += 1
+    let player = Player.new(
+        move who, entity, game.level.game_mode, place, config.view_distance, config.compression_threshold, game.clock_ms,
+    )
+    // Saves come in between two ticks.
+    player.born = game.age
+    player.rotation = game.spawn_turn
+    player.dimension = game.spawn_dimension
+    let ridden: Option<nbt.Tag> = .None
+    if saved.take() is .Some(returning) {
+        player.restore(returning)
+        if player.enchanting_seed == 0 { player.enchanting_seed = enchanting_seed(mut game.entities.random) }
+        ridden = player.rest.remove("RootVehicle")
+    }
+    if progress is .Some(tree) { player.progress = advancements.Progress.load(game.catalog, tree) }
+    game.enter(player.dimension)
+    player.is_here = true
+    player.out.join(protocol.Join {
+        entity
+        dimensions: [dimension.name() for dimension in world.DIMENSIONS]
+        max_players: config.max_players
+        view_distance: player.view.radius
+        simulation_distance: player.view.radius
+        online_mode: config.online_mode
+        only_signed_chat: game.wants_signatures()
+        limited_crafting: game.rules.on(.LimitedCrafting)
+        hides_debug: game.rules.on(.ReducedDebugInfo)
+        arrival: game.arrival(player)
+    })
+    let at = player.position
+    player.teleport_to(at)
+    // The lobby only knows the tags of the game.
+    if !game.runs.library.loot.tags.is_plain() { player.out.new_tags(game.runs.library.loot.tags) }
+    player.out.append(game.recipes)
+    player.book.send(mut player.out)
+    player.out.append(game.surroundings(player))
+    player.out.view_center(player.view.center)
+
+    let arrival = game.packets()
+    arrival.list_player(player.profile, player.mode, 0)
+    for other in mut game.players {
+        if other.leaving { continue }
+        player.out.list_player(other.profile, other.mode, other.ping.latency_ms)
+        if other.voice.session is .Some(session) { player.out.list_session(other.profile.id, session) }
+        other.out.append(arrival)
+    }
+    player.out.append(arrival)
+    let name = player.profile.name.clone()
+    game.players.push(move player)
+    let last = game.players.len() - 1
+    if ridden is .Some(.Compound(vehicle)) { game.bring_vehicle(last, vehicle) }
+    game.set_level(last, game.access.level_of(game.players[last].profile.id))
+    game.announce(protocol.Text.translated("multiplayer.player.joined", [protocol.Text.literal(name)])
+        .with_color(.Yellow))
+    game.outbox.push(.Online(game.players.len().to_u32()))
+    game.tell_plugins_of(.Join, game.players[last].profile)
+    game.enter(.Overworld)
+}
+
+/// The dimension that the game works on, as a player enters it on joining, after death and on travels.
+pub fn Game.arrival(game: Game, player: Player) -> protocol.Arrival {
+    protocol.Arrival {
+        mode: player.mode
+        dimension: game.here.name()
+        dimension_type: gamedata.registry.DIMENSION_TYPE.id_of(game.here.name()) ?? 0
+        flat: game.config.flat && game.here is .Overworld
+        sea_level: game.sea_level()
+        died_at: match player.vitals.died_at {
+            .Some((dimension, pos)) => .Some((dimension.name(), pos)),
+            .None => .None,
+        }
+    }
+}
+
+/// What a client must know once its player is in the world.
+pub fn Game.surroundings(game: Game, player: Player) -> protocol.Packets {
+    let out = game.packets()
+    out.abilities(player.mode, player.flying)
+    out.difficulty(game.difficulty, game.level.difficulty_locked)
+    out.select_slot(player.slot)
+    out.default_spawn(game.spawn_dimension.name(), game.spawn.block(), game.spawn_turn)
+    game.pace.show(mut out)
+    game.show_sky(mut out)
+    player.write_effects(mut out)
+    out.post_effects(player.post_effects)
+    game.show_teams(mut out)
+    game.show_scores(mut out)
+    game.show_boss_bars(player, mut out)
+    out.experience(player.vitals.progress, player.vitals.level, player.vitals.total_experience)
+    out.wait_for_chunks()
+    out
+}
+
+priv fn Game.leave(mut game: Game, connection: ConnectionId) {
+    let _ = game.take_arriving(connection)
+    let .Some(at) = game.find(connection) else { return }
+    game.enter(game.players[at].dimension)
+    game.stop_returning(at)
+    game.save_leaving(at)
+    let .Some(gone) = game.players.try_remove(at) else { return }
+    gone.view.release_chunks(mut game.chunks)
+    let departure = game.packets()
+    departure.remove_entities([gone.entity])
+    game.send_to_watchers(gone.entity, departure)
+    for player in mut game.players { let _ = player.sees.remove(gone.entity) }
+    // With a newer connection, the player is still here for everyone else.
+    if !game.players.any({ player => player.profile.id == gone.profile.id }) {
+        let farewell = game.packets()
+        farewell.unlist_player(gone.profile.id)
+        for player in mut game.players { player.out.append(farewell) }
+        let name = protocol.Text.literal(gone.profile.name)
+        game.announce(protocol.Text.translated("multiplayer.player.left", [name]).with_color(.Yellow))
+        game.tell_plugins_of(.Leave, gone.profile)
+    }
+    game.outbox.push(.Online(game.players.len().to_u32()))
+}
+
+/// Tells players about changed blocks in the chunks that they have.
+pub fn Game.send_block_changes(mut game: Game) {
+    let changes = game.chunks.take_changes()
+    let at: u64 = 0
+    while at < changes.len() {
+        // The changes are sorted, so those of a section follow each other.
+        let first = changes[at]
+        let group: Vec<(world.BlockPos, world.BlockState)> = []
+        while at < changes.len() && section_order(changes[at]) == section_order(first) {
+            if game.chunks.block(changes[at]) is .Some(state) { group.push((changes[at], state)) }
+            at += 1
+        }
+        if group.is_empty() { continue }
+        let packets = game.packets()
+        if group.len() == 1 {
+            let (pos, state) = group[0]
+            packets.block_update(pos, state)
+        } else {
+            packets.section_update(group)
+        }
+        game.send_to_viewers(first.chunk(), packets)
+    }
+    game.send_block_data()
+}
+
+/// Tells players about new light where their clients cannot work it out.
+priv fn Game.send_light_changes(mut game: Game) {
+    for change in game.chunks.take_light() {
+        if !game.players.any({ player => player.is_here && player.view.is_edge(change.pos) }) { continue }
+        let packets = game.chunks.light_packet(change)
+        for player in mut game.players {
+            if player.is_here && player.view.is_edge(change.pos) { player.out.append(packets) }
+        }
+    }
+}
+
+/// Appends packets to every player who has the chunk, except perhaps one.
+pub fn Game.send_to_viewers(
+    mut game: Game, chunk: world.ChunkPos, packets: protocol.Packets, except: Option<u64> = .None,
+) {
+    for i in 0..game.players.len() {
+        if except != .Some(i) && game.players[i].has_chunk(chunk) { game.players[i].out.append(packets) }
+    }
+}
+
+/// Settles what clients guessed about the blocks that they changed. Send the real ones first.
+priv fn Game.settle_guesses(mut game: Game) {
+    for player in mut game.players {
+        if player.block_sequence.take() is .Some(sequence) { player.out.block_changed_ack(sequence) }
+    }
+}
+
+priv fn Game.check_pings(mut game: Game, now_ms: u64) {
+    for i in 0..game.players.len() {
+        let ping = game.players[i].ping
+        if game.players[i].leaving || now_ms - ping.sent_ms < PING_EVERY { continue }
+        if ping.waiting {
+            game.kick(i, protocol.Text.translated("disconnect.timeout"))
+            continue
+        }
+        game.players[i].ping = Ping { sent_ms: now_ms, waiting: true, ..ping }
+        game.players[i].out.keep_alive(now_ms)
+    }
+}
+
+/// Has players leave who did nothing for as long as the owner allows.
+priv fn Game.dismiss_idle(mut game: Game, now_ms: u64) {
+    if game.config.idle_minutes == 0 { return }
+    let longest = game.config.idle_minutes.to_u64() * MINUTE_MS
+    for i in 0..game.players.len() {
+        let player = game.players[i]
+        if player.leaving || now_ms - player.acted_ms <= longest { continue }
+        game.kick(i, protocol.Text.translated("multiplayer.disconnect.idling"))
+    }
+}
+
+/// Hands out this tick's packets, and work for the other tasks.
+pub fn Game.flush(mut game: Game) {
+    game.queue_work()
+    for player in mut game.players {
+        if !player.out.is_empty() {
+            game.outbox.push(.Send { to: player.connection, wire: player.out.take_wire() })
+            if player.leaving { game.outbox.push(.Close(player.connection)) }
+        }
+    }
+}
+
+/// Ticks since the world began.
+pub fn Game.time(game: Game) -> i64 { (game.age - game.held).to_i64() }
+
+/// The same, for what counts from it and is saved. After a restart, `age` goes on from here.
+pub fn Game.clock(game: Game) -> u64 { game.age - game.held }
+
+pub fn Game.view_distance(game: Game) -> u32 { game.config.view_distance }
